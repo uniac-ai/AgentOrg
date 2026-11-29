@@ -28,9 +28,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Bash and locale, for now
-        run: |
-          command -v bash; bash --version | head -n 1; /bin/bash --version | head -n 1; locale
       # Each version as the files say it: this release's and its Mac app's in the checkout's
       # install.sh; the release before, as the update finds it, and its Mac app in its install.sh.
       - id: versions
@@ -83,7 +80,6 @@ jobs:
         name: A fresh install from these files
         env:
           VERSION: ${{ steps.versions.outputs.version }}
-          LC_ALL: C
         run: scripts/mac-release-check.sh fresh "$VERSION" downloaded
       # What launchd has of the core's service and the Mac app's background item, however the
       # install went.
@@ -115,7 +111,6 @@ jobs:
         env:
           VERSION: ${{ steps.versions.outputs.version }}
           FROM_BEFORE: before
-          LC_ALL: C
         run: scripts/mac-release-check.sh update "$VERSION" downloaded
       - name: Uninstall the update
         if: ${{ !cancelled() && steps.update.outputs.updated == 'true' }}
