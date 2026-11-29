@@ -10,8 +10,6 @@ name: Mac rehearsal
 
 on:
   workflow_dispatch:
-  push:
-    branches: [mac-rehearsal]
 
 permissions:
   contents: read
