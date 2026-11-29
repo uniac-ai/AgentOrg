@@ -48,7 +48,6 @@ const BUNDLED = [
   "agent-provider/summary",
   "agent-provider/assistant",
   "agent-provider/memory",
-  "capability/computer",
 ];
 /** The names of the workspace's own packages: shipped inside the cli, never fetched. */
 const OWN = new Set(
