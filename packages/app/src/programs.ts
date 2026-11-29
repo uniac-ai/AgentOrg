@@ -370,7 +370,8 @@ export async function startPrograms(
     // Why no Assistant is there yet: it waits for AgentOrg Mac, said once if it doesn't answer at
     // once, or this machine has no AgentOrg Mac to give it a computer.
     const waiting = setTimeout(
-      () => log("First run: the Assistant isn't made yet: it waits for AgentOrg's Mac app to answer."),
+      () =>
+        log("First run: the Assistant isn't made yet: it waits for AgentOrg's Mac app to answer."),
       MAC_WAIT_SAID_MS,
     );
     const there = await computerProvider
