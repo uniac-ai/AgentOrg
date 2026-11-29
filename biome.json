@@ -8,7 +8,6 @@
       "!**/agentorg-build",
       "!**/.test-fixtures",
       "!packages/shell/src/ui",
-      "!packages/capability/computer/skills",
       "!package-lock.json"
     ]
   },
