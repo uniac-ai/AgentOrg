@@ -10,6 +10,8 @@ name: Mac rehearsal
 
 on:
   workflow_dispatch:
+  push:
+    branches: [mac-rehearsal]
 
 permissions:
   contents: read
@@ -26,6 +28,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Shellcheck, where the runner has it
+        continue-on-error: true
+        run: |
+          if command -v shellcheck; then shellcheck scripts/mac-release-check.sh install.sh; else echo "No shellcheck on this runner."; fi
       # Each version as the files say it: this release's and its Mac app's in the checkout's
       # install.sh; the release before, as the update finds it, and its Mac app in its install.sh.
       - id: versions
