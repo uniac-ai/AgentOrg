@@ -65,8 +65,10 @@ jobs:
           for app in "$APP" "$PREVIOUS_APP"; do
             zip="AgentOrg-mac-arm64-$app-unsigned.zip"
             gh release download "v$app" --repo uniac-ai/AgentComputer --pattern "$zip" --dir apps --skip-existing
-            gh attestation verify "apps/$zip" --repo uniac-ai/AgentComputer \
-              --signer-workflow uniac-ai/AgentComputer/.github/workflows/release.yml --source-ref "refs/tags/v$app"
+            signer="$(gh attestation verify "apps/$zip" --repo uniac-ai/AgentComputer \
+              --signer-workflow uniac-ai/AgentComputer/.github/workflows/release.yml --source-ref "refs/tags/v$app" \
+              --format json --jq '.[0].verificationResult.signature.certificate.buildSignerURI')"
+            echo "$zip is attested by $signer."
           done
           mkdir before
           cp "apps/AgentOrg-mac-arm64-$APP-unsigned.zip" "downloaded/AgentOrg-$VERSION-mac-arm64.zip"
