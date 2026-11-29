@@ -88,11 +88,12 @@ const VERSION = (
     version: string;
   }
 ).version;
-if (values.version && command === undefined) {
+// With any command, --version and --help answer, and the command doesn't run.
+if (values.version) {
   write(process.stdout, VERSION);
   process.exit(0);
 }
-if (values.help && command === undefined) {
+if (values.help) {
   process.stdout.write(USAGE);
   process.exit(0);
 }
