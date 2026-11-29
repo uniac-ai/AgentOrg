@@ -41,7 +41,31 @@ pid=""
 hubpid=""
 regpid=""
 servicepid=""
+service=""
+computerdata=""
+# The computers the homes made, by id, as the smoke's own AgentComputer service lists them, each
+# written to $work/computers once: the container of one is named agentcomputer-<id>.
+record_computers() {
+  [ -n "$servicepid" ] && kill -0 "$servicepid" 2>/dev/null || return 0
+  HOME="$work/account" node "$service" list --data "$computerdata" 2>/dev/null |
+    node -e '
+      const { existsSync, readFileSync } = require("fs");
+      const file = process.argv[1];
+      const had = existsSync(file) ? readFileSync(file, "utf8").split("\n") : [];
+      for (const { computerID } of JSON.parse(readFileSync(0, "utf8")))
+        if (/^[\w-]+$/.test(computerID) && !had.includes(computerID)) console.log(computerID);
+    ' "$work/computers" >>"$work/computers" || true
+}
 cleanup() {
+  # Each computer the homes made is removed by its id, on success and on failure: through the
+  # service while it runs, else its container by name.
+  record_computers
+  if [ -s "$work/computers" ]; then
+    while read -r id; do
+      HOME="$work/account" node "$service" kill "$id" --data "$computerdata" >/dev/null 2>&1 ||
+        HOME="$work/account" docker rm -f "agentcomputer-$id" >/dev/null 2>&1 || true
+    done <"$work/computers"
+  fi
   for p in "$pid" "$hubpid" "$regpid" "$servicepid"; do
     if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
       kill -TERM "$p" 2>/dev/null || true
@@ -650,6 +674,7 @@ for v in 0.0.7 0.0.8 0.0.9; do
   ' "$work/creatable-$v.json" "$work/computer-$v.json")"
   "$was" call agents create "$create" --home "$homev" >/dev/null ||
     { echo "$v made no agent with a computer and the web" >&2; cat "$work/old-$v.log" >&2; exit 1; }
+  record_computers
   slot="$(chat_slot "$was" "$homev")"
   [ -n "$slot" ] || { echo "$v gave the person no chat" >&2; exit 1; }
   # The person has the slot as the agent is made; its chats answer once the agent has joined.
@@ -805,6 +830,7 @@ for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0
   ' "$work/creatable-$v.json" "$work/units-$v.json" "$work/computer-$v.json")"
   "$was" call agents create "$create" --home "$homev" >/dev/null ||
     { echo "$v made no agent with AgentOrg control${withcomputer:+, a computer and the web}" >&2; cat "$work/old-$v.log" >&2; exit 1; }
+  record_computers
   # The skill as the home keeps it: it must be this build's text once this build has started.
   skill="$homev/programs/management/skills/delegating/SKILL.md"
   [ -f "$skill" ] || { echo "$v copied no delegating skill" >&2; cat "$work/old-$v.log" >&2; exit 1; }
