@@ -49,17 +49,20 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { Computer } from "@agentorg/computer-sdk";
 import { OWN_FUNCTIONS } from "@agentorg/looper";
 import WebSocket from "ws";
 import * as long from "./long.mjs";
 import { CHECKS, CORE, FIXTURE, GROUPS } from "./set.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+// AgentComputer's SDK and program, as the cli has them: its dependency and its development one.
+const fromCli = createRequire(join(root, "packages", "app", "package.json"));
+const { Computer } = await import(pathToFileURL(fromCli.resolve("@agentorg/computer-sdk")).href);
 const CAP = 150;
 /**
  * The functions of the looper's own, the front desk's and each worker's: how the agent speaks and
@@ -207,14 +210,7 @@ let person;
 let service;
 /** The one ending of what the runner started: whoever asks for it waits for the same one. */
 let ended;
-const AGENTCOMPUTER = join(
-  root,
-  "node_modules",
-  "@agentorg",
-  "computer",
-  "dist",
-  "agentcomputer.js",
-);
+const AGENTCOMPUTER = join(dirname(fromCli.resolve("@agentorg/computer")), "agentcomputer.js");
 const serviceEnv = () => ({
   ...process.env,
   DOCKER_CONFIG: join(dir, "docker"),
