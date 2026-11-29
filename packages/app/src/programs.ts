@@ -3,7 +3,7 @@
 // Every step reads what is there before it acts, so each start converges on the same system.
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { startComputerProvider } from "@agentorg/computer-connector";
+import { startComputerProvider } from "@agentorg/computer-sdk/connector";
 import { HubState, PERSON } from "@agentorg/hub";
 import type { CapabilityDefinition } from "@agentorg/interfaces";
 import { type ManagerOptions, startManager } from "@agentorg/manager";

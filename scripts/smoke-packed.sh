@@ -4,16 +4,21 @@
 # cache of its own, and globally with a prefix of its own. Then `agentorg` runs on a fresh home:
 # first run must make ChatGPT, the providers and management, all connected; an agent must be made
 # with `agentorg call agents create`; and the gateway must serve the shell and the sign-in page.
-# Last, this build must start on a home each published version made:
+# The app runs one Computers Actor, AgentComputer's connector, inside it.
+# Last, this build must start on a home each published version made, AgentComputer's service
+# running beside it:
 # - 0.0.5: its old Actors closed, and `agents create` working;
 # - 0.0.6: a connection that must still answer, and an agent whose conversation must be the
 #   person's;
-# - 0.0.7, 0.0.8 and 0.0.9: an agent that must still run, bound as it was (to its model and a
-#   connection's tools among others), whose two chats must become one conversation with the
-#   person, the one last written in, which takes a message;
-# - 0.0.10 to 0.0.41: an agent with an AgentOrg control unit that must still run, bound as it was,
-#   whose conversation takes a message as soon as the agent is back, whose first request offers
-#   management's skill tool and control's three, and whose unit's skill is this build's.
+# - 0.0.7, 0.0.8 and 0.0.9: an agent that must still run, bound as it was (to its model, a
+#   connection's tools, its computer and the web among others), whose two chats must become one
+#   conversation with the person, the one last written in, which takes a message;
+# - 0.0.10 to 0.0.42: an agent with an AgentOrg control unit, and from 0.0.14 a computer and the
+#   web, that must still run, bound as it was, whose conversation takes a message as soon as the
+#   agent is back, whose first request offers management's skill tool and control's three, and
+#   whose unit's skill is this build's;
+# and the published 0.0.42 must start again on its home as this build left it, its agent bound
+# as this build bound it.
 # Bound as it was, but that this build gives an agent, at the slot its settings were bound at,
 # management's skill tools in their place, and takes off the agents@1 that 0.0.39 to 0.0.41 gave
 # an agent with a control unit beside its tools: its control is those tools now.
@@ -35,8 +40,9 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/agentorg-smoke.XXXXXX")"
 pid=""
 hubpid=""
 regpid=""
+servicepid=""
 cleanup() {
-  for p in "$pid" "$hubpid" "$regpid"; do
+  for p in "$pid" "$hubpid" "$regpid" "$servicepid"; do
     if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
       kill -TERM "$p" 2>/dev/null || true
       wait "$p" 2>/dev/null || true
@@ -134,6 +140,54 @@ fixture_connection() {
     node -e 'console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).connection)'
 }
 
+# Whether the Actors that an agent's slots, named after the first three arguments, reach are
+# connected now: by its bindings as agent_bindings writes them ($3), asked of `agentorg` ($1) on a
+# home ($2).
+reached() {
+  "$1" actors --home "$2" 2>/dev/null | node -e '
+    const { readFileSync } = require("fs");
+    const { actors } = JSON.parse(readFileSync(0, "utf8"));
+    const bound = readFileSync(process.argv[1], "utf8").trim().split("\n").map((line) => line.split(" "));
+    const up = (slot) => {
+      const provider = bound.find(([name]) => name === slot)?.[2];
+      return actors.some((a) => a.actorId === provider && a.connected);
+    };
+    process.exit(process.argv.slice(2).every(up) ? 0 : 1);
+  ' "$3" "${@:4}"
+}
+# The same, waited for while the app runs, a minute at most.
+wait_reached() {
+  for _ in $(seq 1 120); do
+    reached "$@" && return 0
+    kill -0 "$pid" 2>/dev/null || return 1
+    sleep 0.5
+  done
+  return 1
+}
+
+# The computer and web units a version's `agents units` ($1) offers, filled in as a person would, as
+# the JSON of a stack's units: this computer, read-only, working in a folder ($2), with no screen
+# and no browser; and Exa's web search. Only the fields that version's form has are given.
+computer_and_web() {
+  node -e '
+    const { units } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const computer = units.find((unit) => unit.id === "computer");
+    const web = units.find((unit) => unit.id === "web");
+    if (!computer || !web) process.exit(1);
+    const answers = {
+      kind: "this", service: "local", workspace: process.argv[2], access: "read",
+      screen: "off", ownBrowser: "none", browser: false,
+    };
+    const values = Object.fromEntries(
+      computer.form.filter((field) => field.id in answers).map((field) => [field.id, answers[field.id]]),
+    );
+    console.log(JSON.stringify([
+      { provider: computer.provider, unit: "computer", values },
+      { provider: web.provider, unit: "web", values: { service: "exa" } },
+    ]));
+  ' "$1" "$2"
+}
+
 step "pack the cli"
 tarball="$(node "$root/packages/app/scripts/pack.js" "$work/packs")"
 tar -tzf "$tarball" | sed 's#^package/##' | awk -F/ '{ print ($2 == "node_modules" ? $1 "/" $2 "/" $3 "/" $4 : NF > 1 ? $1 "/" $2 : $1) }' | sort | uniq -c
@@ -148,17 +202,26 @@ for file in NOTICE dist/THIRD_PARTY_LICENSES.txt; do
   [ -s "$work/install/node_modules/@agentorg/cli/dist/node_modules/@agentorg/shell/$file" ] ||
     { echo "The cli's frontend has no $file" >&2; exit 1; }
 done
-# Beside the cli, the one @agentorg package from the registry is AgentComputer's SDK, at the version
-# the cli names; every other one is inside the cli.
+# Beside the cli, the @agentorg packages from the registry are AgentComputer's SDK, at the version
+# the cli names, and the published @agentorg/sdk it runs its connector on, at the version it names;
+# every other one is inside the cli. Installed from its path, the tarball's dependencies are hoisted.
 top="$(ls "$work/install/node_modules/@agentorg" | tr '\n' ' ')"
-[ "$top" = "cli computer-sdk " ] || { echo "Installed beside the cli: $top" >&2; exit 1; }
+[ "$top" = "cli computer-sdk sdk " ] || { echo "Installed beside the cli: $top" >&2; exit 1; }
 sdk="$(node -p 'require(process.argv[1]).version' "$work/install/node_modules/@agentorg/computer-sdk/package.json")"
 pinned="$(node -p 'require(process.argv[1]).dependencies["@agentorg/computer-sdk"]' "$root/packages/app/package.json")"
 [ "$sdk" = "$pinned" ] || { echo "AgentComputer's SDK is $sdk, not $pinned" >&2; exit 1; }
+contracts="$(node -p 'require(process.argv[1]).version' "$work/install/node_modules/@agentorg/sdk/package.json")"
+named="$(node -p 'require(process.argv[1]).dependencies["@agentorg/sdk"]' "$work/install/node_modules/@agentorg/computer-sdk/package.json")"
+[ "$contracts" = "$named" ] || { echo "@agentorg/sdk is $contracts, not $named" >&2; exit 1; }
 # AgentComputer's program is nowhere in the install.
 found="$(find "$work/install/node_modules" -name agentcomputer.js)"
 [ -z "$found" ] || { echo "The install holds AgentComputer's program: $found" >&2; exit 1; }
-ls "$work/install/node_modules/@agentorg/cli/dist/node_modules/@agentorg"
+# Inside the cli, the workspace's packages, and no computer connector of its own: the one it runs
+# is AgentComputer's.
+inside="$(ls "$work/install/node_modules/@agentorg/cli/dist/node_modules/@agentorg" | tr '\n' ' ')"
+[ "$inside" = "hub interfaces looper manager mcp memory sdk shell summary wire " ] ||
+  { echo "Inside the cli: $inside" >&2; exit 1; }
+echo "inside the cli: $inside"
 "$agentorg" --version
 
 step "install it globally, with a prefix of its own"
@@ -287,6 +350,29 @@ node -e '
   for (const a of actors) console.log(`${a.name}\t${a.state}\tconnected=${a.connected}`);
 ' "$work/actors.json" || cat "$work/actors.err"
 [ -n "$ready" ] || { echo "Not all connected after 60 s" >&2; cat "$work/app.log" >&2; exit 1; }
+# One Computers Actor, whose connector, AgentComputer's, runs inside the app: no process under the
+# app is a connector's program.
+node -e '
+  const { actors } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  const computers = actors.filter((a) => a.name === "Computers");
+  if (computers.length !== 1) { console.error(`${computers.length} Computers Actors`); process.exit(1); }
+' "$work/actors.json"
+ps -A -o pid=,ppid=,args= | node -e '
+  const rows = require("fs").readFileSync(0, "utf8").trim().split("\n").map((line) => {
+    const [, pid, ppid, args] = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/) ?? [];
+    return { pid, ppid, args };
+  });
+  const under = new Set([process.argv[1]]);
+  for (let more = true; more; ) {
+    more = false;
+    for (const row of rows)
+      if (under.has(row.ppid) && !under.has(row.pid)) more = Boolean(under.add(row.pid));
+  }
+  under.delete(process.argv[1]);
+  const connectors = rows.filter((row) => under.has(row.pid) && /agentcomputer-connector|connector\/program\.js/.test(row.args));
+  if (connectors.length) { console.error(connectors.map((row) => row.args).join("\n")); process.exit(1); }
+  console.log(`One Computers Actor; ${under.size} processes under the app, none a connector`);
+' "$pid"
 
 step "agentorg call agents create makes an Assistant, running"
 # Management hears of its providers as first run exposes them: asked until it offers Assistant.
@@ -500,6 +586,31 @@ wait_answers "$agentorg" ||
 echo "0.0.6's connection works here and is removed"
 stop_app
 
+step "AgentComputer's service runs beside the homes below"
+# As a person runs it beside AgentOrg: the cli's own development dependency, with a folder of its
+# own, and the headless shell Playwright installed as its browser, so no browser of the machine's
+# is started. Each version below finds it there by AGENTCOMPUTER_DATA, as every one does.
+computerdata="$work/computer-data"
+service="$(node -e '
+  const { createRequire } = require("module");
+  const { dirname, join } = require("path");
+  console.log(join(dirname(createRequire(process.argv[1]).resolve("@agentorg/computer")), "agentcomputer.js"));
+' "$root/packages/app/package.json")"
+browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/$([ "$(uname)" = Darwin ] && echo Library/Caches || echo .cache)/ms-playwright}"
+shell="$(find "$browsers" -path '*chromium_headless_shell*' -type f \( -name chrome-headless-shell -o -name headless_shell \) | sort | tail -1)"
+[ -n "$shell" ] || { echo "No headless shell under $browsers" >&2; exit 1; }
+HOME="$work/account" node "$service" serve --listen 127.0.0.1:0 --data "$computerdata" \
+  --browser-path "$shell" >"$work/service.log" 2>&1 &
+servicepid=$!
+for _ in $(seq 1 60); do
+  [ -s "$computerdata/server.json" ] && break
+  kill -0 "$servicepid" 2>/dev/null || { cat "$work/service.log" >&2; exit 1; }
+  sleep 0.5
+done
+[ -s "$computerdata/server.json" ] || { echo "AgentComputer didn't start" >&2; cat "$work/service.log" >&2; exit 1; }
+export AGENTCOMPUTER_DATA="$computerdata"
+head -1 "$work/service.log"
+
 # 0.0.7, 0.0.8 and 0.0.9 take the same commands to make an agent, two chats and a connection
 # exposed to the agent, and the same is
 # asked of this build on each home, so they share this section. A later version joins the list
@@ -518,19 +629,27 @@ for v in 0.0.7 0.0.8 0.0.9; do
   was="$oldv/node_modules/.bin/agentorg"
   homev="$work/home-$v"
   start_on "$was" "$homev" "$work/old-$v.log"
+  # Management hears of the Computers Actor as the version's first run exposes it to management.
   for _ in $(seq 1 120); do
     "$was" call agents creatable --home "$homev" >"$work/creatable-$v.json" 2>/dev/null &&
-      grep -Eq '"id": ?"assistant"' "$work/creatable-$v.json" && break
+      grep -Eq '"id": ?"assistant"' "$work/creatable-$v.json" &&
+      "$was" call agents units --home "$homev" >"$work/units-$v.json" 2>/dev/null &&
+      grep -Eq '"id": ?"web"' "$work/units-$v.json" && break
     kill -0 "$pid" 2>/dev/null || { cat "$work/old-$v.log" >&2; exit 1; }
     sleep 0.5
   done
   grep -Eq '"id": ?"assistant"' "$work/creatable-$v.json" ||
     { echo "$v offered no Assistant" >&2; cat "$work/old-$v.log" >&2; exit 1; }
+  mkdir "$work/workspace-$v"
+  computer_and_web "$work/units-$v.json" "$work/workspace-$v" >"$work/computer-$v.json" ||
+    { echo "$v offered no computer and web" >&2; cat "$work/units-$v.json" >&2; exit 1; }
   create="$(node -e '
-    const { creatables: [one] } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    console.log(JSON.stringify({ stack: { base: { provider: one.provider, creatable: one.id }, units: [] }, name: "Elder" }));
-  ' "$work/creatable-$v.json")"
-  "$was" call agents create "$create" --home "$homev" >/dev/null
+    const read = (f) => JSON.parse(require("fs").readFileSync(f, "utf8"));
+    const { creatables: [one] } = read(process.argv[1]);
+    console.log(JSON.stringify({ stack: { base: { provider: one.provider, creatable: one.id }, units: read(process.argv[2]) }, name: "Elder" }));
+  ' "$work/creatable-$v.json" "$work/computer-$v.json")"
+  "$was" call agents create "$create" --home "$homev" >/dev/null ||
+    { echo "$v made no agent with a computer and the web" >&2; cat "$work/old-$v.log" >&2; exit 1; }
   slot="$(chat_slot "$was" "$homev")"
   [ -n "$slot" ] || { echo "$v gave the person no chat" >&2; exit 1; }
   # The person has the slot as the agent is made; its chats answer once the agent has joined.
@@ -566,7 +685,7 @@ for v in 0.0.7 0.0.8 0.0.9; do
     { echo "$v exposed no connection to its agent" >&2; cat "$work/old-$v.log" >&2; exit 1; }
   agent_bindings "$was" "$homev" "$elder" >"$work/bound-$v.txt" ||
     { echo "$v didn't say what its agent is bound to" >&2; cat "$work/old-$v.log" >&2; exit 1; }
-  for bound in model fixture; do
+  for bound in model fixture computer web; do
     grep -q "^$bound " "$work/bound-$v.txt" ||
       { echo "$v bound its agent to no $bound" >&2; cat "$work/bound-$v.txt" >&2; exit 1; }
   done
@@ -614,6 +733,9 @@ for v in 0.0.7 0.0.8 0.0.9; do
     { echo "The $v agent is not bound on this build as it was" >&2; cat "$work/up-$v.log" >&2; exit 1; }
   echo "$v's agent is bound as it was:"
   cat "$work/bound-$v-now.txt"
+  # This build's connector joins the Hub again as what its computer and web reach.
+  wait_reached "$agentorg" "$homev" "$work/bound-$v-now.txt" computer web ||
+    { echo "This build didn't connect the $v agent's computer and web" >&2; cat "$work/up-$v.log" >&2; exit 1; }
   if grep -E "didn't work|Error" "$work/up-$v.log"; then
     echo "This build reported a problem on the $v home" >&2
     exit 1
@@ -621,17 +743,18 @@ for v in 0.0.7 0.0.8 0.0.9; do
   stop_app
 done
 
-# 0.0.10 to 0.0.41 keep one conversation with each agent where those before them kept chats, and
+# 0.0.10 to 0.0.42 keep one conversation with each agent where those before them kept chats, and
 # take the same commands, so they share this section. Each agent has an AgentOrg control unit,
 # whose skill the version copied into the home: this build brings it up to date at its first
-# start, if it isn't already.
+# start, if it isn't already. From 0.0.14 on, each also has a computer and the web, from the
+# Computers Actor, which must stay bound on this build and connect again.
 # The skill as this build's AgentOrg control gives it.
 node --input-type=module -e '
   const { skillFile } = await import(process.argv[1]);
   process.stdout.write(skillFile("SKILL.md"));
 ' "$work/install/node_modules/@agentorg/cli/dist/node_modules/@agentorg/manager/dist/src/control.js" >"$work/delegating-now.md"
 [ -s "$work/delegating-now.md" ] || { echo "This build gave no delegating skill" >&2; exit 1; }
-for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0.0.20 0.0.21 0.0.22 0.0.23 0.0.24 0.0.25 0.0.26 0.0.27 0.0.28 0.0.29 0.0.30 0.0.31 0.0.32 0.0.33 0.0.34 0.0.35 0.0.36 0.0.37 0.0.38 0.0.39 0.0.40 0.0.41; do
+for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0.0.20 0.0.21 0.0.22 0.0.23 0.0.24 0.0.25 0.0.26 0.0.27 0.0.28 0.0.29 0.0.30 0.0.31 0.0.32 0.0.33 0.0.34 0.0.35 0.0.36 0.0.37 0.0.38 0.0.39 0.0.40 0.0.41 0.0.42; do
   step "a home the published $v made: its agent runs, bound as it was, its conversation takes a message, and its unit's skill is this build's"
   oldv="$work/old-$v"
   mkdir "$oldv"
@@ -644,12 +767,26 @@ for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0
     "$was" call agents creatable --home "$homev" >"$work/creatable-$v.json" 2>/dev/null &&
       grep -Eq '"id": ?"assistant"' "$work/creatable-$v.json" &&
       "$was" call agents units --home "$homev" >"$work/units-$v.json" 2>/dev/null &&
-      grep -Eq '"id": ?"control"' "$work/units-$v.json" && break
+      grep -Eq '"id": ?"control"' "$work/units-$v.json" &&
+      grep -Eq '"id": ?"web"' "$work/units-$v.json" && break
     kill -0 "$pid" 2>/dev/null || { cat "$work/old-$v.log" >&2; exit 1; }
     sleep 0.5
   done
   grep -Eq '"id": ?"control"' "$work/units-$v.json" ||
     { echo "$v offered no AgentOrg control" >&2; cat "$work/old-$v.log" >&2; exit 1; }
+  # 0.0.10 to 0.0.13 take a service on this machine only once it says how it isolates its
+  # computers, which AgentComputer's service no longer says: they make no computer here, and their
+  # agents have neither unit.
+  echo "[]" >"$work/computer-$v.json"
+  case "$v" in
+    0.0.10 | 0.0.11 | 0.0.12 | 0.0.13) withcomputer="" ;;
+    *)
+      withcomputer="computer web"
+      mkdir "$work/workspace-$v"
+      computer_and_web "$work/units-$v.json" "$work/workspace-$v" >"$work/computer-$v.json" ||
+        { echo "$v offered no computer and web" >&2; cat "$work/units-$v.json" >&2; exit 1; }
+      ;;
+  esac
   create="$(node -e '
     const read = (f) => JSON.parse(require("fs").readFileSync(f, "utf8"));
     const { creatables: [one] } = read(process.argv[1]);
@@ -658,13 +795,16 @@ for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0
     console.log(JSON.stringify({
       stack: {
         base: { provider: one.provider, creatable: one.id },
-        units: [{ provider: control.provider, unit: "control", values: { templates: [templates[0].value] } }],
+        units: [
+          { provider: control.provider, unit: "control", values: { templates: [templates[0].value] } },
+          ...read(process.argv[3]),
+        ],
       },
       name: "Elder",
     }));
-  ' "$work/creatable-$v.json" "$work/units-$v.json")"
+  ' "$work/creatable-$v.json" "$work/units-$v.json" "$work/computer-$v.json")"
   "$was" call agents create "$create" --home "$homev" >/dev/null ||
-    { echo "$v made no agent with AgentOrg control" >&2; cat "$work/old-$v.log" >&2; exit 1; }
+    { echo "$v made no agent with AgentOrg control${withcomputer:+, a computer and the web}" >&2; cat "$work/old-$v.log" >&2; exit 1; }
   # The skill as the home keeps it: it must be this build's text once this build has started.
   skill="$homev/programs/management/skills/delegating/SKILL.md"
   [ -f "$skill" ] || { echo "$v copied no delegating skill" >&2; cat "$work/old-$v.log" >&2; exit 1; }
@@ -693,7 +833,7 @@ for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0
     { echo "$v exposed no connection to its agent" >&2; cat "$work/old-$v.log" >&2; exit 1; }
   agent_bindings "$was" "$homev" "$elder" >"$work/bound-$v.txt" ||
     { echo "$v didn't say what its agent is bound to" >&2; cat "$work/old-$v.log" >&2; exit 1; }
-  for bound in model fixture control; do
+  for bound in model fixture control $withcomputer; do
     grep -q "^$bound " "$work/bound-$v.txt" ||
       { echo "$v bound its agent to no $bound" >&2; cat "$work/bound-$v.txt" >&2; exit 1; }
   done
@@ -772,10 +912,48 @@ for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0
     { echo "The $v agent is not bound on this build as it was" >&2; cat "$work/up-$v.log" >&2; exit 1; }
   echo "$v's agent is bound as it was:"
   cat "$work/bound-$v-now.txt"
+  [ -z "$withcomputer" ] || wait_reached "$agentorg" "$homev" "$work/bound-$v-now.txt" computer web ||
+    { echo "This build didn't connect the $v agent's computer and web" >&2; cat "$work/up-$v.log" >&2; exit 1; }
   if grep -E "didn't work|Error" "$work/up-$v.log"; then
     echo "This build reported a problem on the $v home" >&2
     exit 1
   fi
   stop_app
 done
+
+# The last of the loop is 0.0.42's home, as this build left it. Going back is npm alone: the
+# published 0.0.42 starts on it, and its agent keeps its computer and web as this build bound them.
+step "back to the published $v on its home as this build left it: its computer and web stay bound, its Computers Actor connects, and its log reports no problem"
+start_on "$was" "$homev" "$work/back-$v.log" --port 0
+back=""
+for _ in $(seq 1 120); do
+  "$was" actors --home "$homev" >"$work/back-actors.json" 2>/dev/null &&
+    "$was" call agents list --home "$homev" >"$work/back-agents.json" 2>/dev/null &&
+    "$was" call "$slot" history '{}' --home "$homev" >/dev/null 2>&1 &&
+    node -e '
+      const read = (f) => JSON.parse(require("fs").readFileSync(f, "utf8"));
+      const computers = read(process.argv[1]).actors.filter((a) => a.name === "Computers" && a.state !== "closed");
+      const elder = read(process.argv[2]).agents.find((a) => a.name === "Elder");
+      process.exit(computers.length === 1 && computers[0].connected && elder?.status.state === "running" ? 0 : 1);
+    ' "$work/back-actors.json" "$work/back-agents.json" && { back=1; break; }
+  kill -0 "$pid" 2>/dev/null || { cat "$work/back-$v.log" >&2; exit 1; }
+  sleep 0.5
+done
+[ -n "$back" ] ||
+  { echo "$v's Computers Actor or agent didn't come back on its home" >&2; cat "$work/back-$v.log" >&2; exit 1; }
+agent_bindings "$was" "$homev" "$elder" >"$work/bound-$v-back.txt" ||
+  { echo "$v didn't say what its agent is bound to" >&2; cat "$work/back-$v.log" >&2; exit 1; }
+diff "$work/bound-$v-now.txt" "$work/bound-$v-back.txt" ||
+  { echo "Back on $v, its agent is not bound as this build left it" >&2; cat "$work/back-$v.log" >&2; exit 1; }
+for bound in computer web; do
+  grep -q "^$bound " "$work/bound-$v-back.txt" || { echo "Back on $v, its agent has no $bound" >&2; exit 1; }
+done
+wait_reached "$was" "$homev" "$work/bound-$v-back.txt" computer web ||
+  { echo "Back on $v, its agent's computer and web aren't connected" >&2; cat "$work/back-$v.log" >&2; exit 1; }
+if grep -E "didn't work|Error" "$work/back-$v.log"; then
+  echo "Back on $v, it reported a problem" >&2
+  exit 1
+fi
+echo "Back on $v, its Computers Actor is connected and its agent is bound as this build left it"
+stop_app
 echo "smoke passed"
