@@ -1,0 +1,113 @@
+name: Mac rehearsal
+
+# What the release's mac-check job does when a release carries a Mac app, rehearsed on a
+# GitHub-hosted macOS runner with AgentComputer's unsigned Mac app, which no release carries. This
+# release is the checkout's install.sh, with the core from AgentOrg's GitHub release of its
+# version and the Mac app it pins. The release before is the newest published one below it, with
+# its own install.sh and core, and the Mac app that install.sh pins. The steps are
+# scripts/mac-release-check.sh's, with the computer connector reaching the Mac app's service while
+# the fresh install is there. Run by hand; it publishes nothing.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # Nothing here pushes, so the token isn't kept in the checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Each version as the files say it: this release's and its Mac app's in the checkout's
+      # install.sh; the release before, as the update finds it, and its Mac app in its install.sh.
+      - id: versions
+        name: Read the versions
+        run: |
+          pinned() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" "$2"; }
+          version="$(pinned AGENTORG_VERSION install.sh)"
+          previous="$(gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' |
+            sed -n 's/^v\([0-9]\{1,\}\.[0-9]\{1,\}\.[0-9]\{1,\}\)$/\1/p' | { cat; echo "$version"; } |
+            sort -uV | awk -v v="$version" '$0 == v { print last; exit } { last = $0 }')"
+          test -n "$previous"
+          gh release download "v$previous" --pattern install.sh --dir "$RUNNER_TEMP/before"
+          {
+            echo "version=$version"
+            echo "app=$(pinned APP_VERSION install.sh)"
+            echo "previous=$previous"
+            echo "previous-app=$(pinned APP_VERSION "$RUNNER_TEMP/before/install.sh")"
+          } | tee -a "$GITHUB_OUTPUT"
+      # This release's core from its GitHub release, and AgentComputer's unsigned Mac apps from its,
+      # each checked against the attestation its release run made at the tag. Each is named as
+      # AgentOrg's release names its Mac app: this release's in downloaded, the release before's in
+      # before, which the update takes as FROM_BEFORE.
+      - name: Download the files
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+          APP: ${{ steps.versions.outputs.app }}
+          PREVIOUS: ${{ steps.versions.outputs.previous }}
+          PREVIOUS_APP: ${{ steps.versions.outputs.previous-app }}
+        run: |
+          gh release download "v$VERSION" --pattern "agentorg-core-$VERSION.tgz" --dir downloaded
+          for app in "$APP" "$PREVIOUS_APP"; do
+            zip="AgentOrg-mac-arm64-$app-unsigned.zip"
+            gh release download "v$app" --repo uniac-ai/AgentComputer --pattern "$zip" --dir apps --skip-existing
+            gh attestation verify "apps/$zip" --repo uniac-ai/AgentComputer \
+              --signer-workflow uniac-ai/AgentComputer/.github/workflows/release.yml --source-ref "refs/tags/v$app"
+          done
+          mkdir before
+          cp "apps/AgentOrg-mac-arm64-$APP-unsigned.zip" "downloaded/AgentOrg-$VERSION-mac-arm64.zip"
+          cp "apps/AgentOrg-mac-arm64-$PREVIOUS_APP-unsigned.zip" "before/AgentOrg-$PREVIOUS-mac-arm64.zip"
+          ls -l downloaded before
+      # Unsigned, the Mac app fails them: what they say is shown, and the rehearsal goes on.
+      - name: Apple's checks on the Mac app
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+        run: scripts/mac-release-check.sh apple "$VERSION" downloaded
+      - id: fresh
+        name: A fresh install from these files
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+        run: scripts/mac-release-check.sh fresh "$VERSION" downloaded
+      # What launchd has of the core's service and the Mac app's background item, however the
+      # install went.
+      - name: The service and the background item, as launchd has them
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          status=0
+          for label in ai.uniac.agentorg.core ai.uniac.agentorg.provider; do
+            launchctl print "gui/$(id -u)/$label" || status=$?
+          done
+          exit "$status"
+      - name: The computer connector, reaching the Mac app's service
+        if: steps.fresh.outcome == 'success'
+        run: scripts/mac-release-check.sh connector
+      # agentorg update runs the published release's install.sh, which installs nothing until a Mac
+      # app is published with its sum pinned. The update below runs install.sh --update, the script
+      # agentorg update runs, from this checkout and the files above.
+      - name: agentorg update, as a person runs it
+        if: ${{ !cancelled() }}
+        run: |
+          echo "agentorg update can't run here: it runs the published install.sh, which pins no Mac app sum and so installs nothing."
+      - name: Uninstall it
+        if: ${{ !cancelled() }}
+        run: scripts/mac-release-check.sh uninstall
+      - id: update
+        name: An update from the release before
+        if: ${{ !cancelled() }}
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+          FROM_BEFORE: before
+        run: scripts/mac-release-check.sh update "$VERSION" downloaded
+      - name: Uninstall the update
+        if: ${{ !cancelled() && steps.update.outputs.updated == 'true' }}
+        run: scripts/mac-release-check.sh uninstall

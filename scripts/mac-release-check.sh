@@ -13,15 +13,24 @@
 # GH_TOKEN, and GH_REPO outside a checkout. In a workflow, it sets the step's output `updated` to
 # true or false.
 #
-# fresh, uninstall and update install into this account, as a person's Mac has it, so they run
-# only on a GitHub-hosted macOS runner, never on a person's own Mac. They use the account's own
-# home: launchd runs the Mac app's background item with it, and the app keeps its record there,
-# where install.sh looks for it.
+# The Mac rehearsal workflow runs them with a Mac app no release carries yet, and one more while
+# the fresh install is there:
+#
+#   scripts/mac-release-check.sh connector            the computer connector reaching the Mac
+#                                                     app's service, as an agent's computer does
+#
+# There, FROM_BEFORE is a folder like FROM with the Mac app of the release before, which `update`
+# installs with that release's own files when its release carries none.
+#
+# fresh, uninstall and update install into this account, as a person's Mac has it, and connector
+# uses what is installed there, so they run only on a GitHub-hosted macOS runner, never on a
+# person's own Mac. They use the account's own home: launchd runs the Mac app's background item
+# with it, and the app keeps its record there, where install.sh looks for it.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 usage="Usage: scripts/mac-release-check.sh apple|fresh|update VERSION FROM
-       scripts/mac-release-check.sh uninstall"
+       scripts/mac-release-check.sh uninstall|connector"
 
 # What install.sh lays out in the account, the core's service, and the Mac app's record.
 ROOT="$HOME/.agentorg"
@@ -48,10 +57,11 @@ need() {
   done
 }
 
-# What installs into the account runs only on a GitHub-hosted macOS runner.
+# What installs into the account, or uses what is installed there, runs only on a GitHub-hosted
+# macOS runner. The second argument says which it does, installing by default.
 on_runner() {
   [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "$(uname -s)" = Darwin ] ||
-    die "$1 installs AgentOrg into this account, so it runs only on a GitHub-hosted macOS runner, never on a person's own Mac."
+    die "$1 ${2:-installs AgentOrg into this account}, so it runs only on a GitHub-hosted macOS runner, never on a person's own Mac."
 }
 # The Mac app installed, as agentorg uninstall finds it: in the one folder AGENTORG_APP_DIR names,
 # else in /Applications or the account's own.
@@ -235,8 +245,9 @@ later() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail 
 # The release before, installed by its own install.sh from its own files, then updated by this
 # release's install.sh --update from the run's files. A release before with no install.sh, or with
 # no Mac app its install.sh can install, has nothing to update from yet: that is said, and skipped.
+# With FROM_BEFORE, a release before with no Mac app is installed with the one there instead.
 update() {
-  local zip core prev names dir before
+  local zip core prev names dir before given=""
   zip="$(zip_of "$1")"
   core="$(core_of "$1")"
   need "$zip" "$core"
@@ -256,17 +267,25 @@ update() {
     return 0
   fi
   if ! grep -qxF "$prev_zip" <<<"$names"; then
-    say "Release v$prev carries no Mac app, so its install.sh can't install it, and there is no update to check from it. Skipped."
-    output updated=false
-    return 0
+    if [ -z "${FROM_BEFORE:-}" ]; then
+      say "Release v$prev carries no Mac app, so its install.sh can't install it, and there is no update to check from it. Skipped."
+      output updated=false
+      return 0
+    fi
+    given="$FROM_BEFORE/$prev_zip"
+    [ -f "$given" ] || die "Release v$prev carries no Mac app, and $FROM_BEFORE has no $prev_zip to install it with."
+    say "Release v$prev carries no Mac app: its install.sh installs $given instead."
   fi
   grep -qxF "$prev_core" <<<"$names" ||
     die "Release v$prev has install.sh but no $prev_core, so it can't be installed from its own files."
   on_runner update
   none_yet
   dir="$(mktemp -d)"
-  gh release download "v$prev" --dir "$dir" --pattern install.sh --pattern "$prev_zip" --pattern "$prev_core" ||
+  local patterns=(--pattern install.sh)
+  [ -n "$given" ] || patterns+=(--pattern "$prev_zip")
+  gh release download "v$prev" --dir "$dir" "${patterns[@]}" --pattern "$prev_core" ||
     die "Couldn't download the files of release v$prev."
+  [ -z "$given" ] || cp "$given" "$dir/$prev_zip" || die "Couldn't copy $given."
   # On a home of its own: the one a fresh install left is this release's, newer than v$prev.
   export AGENTORG_HUB_HOME="${RUNNER_TEMP:?}/agentorg-update-home"
   install_sh "$dir/install.sh" --app "$dir/$prev_zip" --core "$dir/$prev_core" --no-open
@@ -299,6 +318,147 @@ update() {
   say "AgentOrg moved from $prev to $version again."
 }
 
+# The computer connector, which runs in the core's own process, reaching the Mac app's service as
+# an agent's computer does, with no model: the computer of the Assistant the core's first run makes
+# once the app's service answers. An Actor of the check's own, bound to that computer's tools,
+# lists them, runs a command that changes nothing, and reads a file the check put in the
+# computer's workspace. It connects with the connector's own copy of the contracts, from the core
+# installed, on the Node installed with it.
+connector() {
+  on_runner connector "uses the AgentOrg installed in this account"
+  [ -f "$LAUNCHER" ] || die "AgentOrg isn't installed in this account: there is no $LAUNCHER."
+  local home node
+  # shellcheck disable=SC2016 # The launcher's own line, matched as written: nothing in it expands.
+  home="$(sed -n 's/^export AGENTORG_HUB_HOME="\${AGENTORG_HUB_HOME:-\(.*\)}"$/\1/p' "$LAUNCHER")"
+  node="$ROOT/runtime/node-v$(sed -n 's/^NODE_VERSION="\(.*\)"$/\1/p' "$root/install.sh")-darwin-arm64/bin/node"
+  [ -x "$node" ] || die "There is no Node at $node, where install.sh puts it."
+  if ! "$node" --input-type=module - "$LAUNCHER" "$home" "$ROOT/app/current" "$RECORD" <<'JS'; then
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [launcher, home, core, record] = process.argv.slice(2);
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const readJson = (file) => {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return undefined;
+  }
+};
+// One of the person's calls, through the running app, as `agentorg call` makes it.
+const call = (slot, method, input) =>
+  JSON.parse(
+    execFileSync(launcher, ["call", slot, method, JSON.stringify(input)], { encoding: "utf8" }),
+  );
+
+async function check() {
+  // The first Assistant, once the first run has made it.
+  let made;
+  for (const end = Date.now() + 60_000; !made?.made; await wait(500)) {
+    made = readJson(join(home, "programs", "assistant.json"));
+    if (made?.made === false)
+      throw new Error("The first run made no Assistant: the home had an agent.");
+    if (Date.now() > end)
+      throw new Error(
+        `The first run made no Assistant within 60 seconds${made ? `; it got this far: ${JSON.stringify(made)}` : ""}.`,
+      );
+  }
+  const { bindings } = call("bindings", "list", { actor: made.agent });
+  const bound = bindings.find((one) => one.consumer === made.agent && one.slot === "computer");
+  if (!bound) throw new Error(`The Assistant, ${made.agent}, has no computer bound.`);
+  console.log(
+    `The Assistant's computer is ${bound.provider}'s ${bound.export}, ${bound.interface}.`,
+  );
+  // The connector keeps which service the computer is on, and the endpoint it reaches there.
+  const instance = Object.values(
+    readJson(join(home, "programs", "computer", "instances.json")) ?? {},
+  ).find((one) => one.links?.some((link) => link.actor === bound.provider));
+  const link = instance?.links.find((one) => one.actor === bound.provider);
+  const service = readJson(record);
+  if (!instance?.computer?.service?.mac || !link || !service?.url)
+    throw new Error("The connector doesn't keep that computer as one on the Mac app's service.");
+  if (new URL(link.url).origin !== new URL(service.url).origin)
+    throw new Error(
+      `The computer is at ${new URL(link.url).origin}, not the Mac app's service, at ${service.url}.`,
+    );
+  console.log(
+    `It is on the Mac app's service, ${JSON.stringify(instance.computer.service)}, at ${new URL(link.url).origin}, pid ${service.pid}.`,
+  );
+
+  const actor = call("actors", "create", {
+    name: "Connector check",
+    bindings: [{ slot: "computer", provider: bound.provider, export: bound.export }],
+  });
+  const from = createRequire(
+    join(core, "node_modules", "@agentorg", "computer-sdk", "package.json"),
+  );
+  const { connect } = await import(pathToFileURL(from.resolve("@agentorg/sdk/client")).href);
+  const { tools } = await import(pathToFileURL(from.resolve("@agentorg/sdk/interfaces")).href);
+  const client = await connect({
+    hubUrl: readFileSync(join(home, "url"), "utf8").trim(),
+    actorId: actor.actorId,
+    credential: actor.credential,
+    slots: { computer: tools },
+  });
+  try {
+    const computer = client.slots.computer;
+    for (const end = Date.now() + 30_000; !computer.bound; await wait(200))
+      if (Date.now() > end)
+        throw new Error("The check's Actor wasn't bound to the computer within 30 seconds.");
+    const { tools: listed } = await computer.call.list({});
+    console.log(`Its tools: ${listed.map((one) => one.name).join(", ")}.`);
+    const use = async (name, args) => {
+      console.log(`> ${name} ${JSON.stringify(args)}`);
+      const { output, failed } = await computer.call.call({ name, arguments: args });
+      console.log(output);
+      if (failed) throw new Error(`${name} failed.`);
+      return output;
+    };
+    const ran = await use("exec_command", {
+      cmd: 'printf "workspace=%s\\n" "$PWD"; sw_vers; id -un',
+    });
+    const workspace = /workspace=([^\n"\\]+)/.exec(ran)?.[1];
+    if (!workspace) throw new Error("The command's output doesn't say its workspace.");
+    // The file is put there from outside the connector, so it only reads.
+    const name = `connector-check-${randomBytes(4).toString("hex")}.txt`;
+    const line = `Read through the computer connector: ${randomBytes(8).toString("hex")}`;
+    writeFileSync(join(workspace, name), `${line}\n`);
+    try {
+      const read = await use("read", { path: name });
+      if (!read.includes(line)) throw new Error(`Reading ${name} didn't give what is in it.`);
+    } finally {
+      rmSync(join(workspace, name), { force: true });
+    }
+  } finally {
+    client.close();
+    try {
+      call("actors", "close", { actorId: actor.actorId });
+    } catch {
+      // Said on stderr by agentorg call; what failed before it is the error.
+    }
+  }
+  console.log(
+    "The computer connector ran a command and read a file through the Mac app's service.",
+  );
+}
+
+check().then(
+  () => process.exit(0),
+  (error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  },
+);
+JS
+    tail -n 40 "$home/logs/core.log" >&2 || true
+    die "The computer connector didn't reach the Mac app's service as an agent's computer. The core's log ends as above."
+  fi
+}
+
 [ $# -ge 1 ] || die "$usage"
 command="$1"
 case "$command" in
@@ -311,6 +471,10 @@ apple | fresh | update)
 uninstall)
   [ $# -eq 1 ] || die "uninstall takes nothing."
   uninstall
+  ;;
+connector)
+  [ $# -eq 1 ] || die "connector takes nothing."
+  connector
   ;;
 *) die "$usage" ;;
 esac
