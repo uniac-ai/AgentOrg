@@ -100,7 +100,7 @@ export function closePackageActors(home: string) {
   }
 }
 
-/** The bundled Assistant: the base, the computer the person has, and the web. */
+/** The bundled Assistant: the base, the computer the person has, the web, and memory. */
 const ASSISTANT_TEMPLATE: NonNullable<ManagerOptions["templates"]>[number] = {
   id: "assistant",
   title: "Assistant",
@@ -109,6 +109,8 @@ const ASSISTANT_TEMPLATE: NonNullable<ManagerOptions["templates"]>[number] = {
   units: [
     { provider: "Computers", unit: "computer", values: { access: "terminal" } },
     { provider: "Computers", unit: "web", values: { service: "exa" } },
+    // Management's Memory unit asks nothing: it is named with no values.
+    { provider: "Management", unit: "memory" },
   ],
 };
 

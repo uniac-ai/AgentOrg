@@ -1,6 +1,37 @@
 [
   {
     "type": "function",
+    "name": "memory__edit",
+    "description": "Add a line to your memory, or replace or remove one by its id.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "add",
+            "replace",
+            "remove"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "description": "The line's id, to replace or remove it."
+        },
+        "text": {
+          "type": "string",
+          "description": "The line's words, to add it or replace it."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "strict": false
+  },
+  {
+    "type": "function",
     "name": "settings__skill",
     "description": "Read a skill: its SKILL.md, or with path a file in its folder.",
     "parameters": {

@@ -1279,7 +1279,7 @@ test("with no provider that makes, the person's computer is this one: a new one 
   );
 });
 
-test("the bundled Assistant is a computer and the web, its computer left out of it while it can't be had, and its computer goes with it", async (t) => {
+test("the bundled Assistant is a computer, the web and memory, its computer left out of it while it can't be had, and its computer goes with it", async (t) => {
   const root = newFolder("agentorg-assistant-");
   const data = join(root, "service");
   const workspace = join(root, "workspace");
@@ -1306,7 +1306,7 @@ test("the bundled Assistant is a computer and the web, its computer left out of 
   });
   // No computer can be had: the Assistant the app ships is answered without one.
   assert.deepEqual(await unitsOf(), [
-    ["assistant", ["web"]],
+    ["assistant", ["web", "memory"]],
     ["mine", ["computer"]],
   ]);
   // With AgentComputer not installed, the app says how to install it, and starts nothing.
@@ -1352,19 +1352,25 @@ test("the bundled Assistant is a computer and the web, its computer left out of 
     name: "Without",
     purpose: "Looking things up.",
   });
-  const without = await person.call<{ units: { unit: string }[] }>("agents", "get", {
-    agent: drafted,
-  });
+  const without = await person.call<{
+    units: { unit: string }[];
+    capabilities: { id: string; plugins?: { name: string }[] }[];
+  }>("agents", "get", { agent: drafted });
   assert.deepEqual(
     without.units.map((one) => one.unit),
-    ["web"],
+    ["web", "memory"],
+  );
+  // It holds memory: the capability, with its part inside the agent to load.
+  assert.deepEqual(
+    without.capabilities.find((one) => one.id === "memory")?.plugins?.map((one) => one.name),
+    ["memory"],
   );
   await person.call("agents", "remove", { agent: drafted });
 
   const reached = await startService(t, data);
   // A computer can be had now: the Assistant comes with it.
   assert.deepEqual(await unitsOf(), [
-    ["assistant", ["computer", "web"]],
+    ["assistant", ["computer", "web", "memory"]],
     ["mine", ["computer"]],
   ]);
 
@@ -1375,10 +1381,21 @@ test("the bundled Assistant is a computer and the web, its computer left out of 
   });
   const read = await person.call<{
     template: string;
+    units: { unit: string }[];
     mcp: { slot: string }[];
     skills: { name: string }[];
+    capabilities: { id: string; plugins?: { name: string }[] }[];
   }>("agents", "get", { agent });
   assert.equal(read.template, "assistant");
+  assert.deepEqual(
+    read.units.map((one) => one.unit),
+    ["computer", "web", "memory"],
+  );
+  // It holds memory: the capability, with its part inside the agent to load.
+  assert.deepEqual(
+    read.capabilities.find((one) => one.id === "memory")?.plugins?.map((one) => one.name),
+    ["memory"],
+  );
   // This computer has no browser of its own, and the template asks none.
   assert.deepEqual(read.mcp.map((one) => one.slot).sort(), ["computer", "web"]);
   assert.deepEqual(read.skills.map((one) => one.name).sort(), [
@@ -1984,7 +2001,7 @@ test("an agent made from the Assistant template, with nothing mounted, is told t
   await person.call("agents", "remove", { agent });
 });
 
-test("an Assistant made empty with the assistant template mounted is told and offered what one made as the first start makes it is, but memory's words and function, and its computer, web and memory said as mounted", async (t) => {
+test("an Assistant made empty with the assistant template mounted is told and offered what one made as the first start makes it is, but its computer and web said as mounted", async (t) => {
   const root = newFolder("agentorg-assistant-");
   const data = join(root, "data");
   const workspace = join(root, "work");
@@ -2011,7 +2028,8 @@ test("an Assistant made empty with the assistant template mounted is told and of
     redirectUri: "http://127.0.0.1:4321/oauth/chatgpt",
   });
   await person.call("login", "complete", { callbackUrl: await fake.authorize(authorizeUrl) });
-  // As the first start makes it: the Assistant template's computer and web, then its control unit.
+  // As the first start makes it: the Assistant template's computer, web and memory, then its control
+  // unit.
   const { agent: units } = await person.call<{ agent: string }>("agents", "create", {
     template: "assistant",
     fill: [{ values: { workspace, ...NEITHER } }],
@@ -2055,28 +2073,24 @@ test("an Assistant made empty with the assistant template mounted is told and of
   };
   const byUnits = await firstAsked(units);
   const byMounts = await firstAsked(mounts);
-  // Told the same, but memory's section, added whole, and what is said as mounted: memory, and the
-  // computer and the web, which its settings name though their provider is outside the agent.
+  // Told the same, memory's section too, but what is said as mounted: memory in both, and in the
+  // mounted one the computer and the web, which its settings name though their provider is outside
+  // the agent.
   const marks = /^- (memory|computer|web) \(([^)]*?), mounted\)/gm;
   assert.deepEqual(
     [...byMounts.instructions.matchAll(marks)].map((one) => one[1]),
     ["memory", "computer", "web"],
   );
-  assert.equal([...byUnits.instructions.matchAll(marks)].length, 0);
-  const told = byUnits.instructions;
-  const unmarked = byMounts.instructions.replace(marks, "- $1 ($2)");
-  let same = 0;
-  while (same < told.length && told[same] === unmarked[same]) same++;
-  let after = 0;
-  while (after < told.length - same && told.at(-1 - after) === unmarked.at(-1 - after)) after++;
-  assert.equal(same + after, told.length, "nothing of what it was told is changed or gone");
-  matchesSaved("assistant-memory.txt", unmarked.slice(same, unmarked.length - after));
-  // Offered the same functions, and memory's.
   assert.deepEqual(
-    byMounts.tools.filter((one) => one.name !== "memory__edit"),
-    byUnits.tools,
+    [...byUnits.instructions.matchAll(marks)].map((one) => one[1]),
+    ["memory"],
   );
-  assert.equal(byMounts.tools.length, byUnits.tools.length + 1);
+  const unmarked = (told: string) => told.replace(marks, "- $1 ($2)");
+  assert.equal(unmarked(byMounts.instructions), unmarked(byUnits.instructions));
+  assert.match(byUnits.instructions, /^## Memory$/m);
+  // Offered the same functions, memory's too.
+  assert.deepEqual(byMounts.tools, byUnits.tools);
+  assert.ok(byUnits.tools.some((one) => one.name === "memory__edit"));
   for (const agent of [units, mounts]) await person.call("agents", "remove", { agent });
 });
 
