@@ -114,6 +114,8 @@ const FIRST_ASSISTANT = "Assistant";
 const MADE_FILE = "assistant.json";
 /** The parts of this machine the first Assistant uses, switched on in AgentOrg Mac once. */
 const FIRST_PARTS = ["terminal", "files", "screen"];
+/** How long AgentOrg Mac has to answer before the log says the first Assistant waits for it. */
+const MAC_WAIT_SAID_MS = 3_000;
 /**
  * What the first Assistant's AgentOrg control unit lets it do: make and manage its own agents from
  * the Assistant template, on its own computer, with commands, and no browser of their own.
@@ -365,7 +367,22 @@ export async function startPrograms(
       (await call<{ agents: unknown[] }>("agents", "list")).agents.length > 0;
     const none = () => mark({ ...kept, made: false });
     if (await someThere()) return none();
-    if (!(await computerProvider.macService(stopAssisting.signal))) return;
+    // Why no Assistant is there yet: it waits for AgentOrg Mac, said once if it doesn't answer at
+    // once, or this machine has no AgentOrg Mac to give it a computer.
+    const waiting = setTimeout(
+      () => log("First run: the Assistant isn't made yet: it waits for AgentOrg's Mac app to answer."),
+      MAC_WAIT_SAID_MS,
+    );
+    const there = await computerProvider
+      .macService(stopAssisting.signal)
+      .finally(() => clearTimeout(waiting));
+    if (!there) {
+      if (!stopAssisting.signal.aborted)
+        log(
+          "First run: no Assistant is made: this machine has no AgentOrg Mac app to give it a computer. An agent can be made on the page.",
+        );
+      return;
+    }
     // The person may have made one while the app waited.
     if (await someThere()) return none();
     if (!kept.switched) {

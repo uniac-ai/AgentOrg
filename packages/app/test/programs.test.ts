@@ -192,7 +192,7 @@ async function open(
     dataFolder: string;
     webUrl: string;
     agentsFolder: string;
-    macRecord?: string;
+    macRecord?: string | null;
   },
   fetch?: (request: Request) => Promise<Response>,
   firstRun: {
@@ -1385,6 +1385,12 @@ async function partsOn(service: { apiUrl: string; apiKey: string }) {
   return Object.fromEntries(capabilities.map((one) => [one.capability, one.on]));
 }
 
+/** What the log says while the first Assistant waits for AgentOrg Mac, and where it never comes. */
+const WAITS_FOR_MAC =
+  "First run: the Assistant isn't made yet: it waits for AgentOrg's Mac app to answer.";
+const NO_MAC =
+  "First run: no Assistant is made: this machine has no AgentOrg Mac app to give it a computer. An agent can be made on the page.";
+
 test("a fresh home's first start makes the Assistant once AgentOrg Mac comes, with its parts switched on, and never again", async (t) => {
   const root = newFolder("agentorg-first-");
   // AgentOrg Mac's folder, where its service, which starts with its parts off, keeps its record.
@@ -1404,9 +1410,13 @@ test("a fresh home's first start makes the Assistant once AgentOrg Mac comes, wi
   );
   const { person } = await s.start();
   type Listed = { agents: { agent: string; name: string }[] };
-  // No AgentOrg Mac yet: nothing is made, and the app goes on waiting for it.
+  // No AgentOrg Mac yet: nothing is made, and the app goes on waiting for it, as its log says.
   assert.deepEqual((await person.call<Listed>("agents", "list")).agents, []);
   assert.equal(existsSync(join(s.home, "programs", "assistant.json")), false);
+  await until(
+    () => said.includes(WAITS_FOR_MAC),
+    "the log to say the Assistant waits for AgentOrg Mac",
+  );
 
   const reached = await startService(t, mac, ["--lend"]);
   const first = await firstMade(s.home);
@@ -1489,6 +1499,27 @@ test("a fresh home's first start makes the Assistant once AgentOrg Mac comes, wi
   const again = await s.start();
   assert.deepEqual((await again.person.call<Listed>("agents", "list")).agents, []);
   assert.equal((await partsOn(reached)).screen, false);
+});
+
+test("where there is no AgentOrg Mac, a fresh home's first start makes no Assistant, and its log says why", async (t) => {
+  const root = newFolder("agentorg-first-");
+  const said: string[] = [];
+  const s = await open(
+    t,
+    {
+      dataFolder: join(root, "unused"),
+      webUrl: "http://127.0.0.1:9/mcp",
+      agentsFolder: join(root, "Agents"),
+      macRecord: null,
+    },
+    undefined,
+    { assistant: true, log: (line) => said.push(line) },
+  );
+  const { person } = await s.start();
+  await until(() => said.includes(NO_MAC), "the log to say why no Assistant is made");
+  assert.deepEqual((await person.call<{ agents: unknown[] }>("agents", "list")).agents, []);
+  assert.equal(existsSync(join(s.home, "programs", "assistant.json")), false);
+  assert.equal(said.includes(WAITS_FOR_MAC), false);
 });
 
 test("a home that has agents gets no first Assistant, also one the person makes while the app waits, and its parts stay off", async (t) => {
