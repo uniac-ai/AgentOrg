@@ -3,7 +3,7 @@
 // `launchctl` changes launchd, and it is reached through `ServiceSystem`, as is the Mac app's own
 // uninstall, so a test gives a stand-in and never the real one.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 
 /** The service's name to launchd, after the app's bundle identifier. */
 export const LABEL = "ai.uniac.agentorg.core";
@@ -198,13 +198,19 @@ async function bootstrap(system: ServiceSystem) {
  * `agentorg start`: run the app on `run.home` as the service, from now on at every login, and
  * wait for it to answer. Its file is written, or written again when what it runs changed; a
  * service already running as asked is left as it is. It answers the app's address, and says when
- * the service ran on another home before.
+ * the service ran on another home before. It refuses a command in npm's npx cache.
  */
 export async function start(
   system: ServiceSystem,
   run: ServiceRun,
 ): Promise<{ url: string; note?: string }> {
   onMac(system);
+  // npm clears that cache, and a later npx run puts a newer release beside it: the service would
+  // stop for good, or run an older AgentOrg than the one the person runs.
+  if (run.cli.split(sep).includes("_npx"))
+    throw new ServiceError(
+      "The service can't run AgentOrg from npm's npx cache, which npm clears and replaces. Install it with npm install -g @agentorg/cli@next or its one line, then run agentorg start again.",
+    );
   const file = plistPath(system.userHome);
   const text = plistFor(run);
   const before = setUp(system);

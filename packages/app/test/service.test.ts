@@ -158,6 +158,32 @@ test("start refuses while the app runs on its home outside the service, wherever
   assert.ok(beside.isLoaded());
 });
 
+test("start refuses a command run from npm's npx cache, and touches nothing", async (t) => {
+  const userHome = folder(t, "agentorg-account-");
+  const home = join(userHome, "home");
+  const { system, log } = machine(userHome);
+  const npx = join(userHome, ".npm", "_npx", "0a1b2c3d", "node_modules", "@agentorg", "cli");
+  await assert.rejects(
+    start(system, { ...run(home), cli: join(npx, "dist", "src", "cli.js") }),
+    (error: Error) => {
+      assert.ok(error instanceof ServiceError);
+      assert.equal(
+        error.message,
+        "The service can't run AgentOrg from npm's npx cache, which npm clears and replaces. Install it with npm install -g @agentorg/cli@next or its one line, then run agentorg start again.",
+      );
+      return true;
+    },
+  );
+  assert.deepEqual(log, []);
+  assert.equal(existsSync(plistPath(userHome)), false);
+  assert.equal(existsSync(home), false);
+  // Installed with npm install -g, it starts.
+  const global = "/opt/homebrew/lib/node_modules/@agentorg/cli/dist/src/cli.js";
+  assert.deepEqual(await start(system, { ...run(home), cli: global }), {
+    url: "http://127.0.0.1:7731",
+  });
+});
+
 test("start asks launchd again when it refuses at first, and says where to look when it keeps refusing", async (t) => {
   const userHome = folder(t, "agentorg-account-");
   const home = join(userHome, "home");

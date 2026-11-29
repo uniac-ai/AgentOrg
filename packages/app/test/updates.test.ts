@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
 import { CLIENT, layout, recordedChannel, update } from "../src/installed.ts";
-import { checkForUpdate, DAY_MS, factPath, newer, updateLine } from "../src/updates.ts";
+import { checkForUpdate, DAY_MS, factPath, newer, updatable, updateLine } from "../src/updates.ts";
 import { folder } from "./machine.ts";
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -132,4 +132,13 @@ test("nothing is read or told where the line didn't install AgentOrg, or for a r
   assert.ok(!newer("0.0.9", "0.0.10"));
   assert.ok(newer("0.0.41-rc.2", "0.0.41-rc.1"));
   assert.ok(!newer("0.0.41-rc.1", "0.0.41"));
+});
+
+test("agentorg update moves AgentOrg only on a Mac where the line installed it, never one from npm", (t) => {
+  // From npm, with npm install -g or npx, the account has nothing of the line's.
+  const fromNpm = folder(t, "agentorg-account-");
+  assert.equal(updatable({ platform: "darwin", userHome: fromNpm }), false);
+  const { userHome } = installedOn(t, "next");
+  assert.equal(updatable({ platform: "darwin", userHome }), true);
+  assert.equal(updatable({ platform: "linux", userHome }), false);
 });
