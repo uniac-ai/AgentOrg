@@ -17,6 +17,7 @@ const SHELL_FILES = [
   "get.sh",
   "install.sh",
   "scripts/carry-mac-app.sh",
+  "scripts/check-node-sum.sh",
   "scripts/github-release.sh",
   "scripts/mac-release-check.sh",
   "scripts/smoke-packed.sh",
