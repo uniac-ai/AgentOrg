@@ -1682,6 +1682,54 @@ test("a home that has agents gets no first Assistant, and its parts stay off onc
   assert.deepEqual(await partsOn(reached), ALL_OFF);
 });
 
+test("a home whose person makes an agent while the first run waits for AgentOrg Mac gets no first Assistant", async (t) => {
+  const root = newFolder("agentorg-first-");
+  const home = newFolder("agentorg-programs-");
+  // The first run's own look at the agents, before and after its wait: the person's agent is made
+  // once the first look has found none, and the second waits for it.
+  let looks = 0;
+  let looked = () => {};
+  const firstLook = new Promise<void>((done) => {
+    looked = done;
+  });
+  let made = () => {};
+  const personMade = new Promise<void>((done) => {
+    made = done;
+  });
+  const app = await startGateway({
+    home,
+    defaultPort: 0,
+    closePackageActors,
+    startPrograms: (side, given) =>
+      startPrograms(
+        {
+          async call(slot, method, input) {
+            if (slot !== "agents" || method !== "list") return side.call(slot, method, input);
+            if (++looks > 1) await personMade;
+            const listed = await side.call(slot, method, input);
+            looked();
+            return listed;
+          },
+        },
+        { ...given, log: () => {}, computer: { path: "", ...onAMac(root) }, assistant: true },
+      ),
+  });
+  const person = personOf(app, home);
+  t.after(async () => {
+    await person.close();
+    await app.close();
+  });
+  await firstLook;
+  const mine = await createAssistant(person, "Mine");
+  made();
+  assert.deepEqual(kept(await firstMade(home)), { made: false });
+  assert.equal(looks, 2);
+  assert.deepEqual(
+    (await person.call<AgentsListed>("agents", "list")).agents.map((one) => one.agent),
+    [mine],
+  );
+});
+
 test("a turn of the first Assistant's under way as its computer is added goes on to its answer", async (t) => {
   const root = newFolder("agentorg-first-");
   // The stand-in model: the turn's first request is answered only once let go.
