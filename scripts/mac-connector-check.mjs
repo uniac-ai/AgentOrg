@@ -60,6 +60,9 @@ async function check() {
   console.log(
     `The Assistant's computer is ${bound.provider}'s ${bound.export}, ${bound.interface}.`,
   );
+  console.log(
+    `The first run's file says ${made.computer === undefined ? "nothing of its computer: it was made with it" : `computer: ${JSON.stringify(made.computer)}`}.`,
+  );
   // The connector keeps which service the computer is on, and the endpoint it reaches there.
   const instance = Object.values(
     readJson(join(home, "programs", "computer", "instances.json")) ?? {},
