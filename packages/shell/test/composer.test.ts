@@ -51,6 +51,11 @@ const parts = (page: Page, where: Where = "chat") =>
       scrolls: text.scrollHeight > text.clientHeight,
     };
   });
+/** A whole frame on: what is written has been laid out, and those watching the box's size told. */
+const drawn = (page: Page) =>
+  page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
 
 for (const where of ["chat", "floating"] as const)
   test(
@@ -138,9 +143,12 @@ test(
       }).observe(box);
     });
     await words(page, "floating").click();
-    await page.keyboard.type(
-      "The coupon is applied before the cart is priced, so a percentage coupon is taken off zero, and the order total is wrong.",
-    );
+    const sentence =
+      "The coupon is applied before the cart is priced, so a percentage coupon is taken off zero, and the order total is wrong.";
+    for (const word of sentence.split(/(?<= )/)) {
+      await page.keyboard.type(word);
+      await drawn(page);
+    }
     const seen = await page.evaluate(
       () => (window as unknown as { seen: { height: number; plus: number; send: number }[] }).seen,
     );
@@ -182,6 +190,7 @@ test(
     for (let line = 2; line <= 16; line++) {
       await page.keyboard.press("Shift+Enter");
       await page.keyboard.type(`Line ${line}`);
+      await drawn(page);
     }
     const clear = await page.evaluate(() => (window as unknown as { clear: number[] }).clear);
     // Once as it is observed, then in each frame it was taller in: lines typed within one frame
