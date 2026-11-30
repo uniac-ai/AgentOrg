@@ -32,6 +32,9 @@ jobs:
       # what it runs from a release.
       - name: Check get.sh and install.sh
         run: shellcheck get.sh install.sh
+      # install.sh's Node sum, against the one nodejs.org publishes for the file it downloads.
+      - name: install.sh pins the Node nodejs.org publishes
+        run: scripts/check-node-sum.sh
       # The published 0.0.5 the smoke starts sandboxes its Actors in a user namespace, which stock
       # Ubuntu's AppArmor restricts.
       - name: Allow unprivileged user namespaces

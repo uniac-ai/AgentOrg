@@ -226,6 +226,9 @@ test("install.sh --back refuses where it didn't install AgentOrg, no update kept
 test("install.sh pins Node by its published sum and names one release for the core and the Mac app", () => {
   const text = readFileSync(script, "utf8");
   assert.match(text, /^AGENTORG_VERSION="\d+\.\d+\.\d+"$/m);
+  // The release it names is the cli's.
+  const cli = JSON.parse(readFileSync(join(root, "packages", "app", "package.json"), "utf8"));
+  assert.equal(text.match(/^AGENTORG_VERSION="(.*)"$/m)?.[1], cli.version);
   assert.match(text, /^NODE_VERSION="24\.\d+\.\d+"$/m);
   assert.match(text, /^NODE_SHA256="[0-9a-f]{64}"$/m);
   // The Mac app's version, and its sum, or none until it is published.

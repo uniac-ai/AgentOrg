@@ -13,20 +13,20 @@
 # - 0.0.7, 0.0.8 and 0.0.9: an agent that must still run, bound as it was (to its model, a
 #   connection's tools, its computer and the web among others), whose two chats must become one
 #   conversation with the person, the one last written in, which takes a message;
-# - 0.0.10 to 0.0.42: an agent with an AgentOrg control unit, and from 0.0.14 a computer and the
-#   web, that must still run, bound as it was, whose conversation takes a message as soon as the
-#   agent is back, whose first request offers management's skill tool and control's three, and
-#   whose unit's skill is this build's;
-# and the published 0.0.42 must start again on its home as this build left it, its agent bound
+# - each version npm lists from 0.0.10 up to this build's own: an agent with an AgentOrg control
+#   unit, and from 0.0.14 a computer and the web, that must still run, bound as it was, whose
+#   conversation takes a message as soon as the agent is back, whose first request offers
+#   management's skill tool and control's three, and whose unit's skill is this build's;
+# and the newest of those must start again on its home as this build left it, its agent bound
 # as this build bound it.
 # Bound as it was, but that this build gives an agent, at the slot its settings were bound at,
 # management's skill tools in their place, and takes off the agents@1 that 0.0.39 to 0.0.41 gave
 # an agent with a control unit beside its tools: its control is those tools now.
-# Once a version is published, it gets a section here, or joins the loop of an earlier version
-# when it takes the same commands and the same is asked of this build on its home (not in the
-# change that releases it: the registry has it only after its tag). A section makes, with that
-# version's own commands, what the version let a person keep, then starts this build on that home
-# and uses it.
+# Once a version is published, it joins the last loop by itself, as npm lists it (not in the change
+# that releases it: the registry has it only after its tag). A version that takes other commands,
+# or on whose home more is asked of this build, gets a section of its own instead, and the loop
+# ends before it. A section makes, with that version's own commands, what the version let a person
+# keep, then starts this build on that home and uses it.
 # Run after `npm run build`.
 set -euo pipefail
 
@@ -768,10 +768,10 @@ for v in 0.0.7 0.0.8 0.0.9; do
   stop_app
 done
 
-# 0.0.10 to 0.0.42 keep one conversation with each agent where those before them kept chats, and
-# take the same commands, so they share this section. Each agent has an AgentOrg control unit,
-# whose skill the version copied into the home: this build brings it up to date at its first
-# start, if it isn't already. From 0.0.14 on, each also has a computer and the web, from the
+# 0.0.10 and the versions after it keep one conversation with each agent where those before them
+# kept chats, and take the same commands, so they share this section. Each agent has an AgentOrg
+# control unit, whose skill the version copied into the home: this build brings it up to date at
+# its first start, if it isn't already. From 0.0.14 on, each also has a computer and the web, from the
 # Computers Actor, which must stay bound on this build and connect again.
 # The skill as this build's AgentOrg control gives it.
 node --input-type=module -e '
@@ -779,7 +779,22 @@ node --input-type=module -e '
   process.stdout.write(skillFile("SKILL.md"));
 ' "$work/install/node_modules/@agentorg/cli/dist/node_modules/@agentorg/manager/dist/src/control.js" >"$work/delegating-now.md"
 [ -s "$work/delegating-now.md" ] || { echo "This build gave no delegating skill" >&2; exit 1; }
-for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0.0.20 0.0.21 0.0.22 0.0.23 0.0.24 0.0.25 0.0.26 0.0.27 0.0.28 0.0.29 0.0.30 0.0.31 0.0.32 0.0.33 0.0.34 0.0.35 0.0.36 0.0.37 0.0.38 0.0.39 0.0.40 0.0.41 0.0.42; do
+# The versions npm lists from 0.0.10 up to this build's own, oldest first. One published after
+# this build's version is one it doesn't know.
+published="$(npm view @agentorg/cli versions --json --cache "$work/cache")" ||
+  { echo "npm didn't list the published versions of @agentorg/cli" >&2; exit 1; }
+loop="$(node -e '
+  const parts = (v) => v.split(".").map(Number);
+  const order = (a, b) => parts(a).reduce((d, x, i) => d || x - parts(b)[i], 0);
+  const loop = [].concat(JSON.parse(process.argv[1]))
+    .filter((v) => /^\d+\.\d+\.\d+$/.test(v) && order(v, "0.0.10") >= 0 && order(v, process.argv[2]) <= 0)
+    .sort(order);
+  if (!loop.length) process.exit(1);
+  console.log(loop.join(" "));
+' "$published" "$version")" ||
+  { echo "npm lists no version of @agentorg/cli from 0.0.10 to $version: $published" >&2; exit 1; }
+echo "published from 0.0.10 to $version: $loop"
+for v in $loop; do
   step "a home the published $v made: its agent runs, bound as it was, its conversation takes a message, and its unit's skill is this build's"
   oldv="$work/old-$v"
   mkdir "$oldv"
@@ -947,8 +962,9 @@ for v in 0.0.10 0.0.11 0.0.12 0.0.13 0.0.14 0.0.15 0.0.16 0.0.17 0.0.18 0.0.19 0
   stop_app
 done
 
-# The last of the loop is 0.0.42's home, as this build left it. Going back is npm alone: the
-# published 0.0.42 starts on it, and its agent keeps its computer and web as this build bound them.
+# The last of the loop is the newest version's home, as this build left it. Going back is npm
+# alone: that published version starts on it, and its agent keeps its computer and web as this
+# build bound them.
 step "back to the published $v on its home as this build left it: its computer and web stay bound, its Computers Actor connects, and its log reports no problem"
 start_on "$was" "$homev" "$work/back-$v.log" --port 0
 back=""
