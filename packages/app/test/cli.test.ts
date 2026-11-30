@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
@@ -173,6 +173,57 @@ test("an unknown option gets the usage and starts nothing; --version prints the 
   assert.equal(version.code, 0);
   const own = JSON.parse(readFileSync(join(dirname(cli), "..", "..", "package.json"), "utf8"));
   assert.equal(version.stdout, `${own.version}\n`);
+});
+
+test("--help, -h and --version with any command print, and run nothing", async (t) => {
+  // Stand-ins that keep a line for each call: nothing of the machine's is reached, and a command
+  // that wrongly runs is seen even where it would fail.
+  const folder = mkdtempSync(join(tmpdir(), "agentorg-account-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const bin = join(folder, "bin");
+  mkdirSync(bin);
+  const called = join(folder, "called");
+  for (const name of ["launchctl", "open", "xdg-open", "curl"])
+    writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >>"${called}"\nexit 1\n`, {
+      mode: 0o755,
+    });
+  const env = { HOME: folder, PATH: `${bin}:${process.env.PATH}` };
+  const home = join(folder, "home");
+  const { version } = JSON.parse(
+    readFileSync(join(dirname(cli), "..", "..", "package.json"), "utf8"),
+  ) as { version: string };
+  const usage = (await runIn(env, "--help", "--home", home)).stdout;
+  assert.match(usage, /^Usage: agentorg \[command\]/);
+  for (const command of [
+    ["open"],
+    ["start"],
+    ["start", "--no-open"],
+    ["stop"],
+    ["status"],
+    ["update"],
+    ["update", "--back", "--yes"],
+    ["uninstall"],
+    ["uninstall", "--delete-home"],
+    ["hub"],
+    ["actors"],
+    ["bind", "a.b", "c.d"],
+    ["call", "agents", "list"],
+  ])
+    for (const [flag, said] of [
+      ["--help", usage],
+      ["-h", usage],
+      ["--version", `${version}\n`],
+    ] as const) {
+      const what = [...command, flag].join(" ");
+      const result = await runIn(env, ...command, flag, "--home", home);
+      assert.deepEqual(result, { code: 0, stdout: said, stderr: "" }, what);
+      assert.equal(existsSync(home), false, `${what} made the home`);
+      assert.equal(
+        existsSync(called),
+        false,
+        `${what} ran ${existsSync(called) && readFileSync(called, "utf8")}`,
+      );
+    }
 });
 
 test("without --home or AGENTORG_HUB_HOME, the home is agentorg in the XDG data folder", async () => {
