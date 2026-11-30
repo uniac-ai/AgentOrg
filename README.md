@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/uniac-ai/AgentOrg/main/get.sh | bas
 
 If either doesn't answer, the service is stopped and both go back to what ran before, with the home as it was. A script whose release is older than the one installed does nothing.
 
-**For a rehearsal** of a build that isn't published, `--app FILE.zip`, `--core FILE.tgz` and `--node FILE.tar.gz` take files instead of downloading them; Node's is still checked. `AGENTORG_APP_DIR` names the one folder the Mac app goes in. Until a release publishes the Mac app, the line says so and installs nothing.
+**For a rehearsal** of a build that isn't published, `--app FILE.zip`, `--core FILE.tgz` and `--node FILE.tar.gz` take files instead of downloading them; Node's is still checked. `AGENTORG_APP_DIR` names the one folder the Mac app goes in. Until a release publishes the Mac app, the line says so and installs nothing. The Mac rehearsal workflow, run by hand, does on a GitHub-hosted Mac what a release's `mac-check` job does, with AgentComputer's unsigned Mac app, and reaches that app's service through the computer connector.
 
 ## The `agentorg` command
 

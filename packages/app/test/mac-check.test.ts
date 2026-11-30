@@ -29,9 +29,9 @@ const core = `agentorg-core-${version}.tgz`;
  * release view` the release's `assets`, each a line. `ditto` unpacks an AgentOrg.app, `spctl`
  * says `spctl`'s lines, a notarized app's assessment until changed, and `codesign`, `spctl` or
  * `xcrun` fails when `fails` names it. Nothing here passes as a GitHub-hosted runner, so nothing
- * installs into an account.
+ * installs into an account. `env` is added to the script's environment.
  */
-function checking(t: test.TestContext) {
+function checking(t: test.TestContext, env: Record<string, string> = {}) {
   const at = mkdtempSync(join(tmpdir(), "agentorg-mac-check-"));
   t.after(() => rmSync(at, { recursive: true, force: true }));
   const bin = join(at, "bin");
@@ -73,7 +73,7 @@ esac`,
         "/bin/bash",
         [script, ...args],
         {
-          env: { HOME: account, PATH: `${bin}:/usr/bin:/bin`, GITHUB_OUTPUT: output },
+          env: { HOME: account, PATH: `${bin}:/usr/bin:/bin`, GITHUB_OUTPUT: output, ...env },
           timeout: 30_000,
         },
         (error, stdout, stderr) =>
@@ -126,7 +126,7 @@ test("the check takes its arguments as it says, and refuses others", async (t) =
   check.made(zip, core);
   const usage = [
     "Usage: scripts/mac-release-check.sh apple|fresh|update VERSION FROM",
-    "       scripts/mac-release-check.sh uninstall",
+    "       scripts/mac-release-check.sh uninstall|connector",
     "",
   ].join("\n");
   for (const [args, says] of [
@@ -137,6 +137,7 @@ test("the check takes its arguments as it says, and refuses others", async (t) =
     [["apple", "v0.0.31", check.from], 'Not a version: "v0.0.31".\n'],
     [["previous", version], usage],
     [["uninstall", "now"], "uninstall takes nothing.\n"],
+    [["connector", "now"], "connector takes nothing.\n"],
   ] as const) {
     const refused = await check.run(...args);
     assert.equal(refused.code, 1, args.join(" "));
@@ -145,7 +146,7 @@ test("the check takes its arguments as it says, and refuses others", async (t) =
   assert.deepEqual(check.calls(), [], "nothing is run");
 });
 
-test("fresh, update and uninstall run only on a GitHub-hosted macOS runner, never on a person's own Mac", async (t) => {
+test("fresh, update, uninstall and connector run only on a GitHub-hosted macOS runner, never on a person's own Mac", async (t) => {
   const check = checking(t);
   check.made(zip, core);
   check.releases([`v${version}`, "v0.0.30"]);
@@ -164,6 +165,12 @@ test("fresh, update and uninstall run only on a GitHub-hosted macOS runner, neve
       ),
     );
   }
+  const connector = await check.run("connector");
+  assert.equal(connector.code, 1);
+  assert.equal(
+    connector.stderr,
+    "connector uses the AgentOrg installed in this account, so it runs only on a GitHub-hosted macOS runner, never on a person's own Mac.\n",
+  );
   // Only update's reading of the releases ran: nothing was downloaded, and install.sh never ran.
   assert.deepEqual(check.calls(), [
     "gh release list --exclude-drafts --limit 100 --json tagName --jq .[].tagName",
@@ -246,6 +253,36 @@ test("an update from a release before with no install.sh, or no Mac app, is skip
   assert.equal(whole.output, "");
   assert.ok(!check.calls().some((call) => call.startsWith("gh release download")));
   assert.ok(!check.calls().some((call) => call.startsWith("bash ")), "install.sh never ran");
+});
+
+test("with FROM_BEFORE, a release before that carries no Mac app is installed with the one there, and one missing there stops the update", async (t) => {
+  const before = mkdtempSync(join(tmpdir(), "agentorg-mac-before-"));
+  t.after(() => rmSync(before, { recursive: true, force: true }));
+  const check = checking(t, { FROM_BEFORE: before });
+  check.made(zip, core);
+  check.releases([`v${version}`, "v0.0.30"]);
+  check.assets(["install.sh", "agentorg-core-0.0.30.tgz", "SHA256SUMS"]);
+  const missing = await check.run("update", version, check.from);
+  assert.equal(missing.code, 1);
+  assert.equal(
+    missing.stderr,
+    `Release v0.0.30 carries no Mac app, and ${before} has no AgentOrg-0.0.30-mac-arm64.zip to install it with.\n`,
+  );
+  // There, it goes on, as far as a person's Mac lets it, and is refused there.
+  writeFileSync(join(before, "AgentOrg-0.0.30-mac-arm64.zip"), "app");
+  const given = await check.run("update", version, check.from);
+  assert.equal(given.code, 1);
+  assert.equal(
+    given.stdout,
+    [
+      `The release before v${version} is v0.0.30.`,
+      `Release v0.0.30 carries no Mac app: its install.sh installs ${before}/AgentOrg-0.0.30-mac-arm64.zip instead.`,
+      "",
+    ].join("\n"),
+  );
+  assert.match(given.stderr, /^update installs AgentOrg into this account, so it runs only on/);
+  assert.equal(given.output, "");
+  assert.ok(!check.calls().some((call) => call.startsWith("gh release download")));
 });
 
 test("each of Apple's checks on the Mac app must pass: its signature, Gatekeeper's assessment and its notarization ticket", async (t) => {
