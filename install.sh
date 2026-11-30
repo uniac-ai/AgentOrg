@@ -239,7 +239,7 @@ install_node() {
   if [ -n "$node_file" ]; then
     cp "$node_file" "$archive"
   else
-    say "Downloading Node $NODE_VERSION…"
+    say "Downloading Node ${NODE_VERSION}…"
     curl -fsSL --retry 2 -o "$archive" "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-darwin-arm64.tar.gz" || die "Couldn't download Node."
   fi
   check_sum "$archive" "$NODE_SHA256"
@@ -285,7 +285,7 @@ install_core() {
   local version="$1" into="$ROOT/app/$1" spec="@agentorg/cli@$1"
   [ -f "$into/node_modules/@agentorg/cli/dist/src/cli.js" ] && return 0
   [ -n "$core_file" ] && spec="$core_file"
-  say "Installing AgentOrg $version…"
+  say "Installing AgentOrg ${version}…"
   PATH="$node_dir/bin:/usr/bin:/bin" NPM_CONFIG_UPDATE_NOTIFIER=false "$node_dir/bin/npm" install \
     --prefix "$work/core" --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error "$spec" >/dev/null ||
     die "Couldn't install AgentOrg $version from npm."
