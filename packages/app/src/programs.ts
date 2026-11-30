@@ -48,6 +48,8 @@ export interface ProgramsOptions {
    * with its definition, whose id is the plugin's name. For tests.
    */
   carried?: { plugin: AgentPlugin; offer: z.infer<typeof CapabilityDefinition> }[];
+  /** How long management's `agents list` waits, at most, for the creations under way. For tests. */
+  listWaitMs?: number;
 }
 
 /**
@@ -332,6 +334,7 @@ export async function startPrograms(
       log: programLog,
       templates: [ASSISTANT_TEMPLATE],
       capabilityTemplates: [ASSISTANT],
+      ...(options.listWaitMs === undefined ? {} : { listWaitMs: options.listWaitMs }),
     });
     closers.push(() => running.close());
     for (const [slot, exported] of [

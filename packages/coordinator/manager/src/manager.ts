@@ -66,6 +66,13 @@ const AGENT_CONNECTIONS = 16;
 const AGENT_SKILLS = 32;
 const AGENT_SKILL_BYTES = 1024 * 1024;
 const TOOLS_EXPORT = "tools";
+/**
+ * How long `agents list` waits, at most, for the creations under way when it is asked, so that a
+ * read caused by a new agent's Actor being made or connected lists the agent. 5 s is the page's own
+ * interval between reads of its agents; a longer wait would hold every reader of `list`, the
+ * person's command and an agent's control tools among them.
+ */
+const LIST_WAIT_MS = 5000;
 
 export interface ManagerOptions {
   hubUrl: string;
@@ -79,6 +86,8 @@ export interface ManagerOptions {
   /** Templates of capabilities the app ships, which `agents@2` offers as capabilities. */
   capabilityTemplates?: z.infer<typeof Template2>[];
   log?: Log;
+  /** How long `agents list` waits, at most, for the creations under way. For tests. */
+  listWaitMs?: number;
 }
 
 export interface Manager {
@@ -1019,6 +1028,8 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         },
 
         async list() {
+          // An agent being made is listed once it is made, or not at all if it is undone.
+          await stacks.created(options.listWaitMs ?? LIST_WAIT_MS);
           const actors = await open();
           return {
             agents: await Promise.all(
