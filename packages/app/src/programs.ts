@@ -5,8 +5,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { startComputerProvider } from "@agentorg/computer-sdk/connector";
-import { HubState, PERSON } from "@agentorg/hub";
-import type { CapabilityDefinition } from "@agentorg/interfaces";
+import { HubState } from "@agentorg/hub";
+import { type CapabilityDefinition, PERSON } from "@agentorg/interfaces";
 import { type ManagerOptions, startManager } from "@agentorg/manager";
 import { startMcpProvider } from "@agentorg/mcp";
 import { memory } from "@agentorg/memory";

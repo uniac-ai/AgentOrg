@@ -11,7 +11,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { dirname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Hub, listen, PERSON } from "@agentorg/hub";
+import { Hub, listen } from "@agentorg/hub";
 import {
   accountLogin,
   agents,
@@ -22,6 +22,7 @@ import {
   hubExports,
   hubGrants,
   llmSession,
+  PERSON,
   skills,
 } from "@agentorg/interfaces";
 import { describeInterface, Refused } from "@agentorg/sdk";
