@@ -1409,6 +1409,8 @@ const ALL_OFF = { terminal: false, files: false, screen: false, browser: false }
 const WITHOUT_YET =
   "First run: the Assistant is made without its computer, since AgentOrg's Mac app doesn't answer yet; its computer is added when it does.";
 const ADDED = "First run: the Assistant's computer is added.";
+const CONTROL_KEPT =
+  "First run: the Assistant's own agents keep the computer access its AgentOrg control was made with, none; to let them use its computer, take AgentOrg control off it and put it back.";
 /** What the first run said of the Assistant and the Mac's parts. */
 const firstLines = (said: string[]) => said.filter((line) => line.startsWith("First run: "));
 type Got = {
@@ -1498,9 +1500,11 @@ test("a fresh home's first start makes the Assistant at once while AgentOrg Mac 
     said,
     "First run: the Assistant's computer is added without the screen: ",
   );
-  // Nothing else of it changes.
+  // Nothing else of it changes: its own agents' computer access stays none, and the log says how
+  // to raise it.
   controlGiven(after.read, "none");
   assert.equal(said.filter((line) => line === ADDED).length, 1);
+  assert.equal(said.filter((line) => line === CONTROL_KEPT).length, 1);
   assert.deepEqual(
     said.filter((line) => line.includes("couldn't")),
     [],

@@ -35,10 +35,12 @@ const call = (slot, method, input) =>
 async function check() {
   // The first Assistant, once the first run has made it with its computer bound. Made before the
   // Mac app's service answered, it is made without one, and its file says `computer: "waiting"`
-  // until the computer is added.
+  // until the computer is added, at the core's next look for the service. It looks again at
+  // growing intervals, up to 30 seconds apart: a service that answers within the core's first 30
+  // seconds is found by its 60th, so this waits 90.
   let made;
   let bound;
-  for (const end = Date.now() + 60_000; !bound; await wait(500)) {
+  for (const end = Date.now() + 90_000; !bound; await wait(500)) {
     made = readJson(join(home, "programs", "assistant.json"));
     if (made?.made === false)
       throw new Error("The first run made no Assistant: the home had an agent.");
@@ -51,8 +53,8 @@ async function check() {
     if (!bound && Date.now() > end)
       throw new Error(
         made?.made
-          ? `The Assistant, ${made.agent}, had no computer bound within 60 seconds; its file says ${JSON.stringify(made)}.`
-          : `The first run made no Assistant within 60 seconds${made ? `; it got this far: ${JSON.stringify(made)}` : ""}.`,
+          ? `The Assistant, ${made.agent}, had no computer bound within 90 seconds; its file says ${JSON.stringify(made)}.`
+          : `The first run made no Assistant within 90 seconds${made ? `; it got this far: ${JSON.stringify(made)}` : ""}.`,
       );
   }
   console.log(
