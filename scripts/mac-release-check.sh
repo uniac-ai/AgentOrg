@@ -322,8 +322,8 @@ update() {
 # an agent's computer does, with no model: the computer of the Assistant the core's first run makes
 # once the app's service answers. An Actor of the check's own, bound to that computer's tools,
 # lists them, runs a command that changes nothing, and reads a file the check put in the
-# computer's workspace. It connects with the connector's own copy of the contracts, from the core
-# installed, on the Node installed with it.
+# computer's workspace. scripts/mac-connector-check.mjs does that, on the Node installed with the
+# core, connecting with the connector's own copy of the contracts from the core installed.
 connector() {
   on_runner connector "uses the AgentOrg installed in this account"
   [ -f "$LAUNCHER" ] || die "AgentOrg isn't installed in this account: there is no $LAUNCHER."
@@ -332,128 +332,7 @@ connector() {
   home="$(sed -n 's/^export AGENTORG_HUB_HOME="\${AGENTORG_HUB_HOME:-\(.*\)}"$/\1/p' "$LAUNCHER")"
   node="$ROOT/runtime/node-v$(sed -n 's/^NODE_VERSION="\(.*\)"$/\1/p' "$root/install.sh")-darwin-arm64/bin/node"
   [ -x "$node" ] || die "There is no Node at $node, where install.sh puts it."
-  if ! "$node" --input-type=module - "$LAUNCHER" "$home" "$ROOT/app/current" "$RECORD" <<'JS'; then
-import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-
-const [launcher, home, core, record] = process.argv.slice(2);
-const wait = (ms) => new Promise((done) => setTimeout(done, ms));
-const readJson = (file) => {
-  try {
-    return JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    return undefined;
-  }
-};
-// One of the person's calls, through the running app, as `agentorg call` makes it.
-const call = (slot, method, input) =>
-  JSON.parse(
-    execFileSync(launcher, ["call", slot, method, JSON.stringify(input)], { encoding: "utf8" }),
-  );
-
-async function check() {
-  // The first Assistant, once the first run has made it.
-  let made;
-  for (const end = Date.now() + 60_000; !made?.made; await wait(500)) {
-    made = readJson(join(home, "programs", "assistant.json"));
-    if (made?.made === false)
-      throw new Error("The first run made no Assistant: the home had an agent.");
-    if (Date.now() > end)
-      throw new Error(
-        `The first run made no Assistant within 60 seconds${made ? `; it got this far: ${JSON.stringify(made)}` : ""}.`,
-      );
-  }
-  const { bindings } = call("bindings", "list", { actor: made.agent });
-  const bound = bindings.find((one) => one.consumer === made.agent && one.slot === "computer");
-  if (!bound) throw new Error(`The Assistant, ${made.agent}, has no computer bound.`);
-  console.log(
-    `The Assistant's computer is ${bound.provider}'s ${bound.export}, ${bound.interface}.`,
-  );
-  // The connector keeps which service the computer is on, and the endpoint it reaches there.
-  const instance = Object.values(
-    readJson(join(home, "programs", "computer", "instances.json")) ?? {},
-  ).find((one) => one.links?.some((link) => link.actor === bound.provider));
-  const link = instance?.links.find((one) => one.actor === bound.provider);
-  const service = readJson(record);
-  if (!instance?.computer?.service?.mac || !link || !service?.url)
-    throw new Error("The connector doesn't keep that computer as one on the Mac app's service.");
-  if (new URL(link.url).origin !== new URL(service.url).origin)
-    throw new Error(
-      `The computer is at ${new URL(link.url).origin}, not the Mac app's service, at ${service.url}.`,
-    );
-  console.log(
-    `It is on the Mac app's service, ${JSON.stringify(instance.computer.service)}, at ${new URL(link.url).origin}, pid ${service.pid}.`,
-  );
-
-  const actor = call("actors", "create", {
-    name: "Connector check",
-    bindings: [{ slot: "computer", provider: bound.provider, export: bound.export }],
-  });
-  const from = createRequire(
-    join(core, "node_modules", "@agentorg", "computer-sdk", "package.json"),
-  );
-  const { connect } = await import(pathToFileURL(from.resolve("@agentorg/sdk/client")).href);
-  const { tools } = await import(pathToFileURL(from.resolve("@agentorg/sdk/interfaces")).href);
-  const client = await connect({
-    hubUrl: readFileSync(join(home, "url"), "utf8").trim(),
-    actorId: actor.actorId,
-    credential: actor.credential,
-    slots: { computer: tools },
-  });
-  try {
-    const computer = client.slots.computer;
-    for (const end = Date.now() + 30_000; !computer.bound; await wait(200))
-      if (Date.now() > end)
-        throw new Error("The check's Actor wasn't bound to the computer within 30 seconds.");
-    const { tools: listed } = await computer.call.list({});
-    console.log(`Its tools: ${listed.map((one) => one.name).join(", ")}.`);
-    const use = async (name, args) => {
-      console.log(`> ${name} ${JSON.stringify(args)}`);
-      const { output, failed } = await computer.call.call({ name, arguments: args });
-      console.log(output);
-      if (failed) throw new Error(`${name} failed.`);
-      return output;
-    };
-    const ran = await use("exec_command", {
-      cmd: 'printf "workspace=%s\\n" "$PWD"; sw_vers; id -un',
-    });
-    const workspace = /workspace=([^\n"\\]+)/.exec(ran)?.[1];
-    if (!workspace) throw new Error("The command's output doesn't say its workspace.");
-    // The file is put there from outside the connector, so it only reads.
-    const name = `connector-check-${randomBytes(4).toString("hex")}.txt`;
-    const line = `Read through the computer connector: ${randomBytes(8).toString("hex")}`;
-    writeFileSync(join(workspace, name), `${line}\n`);
-    try {
-      const read = await use("read", { path: name });
-      if (!read.includes(line)) throw new Error(`Reading ${name} didn't give what is in it.`);
-    } finally {
-      rmSync(join(workspace, name), { force: true });
-    }
-  } finally {
-    client.close();
-    try {
-      call("actors", "close", { actorId: actor.actorId });
-    } catch {
-      // Said on stderr by agentorg call; what failed before it is the error.
-    }
-  }
-  console.log(
-    "The computer connector ran a command and read a file through the Mac app's service.",
-  );
-}
-
-check().then(
-  () => process.exit(0),
-  (error) => {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
-  },
-);
-JS
+  if ! "$node" "$root/scripts/mac-connector-check.mjs" "$LAUNCHER" "$home" "$ROOT/app/current" "$RECORD"; then
     tail -n 40 "$home/logs/core.log" >&2 || true
     die "The computer connector didn't reach the Mac app's service as an agent's computer. The core's log ends as above."
   fi
