@@ -169,7 +169,7 @@ test("start refuses a command run from npm's npx cache, and touches nothing", as
       assert.ok(error instanceof ServiceError);
       assert.equal(
         error.message,
-        "The service can't run AgentOrg from npm's npx cache, which npm clears and replaces. Install it with npm install -g @agentorg/cli@next or its one line, then run agentorg start again.",
+        "The service can't run AgentOrg from npm's npx cache, which npm clears and replaces. Install this version with npm install -g @agentorg/cli@0.0.43, then run agentorg start again.",
       );
       return true;
     },

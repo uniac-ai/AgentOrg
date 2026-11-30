@@ -48,6 +48,8 @@ export interface ServiceRun {
   program: string;
   /** The app's command, `cli.js`. */
   cli: string;
+  /** That command's own version, which a refusal to run it names for installing it. */
+  version: string;
   home: string;
   /** The service's environment: its `PATH` at least. */
   env: Record<string, string>;
@@ -209,7 +211,7 @@ export async function start(
   // stop for good, or run an older AgentOrg than the one the person runs.
   if (run.cli.split(sep).includes("_npx"))
     throw new ServiceError(
-      "The service can't run AgentOrg from npm's npx cache, which npm clears and replaces. Install it with npm install -g @agentorg/cli@next or its one line, then run agentorg start again.",
+      `The service can't run AgentOrg from npm's npx cache, which npm clears and replaces. Install this version with npm install -g @agentorg/cli@${run.version}, then run agentorg start again.`,
     );
   const file = plistPath(system.userHome);
   const text = plistFor(run);

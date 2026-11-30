@@ -417,6 +417,7 @@ async function serviceCommand(name: "start" | "stop" | "status" | "update" | "un
       const { url, note } = await service.start(system, {
         program,
         cli: fileURLToPath(import.meta.url),
+        version: VERSION,
         home,
         env: { PATH: path, ...(data ? { AGENTCOMPUTER_DATA: data } : {}) },
       });
