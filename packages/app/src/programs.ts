@@ -3,6 +3,7 @@
 // Every step reads what is there before it acts, so each start converges on the same system.
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { startComputerProvider } from "@agentorg/computer-sdk/connector";
 import { HubState, PERSON } from "@agentorg/hub";
 import type { CapabilityDefinition } from "@agentorg/interfaces";
@@ -38,8 +39,8 @@ export interface ProgramsOptions {
     makes?: boolean;
   };
   /**
-   * Whether a home with no agents gets the first Assistant, once AgentOrg Mac is there. Off by
-   * default: the `agentorg` command turns it on.
+   * Whether a home with no agents gets the first Assistant, with its computer once AgentOrg Mac is
+   * there. Off by default: the `agentorg` command turns it on.
    */
   assistant?: boolean;
   /**
@@ -112,6 +113,20 @@ const ASSISTANT_TEMPLATE: NonNullable<ManagerOptions["templates"]>[number] = {
 /** The Assistant made at a home's first start, and what its file under `programs` keeps. */
 const FIRST_ASSISTANT = "Assistant";
 const MADE_FILE = "assistant.json";
+/**
+ * How far the first Assistant got. With no `made`, it isn't made yet. Made, it may say its
+ * computer: `waiting` for AgentOrg Mac to answer, then `added`, or `not added` because the agent
+ * was gone or had a computer by then. With none, it was made with its computer, or on a machine
+ * with no AgentOrg Mac to give it one.
+ */
+interface FirstMade {
+  switched?: true;
+  made?: boolean;
+  agent?: string;
+  computer?: "waiting" | "added" | "not added";
+}
+/** How long a fresh home's first start gives AgentOrg Mac's service before it makes the Assistant without it. */
+const MAC_ANSWERS_MS = 3000;
 /** The parts of this machine the first Assistant uses, switched on in AgentOrg Mac once. */
 const FIRST_PARTS = ["terminal", "files", "screen"];
 /**
@@ -336,21 +351,26 @@ export async function startPrograms(
   });
 
   /**
-   * The first Assistant, on a home with no agents: once AgentOrg Mac's service answers, its parts
-   * are switched on, once, and one agent is made with its computer, the screen when it can be
-   * had, the web, its own agents, and memory. The file under `programs` says how far it got, so
-   * a start that didn't finish goes on from there without switching anything again. A home that
-   * has agents, or gets one while the app waits, gets none.
+   * The first Assistant, on a home with no agents. AgentOrg Mac's service is given a few seconds
+   * to answer. If it does, its parts are switched on, once, and one agent is made with its
+   * computer, the screen when it can be had, the web, its own agents, and memory. If it doesn't,
+   * the agent is made at once with all of that but the computer, and its agents can have no
+   * computer access, since they can do no more than its own computer. On a Mac, the app goes on
+   * waiting, at this start and the next ones, and once AgentOrg Mac answers, its parts are switched
+   * on and the computer is added to that agent, unless it is gone or has a computer already. A
+   * service the person runs is never one it is given. The file under `programs` says how far it
+   * got, so a start that didn't finish goes on from there without switching anything again. A home
+   * that has agents gets none.
    */
   const made = join(root, MADE_FILE);
   const kept = (() => {
     try {
-      return JSON.parse(readFileSync(made, "utf8")) as { switched?: true; made?: boolean };
+      return JSON.parse(readFileSync(made, "utf8")) as FirstMade;
     } catch {
       return {};
     }
   })();
-  const mark = (what: { switched?: true; made?: boolean; agent?: string }) => {
+  const mark = (what: FirstMade) => {
     writeFileSync(`${made}.tmp`, JSON.stringify({ ...what, at: new Date().toISOString() }), {
       mode: 0o600,
       flush: true,
@@ -358,51 +378,173 @@ export async function startPrograms(
     renameSync(`${made}.tmp`, made);
   };
   const stopAssisting = new AbortController();
+  /** A first run's line, said unless the app is closing. */
+  const say = (line: string) => {
+    if (!stopAssisting.signal.aborted) log(line);
+  };
   const firstAssistant = async () => {
-    if (!options.assistant || kept.made !== undefined) return;
+    if (!options.assistant) return;
     if (!agents || !computer || !management || !computerProvider) return;
+    const provider = computerProvider;
+    const switchOn = async () => {
+      for (const part of await provider.switchOn(FIRST_PARTS))
+        log(
+          `First run: this Mac's ${part} couldn't be switched on in AgentOrg; switch it on there.`,
+        );
+    };
+    /** Why the screen can't be had now, as the computer unit's form says, if it can't. */
+    const noScreen = async () => {
+      type Option = { value: unknown; unavailable?: string };
+      const { units } = await call<{
+        units: { id: string; provider: string; form: { id: string; options?: Option[] }[] }[];
+      }>("agents", "units");
+      const form = units.find((one) => one.id === "computer" && one.provider === computer)?.form;
+      const option = form
+        ?.find((one) => one.id === "screen")
+        ?.options?.find((one) => one.value === "on");
+      return option ? option.unavailable : "It has no screen on.";
+    };
+    const computerUnit = (screen: boolean) => ({
+      provider: computer,
+      unit: "computer",
+      values: { access: "terminal", screen: screen ? "on" : "off", ownBrowser: "none" },
+    });
+    /**
+     * All but the computer. Its agents can do no more than its own computer, so control's access
+     * is its computer's: with none, none.
+     */
+    const rest = (access = FIRST_CONTROL.access) => [
+      { provider: computer, unit: "web", values: { service: "exa" } },
+      { provider: management, unit: "control", values: { ...FIRST_CONTROL, access } },
+      // Management's Memory unit asks nothing: it is named with no values.
+      { provider: management, unit: "memory" },
+    ];
+    const stackOf = (units: unknown[]) => ({
+      base: { provider: agents, creatable: "assistant" },
+      template: "assistant",
+      units,
+    });
+
+    /** Why the computer isn't to be added to `agent`, if it isn't: it is gone, or has one. */
+    const notToAdd = async (agent: string) => {
+      const { agents: listed } = await call<{ agents: { agent: string }[] }>("agents", "list");
+      if (!listed.some((one) => one.agent === agent)) return "it is gone";
+      const { units, capabilities = [] } = await call<{
+        units: { unit: string }[];
+        capabilities?: { id: string }[];
+      }>("agents", "get", { agent });
+      if (
+        units.some((one) => one.unit === "computer") ||
+        capabilities.some((one) => one.id === "computer")
+      )
+        return "it has a computer already";
+      return undefined;
+    };
+    /**
+     * Once AgentOrg Mac answers, its parts are switched on, if they weren't, and the computer is
+     * added to `agent`, made without it, unless it is gone or has one. A turn of its under way goes
+     * on: the add gives it the computer's tools from its next request.
+     */
+    const addLater = async (agent: string, switched: boolean, answers: Promise<boolean>) => {
+      // The app is closing, or this machine has no AgentOrg Mac now: it is looked for again at the
+      // next start.
+      if (!(await answers)) return;
+      const notAdded = async (why: string) => {
+        mark({ made: true, agent, ...(switched ? { switched } : {}), computer: "not added" });
+        say(`First run: the Assistant's computer isn't added: ${why}.`);
+      };
+      try {
+        const not = await notToAdd(agent);
+        if (not) return await notAdded(not);
+        if (!switched) {
+          await switchOn();
+          switched = true;
+          mark({ made: true, agent, switched, computer: "waiting" });
+        }
+        if (stopAssisting.signal.aborted) return;
+        const without = await noScreen();
+        try {
+          await call("agents", "addUnit", { agent, unit: computerUnit(!without) });
+        } catch (error) {
+          // It went, or was given a computer, meanwhile.
+          const not = await notToAdd(agent);
+          if (not) return await notAdded(not);
+          throw error;
+        }
+        mark({ made: true, agent, switched, computer: "added" });
+        say("First run: the Assistant's computer is added.");
+        if (without)
+          say(`First run: the Assistant's computer is added without the screen: ${without}`);
+        // Its control is left as it was made, which taking it off would undo for the agents it
+        // made: their access stays none until the person puts control back.
+        const { units } = await call<{
+          units: { unit: string; values: Record<string, unknown> }[];
+        }>("agents", "get", { agent }).catch(() => ({ units: [] }));
+        if (units.some((one) => one.unit === "control" && one.values.access === "none"))
+          say(
+            "First run: the Assistant's own agents keep the computer access its AgentOrg control was made with, none; to let them use its computer, take AgentOrg control off it and put it back.",
+          );
+      } catch (error) {
+        say(
+          `First run: the Assistant's computer couldn't be added: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    };
+
+    // Made without its computer at a start before: it waits for AgentOrg Mac again.
+    if (kept.made === true && kept.computer === "waiting" && kept.agent)
+      return addLater(
+        kept.agent,
+        kept.switched === true,
+        provider.macService(stopAssisting.signal),
+      );
+    if (kept.made !== undefined) return;
     const someThere = async () =>
       (await call<{ agents: unknown[] }>("agents", "list")).agents.length > 0;
     const none = () => mark({ ...kept, made: false });
     if (await someThere()) return none();
-    if (!(await computerProvider.macService(stopAssisting.signal))) return;
-    // The person may have made one while the app waited.
+    // Waited for once: what is made without the computer is given it from the same wait.
+    const answers = provider.macService(stopAssisting.signal);
+    const given = new AbortController();
+    const answered = await Promise.race([
+      answers,
+      delay(MAC_ANSWERS_MS, undefined, { signal: given.signal }).catch(() => undefined),
+    ]);
+    given.abort();
+    if (stopAssisting.signal.aborted) return;
+    // The person may have made one meanwhile.
     if (await someThere()) return none();
-    if (!kept.switched) {
-      for (const part of await computerProvider.switchOn(FIRST_PARTS))
-        log(
-          `First run: this Mac's ${part} couldn't be switched on in AgentOrg; switch it on there.`,
+
+    if (!answered) {
+      // AgentOrg Mac hasn't answered, or this machine has none: it is made without a computer.
+      const onMac = answered === undefined;
+      const { agent } = await call<{ agent: string }>("agents", "create", {
+        stack: stackOf(rest("none")),
+        name: FIRST_ASSISTANT,
+      });
+      mark({
+        ...(kept.switched ? { switched: kept.switched } : {}),
+        made: true,
+        agent,
+        ...(onMac ? { computer: "waiting" as const } : {}),
+      });
+      if (!onMac)
+        return say(
+          "First run: the Assistant is made without a computer: this machine has no AgentOrg Mac app to give it one. A computer can be added to it on the page.",
         );
+      say(
+        "First run: the Assistant is made without its computer, since AgentOrg's Mac app doesn't answer yet; its computer is added when it does.",
+      );
+      return addLater(agent, kept.switched === true, answers);
+    }
+
+    if (!kept.switched) {
+      await switchOn();
       mark({ switched: true });
     }
     if (stopAssisting.signal.aborted) return;
-    type Option = { value: unknown; unavailable?: string };
-    const { units } = await call<{
-      units: { id: string; provider: string; form: { id: string; options?: Option[] }[] }[];
-    }>("agents", "units");
-    const form = units.find((one) => one.id === "computer" && one.provider === computer)?.form;
-    const why = (field: string, value: string) => {
-      const option = form
-        ?.find((one) => one.id === field)
-        ?.options?.find((one) => one.value === value);
-      return option ? option.unavailable : `It has no ${field} ${value}.`;
-    };
-    const noScreen = why("screen", "on");
-    const stack = {
-      base: { provider: agents, creatable: "assistant" },
-      template: "assistant",
-      units: [
-        {
-          provider: computer,
-          unit: "computer",
-          values: { access: "terminal", screen: noScreen ? "off" : "on", ownBrowser: "none" },
-        },
-        { provider: computer, unit: "web", values: { service: "exa" } },
-        { provider: management, unit: "control", values: FIRST_CONTROL },
-        // Management's Memory unit asks nothing: it is named with no values.
-        { provider: management, unit: "memory" },
-      ],
-    };
+    const without = await noScreen();
+    const stack = stackOf([computerUnit(!without), ...rest()]);
     // Why this computer can't be had now, if it can't: its unit's check says.
     const { problems } = await call<{ problems: { unit?: number; message: string }[] }>(
       "agents",
@@ -416,7 +558,7 @@ export async function startPrograms(
       name: FIRST_ASSISTANT,
     });
     mark({ switched: true, made: true, agent });
-    if (noScreen) log(`First run: the Assistant was made without the screen: ${noScreen}`);
+    if (without) log(`First run: the Assistant was made without the screen: ${without}`);
   };
   const assisting = firstAssistant().catch((error: unknown) => {
     if (!stopAssisting.signal.aborted)

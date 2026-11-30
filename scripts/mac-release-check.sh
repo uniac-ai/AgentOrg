@@ -319,11 +319,12 @@ update() {
 }
 
 # The computer connector, which runs in the core's own process, reaching the Mac app's service as
-# an agent's computer does, with no model: the computer of the Assistant the core's first run makes
-# once the app's service answers. An Actor of the check's own, bound to that computer's tools,
-# lists them, runs a command that changes nothing, and reads a file the check put in the
-# computer's workspace. scripts/mac-connector-check.mjs does that, on the Node installed with the
-# core, connecting with the connector's own copy of the contracts from the core installed.
+# an agent's computer does, with no model: the computer of the Assistant the core's first run makes,
+# made with it or added to it once the app's service answers. An Actor of the check's own, bound to
+# that computer's tools, lists them, runs a command that changes nothing, and reads a file the
+# check put in the computer's workspace. scripts/mac-connector-check.mjs does that, on the Node
+# installed with the core, connecting with the connector's own copy of the contracts from the core
+# installed.
 connector() {
   on_runner connector "uses the AgentOrg installed in this account"
   [ -f "$LAUNCHER" ] || die "AgentOrg isn't installed in this account: there is no $LAUNCHER."

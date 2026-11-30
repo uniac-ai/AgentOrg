@@ -263,7 +263,7 @@ async function runApp() {
       home,
       ...(port === undefined ? {} : { port: Number(port) }),
       ...(frontend === undefined ? {} : { frontend }),
-      // A home with no agents gets the Assistant once AgentOrg Mac is there.
+      // A home with no agents gets the Assistant, and its computer once AgentOrg Mac is there.
       firstRun: { assistant: true },
     });
   } catch (error) {

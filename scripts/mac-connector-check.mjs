@@ -4,11 +4,12 @@
 //   node scripts/mac-connector-check.mjs LAUNCHER HOME CORE RECORD
 //
 // LAUNCHER is the installed `agentorg`, HOME the home it names, CORE the core installed and RECORD
-// the Mac app's server.json. It waits for the Assistant the core's first run makes, and checks
-// that the connector keeps that Assistant's computer on the Mac app's service. Then an Actor of its
-// own, bound to that computer's tools and connected with the connector's own copy of the contracts
-// from CORE, lists them, runs a command that changes nothing, and reads a file this puts in the
-// computer's workspace. The Actor is closed at the end.
+// the Mac app's server.json. It waits for the Assistant the core's first run makes and for its
+// computer, which the first run adds once the Mac app's service answers if it made the Assistant
+// before that, and checks that the connector keeps that computer on the Mac app's service. Then
+// an Actor of its own, bound to that computer's tools and connected with the connector's own copy
+// of the contracts from CORE, lists them, runs a command that changes nothing, and reads a file
+// this puts in the computer's workspace. The Actor is closed at the end.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -32,20 +33,30 @@ const call = (slot, method, input) =>
   );
 
 async function check() {
-  // The first Assistant, once the first run has made it.
+  // The first Assistant, once the first run has made it with its computer bound. Made before the
+  // Mac app's service answered, it is made without one, and its file says `computer: "waiting"`
+  // until the computer is added, at the core's next look for the service. It looks again at
+  // growing intervals, up to 30 seconds apart: a service that answers within the core's first 30
+  // seconds is found by its 60th, so this waits 90.
   let made;
-  for (const end = Date.now() + 60_000; !made?.made; await wait(500)) {
+  let bound;
+  for (const end = Date.now() + 90_000; !bound; await wait(500)) {
     made = readJson(join(home, "programs", "assistant.json"));
     if (made?.made === false)
       throw new Error("The first run made no Assistant: the home had an agent.");
-    if (Date.now() > end)
+    if (made?.computer === "not added")
+      throw new Error(`The first run added no computer to the Assistant: ${JSON.stringify(made)}.`);
+    if (made?.made && made.computer !== "waiting") {
+      const { bindings } = call("bindings", "list", { actor: made.agent });
+      bound = bindings.find((one) => one.consumer === made.agent && one.slot === "computer");
+    }
+    if (!bound && Date.now() > end)
       throw new Error(
-        `The first run made no Assistant within 60 seconds${made ? `; it got this far: ${JSON.stringify(made)}` : ""}.`,
+        made?.made
+          ? `The Assistant, ${made.agent}, had no computer bound within 90 seconds; its file says ${JSON.stringify(made)}.`
+          : `The first run made no Assistant within 90 seconds${made ? `; it got this far: ${JSON.stringify(made)}` : ""}.`,
       );
   }
-  const { bindings } = call("bindings", "list", { actor: made.agent });
-  const bound = bindings.find((one) => one.consumer === made.agent && one.slot === "computer");
-  if (!bound) throw new Error(`The Assistant, ${made.agent}, has no computer bound.`);
   console.log(
     `The Assistant's computer is ${bound.provider}'s ${bound.export}, ${bound.interface}.`,
   );
