@@ -1,0 +1,34 @@
+{
+  "name": "@agentorg/gateway",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The person's gateway: a Hub in its process, the person's one channel to it, and the pages and sockets the person's UIs reach on loopback.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src",
+    "static"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "test": "node --test --test-timeout=120000 \"dist/test/**/*.test.js\""
+  },
+  "dependencies": {
+    "@agentorg/hub": "0.0.0",
+    "@agentorg/interfaces": "0.0.0",
+    "@agentorg/sdk": "0.0.0",
+    "ws": "^8.22.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  }
+}

@@ -11,15 +11,7 @@
       "packages/coordinator/hub",
       "packages/coordinator/manager",
       "packages/coordinator/mcp",
-      "packages/app/src/gateway.ts",
-      "packages/app/src/api.ts",
-      "packages/app/src/live.ts",
-      "packages/app/src/notes.ts",
-      "packages/app/src/oauth.ts",
-      "packages/app/src/signin.ts",
-      "packages/app/static",
-      "packages/app/test/api.test.ts",
-      "packages/app/test/oauth.test.ts"
+      "packages/coordinator/gateway"
     ],
     "agent provider": [
       "packages/agent-provider/assistant",

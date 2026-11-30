@@ -24,6 +24,7 @@ import test, { after } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Computer } from "@agentorg/computer-sdk";
+import { startGateway } from "@agentorg/gateway";
 import { HubState, PERSON } from "@agentorg/hub";
 import {
   agents,
@@ -41,7 +42,6 @@ import { completed, fakeOpenAI, type Script } from "chatgpt/fake-openai";
 import type { Context } from "cordis";
 import WebSocket from "ws";
 import { z } from "zod";
-import { startGateway } from "../src/gateway.ts";
 import { type App, type ProgramsOptions, startApp } from "../src/index.ts";
 import { closePackageActors, FIRST_CONTROL, startPrograms } from "../src/programs.ts";
 
@@ -403,6 +403,7 @@ test("on a home whose providers are no longer exposed to management, as after an
   const app = await startGateway({
     home: s.home,
     defaultPort: 0,
+    version: "0.0.0-test",
     closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(
@@ -617,6 +618,7 @@ test("the same right after an upgrade-style start, its bindings there before man
   const app = await startGateway({
     home: held.s.home,
     defaultPort: 0,
+    version: "0.0.0-test",
     closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(
@@ -1724,6 +1726,7 @@ test("a home whose person makes an agent while the first run waits for AgentOrg 
   const app = await startGateway({
     home,
     defaultPort: 0,
+    version: "0.0.0-test",
     closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(
@@ -2828,6 +2831,7 @@ test("a creation held past the bound: agents list answers at the bound without i
   const app = await startGateway({
     home,
     defaultPort: 0,
+    version: "0.0.0-test",
     closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(side, {

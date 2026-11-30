@@ -55,15 +55,11 @@ const STATIC = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "static
  * frontend says the one it speaks in its `frontend.json`; one with none speaks the first.
  */
 export const FRONTEND_CONTRACT = 1;
-/** This core's version, which its own frontend has too. */
-const VERSION = (
-  JSON.parse(readFileSync(join(STATIC, "..", "package.json"), "utf8")) as { version: string }
-).version;
 /**
  * The frontend to serve: the folder given, else none. A folder that isn't a frontend, or speaks
- * another contract, is refused with what goes together.
+ * another contract, is refused with what goes together: `version` is this core's.
  */
-export function frontendOf(given?: string): string | undefined {
+export function frontendOf(given: string | undefined, version: string): string | undefined {
   const folder = given === undefined ? undefined : resolve(given);
   if (folder === undefined) return undefined;
   if (!existsSync(join(folder, "index.html")))
@@ -77,10 +73,10 @@ export function frontendOf(given?: string): string | undefined {
   }
   if (said === null || typeof said !== "object" || Array.isArray(said))
     throw new Error(`${folder}'s frontend.json can't be read.`);
-  const { version, contract = 1 } = said as { version?: unknown; contract?: unknown };
+  const { version: its, contract = 1 } = said as { version?: unknown; contract?: unknown };
   if (contract !== FRONTEND_CONTRACT)
     throw new Error(
-      `The frontend in ${folder}${typeof version === "string" ? `, ${version},` : ""} speaks contract ${JSON.stringify(contract)}, and this core, ${VERSION}, speaks contract ${FRONTEND_CONTRACT}. Use the frontend of the same release as the core.`,
+      `The frontend in ${folder}${typeof its === "string" ? `, ${its},` : ""} speaks contract ${JSON.stringify(contract)}, and this core, ${version}, speaks contract ${FRONTEND_CONTRACT}. Use the frontend of the same release as the core.`,
     );
   return folder;
 }
@@ -121,6 +117,8 @@ export interface GatewayOptions<P extends Started> {
   defaultPort?: number;
   /** The frontend's folder, if there is one to serve. */
   frontend?: string;
+  /** This core's version, which its own frontend has too: the release it comes in. */
+  version: string;
   /** Close the Actors an earlier release left running in the home: before the Hub opens. */
   closePackageActors: (home: string) => void;
   /**
@@ -191,7 +189,7 @@ export async function startGateway<P extends Started>(
 ): Promise<Gateway<P>> {
   const { closePackageActors, startPrograms } = options;
   // Before anything is opened: a frontend that won't do refuses the start.
-  const frontend = frontendOf(options.frontend);
+  const frontend = frontendOf(options.frontend, options.version);
   const home = resolve(options.home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
   closePackageActors(home);
@@ -459,7 +457,7 @@ export async function startGateway<P extends Started>(
   writePrivate(join(home, "cli-token"), `${signIn.cliToken}\n`);
   writePrivate(
     join(home, "app.json"),
-    `${JSON.stringify({ url: origin, pid: process.pid, version: VERSION })}\n`,
+    `${JSON.stringify({ url: origin, pid: process.pid, version: options.version })}\n`,
   );
 
   let closing: Promise<void> | undefined;

@@ -22,8 +22,7 @@
     "agentorg": "dist/src/cli.js"
   },
   "files": [
-    "dist/src",
-    "static"
+    "dist/src"
   ],
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
@@ -31,6 +30,7 @@
   },
   "dependencies": {
     "@agentorg/computer-sdk": "0.0.42",
+    "@agentorg/gateway": "0.0.0",
     "@agentorg/hub": "0.0.0",
     "@agentorg/interfaces": "0.0.0",
     "@agentorg/manager": "0.0.0",
