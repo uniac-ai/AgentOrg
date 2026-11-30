@@ -24,9 +24,10 @@
 //
 // What it only notes, each on a line that starts `noted:`, and never fails on: whether the first
 // screen is empty or shows a first agent, once the core has had the time to make a fresh home's
-// first agent; that the page's own script tries eval as it loads, which the core's policy
-// refuses; whether the page shows a version; which template the agent was made from and what the
-// Create card said.
+// first agent, and how long after the app's start the core listed that agent and the page showed
+// its conversation; that the page's own script tries eval as it loads, which the core's policy
+// refuses; whether the page shows a version; which template the agent was made from, what the
+// Create card said, and how long after Create's press the agent's row was in Team.
 //
 // What it does not prove: `agentorg`'s own start, which the smoke runs. The command line can't be
 // given a model, so the app is started here from the installed package's `startApp` as cli.js
@@ -727,7 +728,8 @@ try {
       // Which first screen this is, a note either way. The core is first given its time to make
       // the home's first agent, so the walk doesn't race it: once the person has made an agent,
       // the core makes none. Then the page, which loaded before that agent was there, is given
-      // the time to show its conversation, with no reload.
+      // the time to show its conversation, with no reload. Both moments are noted, from the app's
+      // start, as the walk met them: the core's list read with the agent in it, then that wait over.
       try {
         let made;
         let took;
@@ -744,6 +746,7 @@ try {
               () => true,
               () => false,
             ));
+        const showed = Date.now() - started;
         let first;
         for (const name of open ? made : [])
           if (await the("conversationWith", page, name).isVisible()) first ??= name;
@@ -751,7 +754,7 @@ try {
           made.length === 0
             ? `the first screen is empty: no agent was made within ${seconds(FIRST_AGENT_WAIT)}`
             : first
-              ? `the first screen shows a first agent: ${first}, made ${seconds(took)} after the app started`
+              ? `the first screen shows a first agent: ${first}, made ${seconds(took)} after the app started and shown on the page at ${seconds(showed)}`
               : `the first screen shows no agent, though one was made: ${made.join(", ")}`,
         );
       } catch (error) {
@@ -842,8 +845,10 @@ try {
       await page.keyboard.type(PURPOSE);
       // What Create does: it says why not on its card, or its window closes on the agent made.
       // Neither is expected: whichever comes is taken, and it is given `WAIT` to come.
+      let pressedAt = 0;
       const pressed = async () => {
         await press(create);
+        pressedAt = Date.now();
         const refusal = the("refusal", card);
         const came = await Promise.race([
           refusal.waitFor({ state: "visible", timeout: WAIT }).then(
@@ -881,6 +886,7 @@ try {
       // In Team under its own name, wherever its row is, and running: its row and its page say
       // so in the page's words, and the core lists it as running.
       const row = await shown(the("agentRow", the("agents", team), AGENT));
+      const rowTook = Date.now() - pressedAt;
       await press(row);
       await shown(the("agentName", the("place", page), AGENT));
       await says(the("state", the("place", page)), PAGE.words.running);
@@ -892,17 +898,19 @@ try {
           `it lists: ${JSON.stringify(mine.map((one) => one.status))}`,
         );
       // The note says the template it was made from and what the card said; made at once, also
-      // what its computer is, as the core says.
+      // what its computer is, as the core says; and how long after the press of Create that made
+      // it, the last one, its row was shown in Team.
       let computer = "";
       if (refused === undefined) {
         const { units } = await person("agents", "get", { agent: mine[0].agent }).catch(() => ({}));
         const one = units?.find((unit) => unit.unit === "computer");
         computer = `; its computer: ${one ? JSON.stringify(one.values ?? {}) : units ? "none" : "not read"}`;
       }
+      const inTeam = `its row was in Team ${seconds(rowTook)} after Create was pressed`;
       noted(
         refused === undefined
-          ? `${AGENT} was made from the ${from} template: Create said nothing${computer}`
-          : `${AGENT} was made from the ${from} template: asked for from ${asked}, the Create card said: ${refused}`,
+          ? `${AGENT} was made from the ${from} template: Create said nothing${computer}; ${inTeam}`
+          : `${AGENT} was made from the ${from} template: asked for from ${asked}, the Create card said: ${refused}; ${inTeam} again`,
       );
     },
   );
