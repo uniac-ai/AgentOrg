@@ -2075,6 +2075,9 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
     close: async () => {
       for (const ws of lives.clients) ws.terminate();
       for (const socket of sockets.clients) socket.terminate();
+      // A page left open can hold a connection that has asked nothing yet: one it opened and never
+      // used, or one about to become a socket. Closing would wait for it, so those are ended too.
+      server.closeAllConnections();
       await new Promise((done) => server.close(done));
     },
   };
