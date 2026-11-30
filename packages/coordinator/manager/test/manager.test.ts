@@ -1372,7 +1372,8 @@ for (const [step, arrange] of FAILURES)
   });
 
 test("mid-creation the agent can't be seen or saved, and its settings are already bound", async (t) => {
-  const s = await setup(t);
+  // The list is read from inside the creation, which it waits for at most this long.
+  const s = await setup(t, { listWaitMs: 100 });
   await s.calls.skills.add({ files: { "SKILL.md": SKILL("other") } });
   const { agent: bystander } = await s.calls.agents.create({
     stack: { base: s.base, units: [] },

@@ -32,8 +32,9 @@ import {
   SKILL_FILE_MAX,
   SkillName,
   SkillPath,
+  unitProvider,
 } from "@agentorg/interfaces";
-import { defineInterface, describeInterface, event, method } from "@agentorg/sdk";
+import { defineInterface, describeInterface, event, method, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import type { AgentPlugin } from "assistant/plugins";
 import { completed, fakeOpenAI, type Script } from "chatgpt/fake-openai";
@@ -60,13 +61,20 @@ function personOf(app: App, home: string) {
   let id = 0;
   const waiting = new Map<number, (reply: Reply) => void>();
   const heard: Reply[] = [];
+  const hearing = new Set<(reply: Reply) => void>();
   socket.on("message", (data) => {
     const reply = JSON.parse(String(data)) as Reply;
-    if (reply.sub !== undefined) heard.push(reply);
-    else if (reply.id !== undefined) waiting.get(reply.id)?.(reply);
+    if (reply.sub !== undefined) {
+      heard.push(reply);
+      for (const one of hearing) one(reply);
+    } else if (reply.id !== undefined) waiting.get(reply.id)?.(reply);
   });
   return {
     heard,
+    /** Be told of each event as it is heard. */
+    hear(listener: (reply: Reply) => void) {
+      hearing.add(listener);
+    },
     close: async () => {
       await opened;
       socket.close();
@@ -2643,4 +2651,229 @@ test("a computer mounted on agents@2 gives the agent and the person what the sam
   assert.equal(held(after), undefined);
   assert.deepEqual(after.skills, []);
   assert.deepEqual(after.mcp, []);
+});
+
+/**
+ * The page's list of agents, as it reads it: again on each of the Hub's `actors` `changed`. Each
+ * read is kept with the Actor its event named, and lists the agents' ids, or none if refused.
+ */
+async function readsAsThePage(person: Person) {
+  const reads: { actor: string; listed: Promise<string[] | undefined> }[] = [];
+  const sub = await person.subscribe("actors", "changed");
+  person.hear((reply) => {
+    if (reply.sub !== sub || !reply.payload) return;
+    reads.push({
+      actor: (reply.payload as { actor: string }).actor,
+      listed: person.call<AgentsListed>("agents", "list").then(
+        ({ agents: listed }) => listed.map((one) => one.agent),
+        () => undefined,
+      ),
+    });
+  });
+  return reads;
+}
+/** The base the person's Create makes an agent from. */
+async function assistantBase(person: Person) {
+  const { creatables } = await person.call<{ creatables: { provider: string; id: string }[] }>(
+    "agents",
+    "creatable",
+  );
+  const [assistant] = creatables as [{ provider: string; id: string }];
+  return { provider: assistant.provider, creatable: assistant.id };
+}
+/**
+ * A unit provider of the test's own, exposed to management: its one unit runs `step` as it is
+ * applied, which can hold the creation or fail it.
+ */
+async function heldUnit(t: test.TestContext, app: App, person: Person, management: string) {
+  const made = app.hub.state.createActor(PERSON, { name: "Held", bindings: [] });
+  const held = { step: async () => {}, unit: { provider: made.actorId, unit: "held", values: {} } };
+  const joined = await connect({
+    hubUrl: app.hubUrl,
+    actorId: made.actorId,
+    credential: made.credential as string,
+    exports: { provider: unitProvider },
+    start(ctx) {
+      ctx.exports.provider.implement({
+        units: () => ({
+          units: [
+            {
+              id: "held",
+              title: "Held",
+              description: "Applied once the test lets it.",
+              form: [],
+              needs: [],
+              gives: { slots: [], skills: [], results: [] },
+            },
+          ],
+        }),
+        skill: () => {
+          throw new Refused("unknown", "It has no skills.");
+        },
+        check: () => ({ problems: [] }),
+        async apply() {
+          await held.step();
+          return { instance: "held-1", connections: [], results: [] };
+        },
+        status: () => ({ state: "connected" as const, connections: [] }),
+        live: () => {
+          throw new Refused("unknown", "Nothing of it opens live.");
+        },
+        remove: () => ({}),
+      });
+    },
+  });
+  t.after(() => joined.close());
+  await person.call("grants", "expose", {
+    provider: made.actorId,
+    export: "provider",
+    to: management,
+  });
+  await until(
+    async () =>
+      (
+        await person.call<{ units: { id: string; provider: string }[] }>("agents", "units")
+      ).units.some((one) => one.provider === made.actorId),
+    "management to offer the held unit",
+  );
+  return held;
+}
+
+test("each read of the agents the Hub's actors event causes while an agent is made, as the page reads, lists it", async (t) => {
+  const s = await open(t);
+  const { person } = await s.start();
+  const reads = await readsAsThePage(person);
+  const from = reads.length;
+  const agent = await createAssistant(person, "Newcomer");
+  // Its events are the creation's own: each read one causes comes after the creation began.
+  const caused = reads.slice(from).filter((one) => one.actor === agent);
+  assert.ok(caused.length >= 2, `the agent made and connected: ${caused.length} events`);
+  for (const [n, one] of caused.entries())
+    assert.ok((await one.listed)?.includes(agent), `the read caused by event ${n + 1}`);
+});
+
+test("a creation that fails is never listed by a read its events cause, and the list still answers", async (t) => {
+  const s = await open(t);
+  const { person, app, ran } = await s.start();
+  const held = await heldUnit(t, app, person, ran?.management as string);
+  held.step = async () => {
+    throw new Refused("failed", "On cue.");
+  };
+  const reads = await readsAsThePage(person);
+  const from = reads.length;
+  await assert.rejects(
+    person.call("agents", "create", {
+      stack: { base: await assistantBase(person), units: [held.unit] },
+      name: "Undone",
+    }),
+  );
+  const caused = reads.slice(from);
+  const made = new Set(caused.map((one) => one.actor));
+  assert.ok(made.size >= 1, "the creation's Actor was made");
+  for (const one of caused) {
+    const listed = await one.listed;
+    assert.ok(listed, "the list answers");
+    assert.ok(!listed.some((agent) => made.has(agent)), "the undone agent is listed");
+  }
+  assert.deepEqual((await person.call<AgentsListed>("agents", "list")).agents, []);
+});
+
+test("a first Assistant made with the page open is listed by each read its events cause", async (t) => {
+  const home = newFolder("agentorg-programs-");
+  const app = await startApp({
+    home,
+    defaultPort: 0,
+    firstRun: {
+      log: () => {},
+      computer: { path: "", ...onAMac(newFolder("agentorg-first-"), null) },
+      assistant: true,
+    },
+  });
+  const person = personOf(app, home);
+  t.after(async () => {
+    await person.close();
+    await app.close();
+  });
+  // Subscribed as the app starts, before the Assistant is made.
+  const reads = await readsAsThePage(person);
+  const agent = (await firstMade(home)).agent as string;
+  const from = reads.findIndex((one) => one.actor === agent);
+  assert.ok(from >= 0, "an event about the Assistant was heard");
+  // From its Actor's first event on, each is the creation's, or comes after it.
+  const caused = reads.slice(from);
+  assert.ok(caused.length >= 2, `${caused.length} events`);
+  for (const [n, one] of caused.entries())
+    assert.ok((await one.listed)?.includes(agent), `the read caused by event ${n + 1}`);
+});
+
+/** How long `agents list` waits for a creation in the test that holds one past it. */
+const LIST_WAIT_MS = 300;
+
+test("a creation held past the bound: agents list answers at the bound without it, and lists it once it is made", async (t) => {
+  const home = newFolder("agentorg-programs-");
+  const app = await startGateway({
+    home,
+    defaultPort: 0,
+    closePackageActors,
+    startPrograms: (side, given) =>
+      startPrograms(side, {
+        ...given,
+        log: () => {},
+        computer: { path: "" },
+        assistant: false,
+        listWaitMs: LIST_WAIT_MS,
+      }),
+  });
+  const person = personOf(app, home);
+  t.after(async () => {
+    await person.close();
+    await app.close();
+  });
+  const ran = await app.firstRun;
+  const held = await heldUnit(t, app, person, ran?.management as string);
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let applying = () => {};
+  const applied = new Promise<void>((resolve) => {
+    applying = resolve;
+  });
+  held.step = async () => {
+    applying();
+    await gate;
+  };
+  const reads = await readsAsThePage(person);
+  const from = reads.length;
+  let ended = false;
+  const making = person
+    .call<{ agent: string }>("agents", "create", {
+      stack: { base: await assistantBase(person), units: [held.unit] },
+      name: "Held",
+    })
+    .finally(() => {
+      ended = true;
+    });
+  // Its Actor is made and connected by now, and its creation held.
+  await applied;
+  const asked = Date.now();
+  const { agents: listed } = await person.call<AgentsListed>("agents", "list");
+  const waited = Date.now() - asked;
+  assert.equal(ended, false, "the creation is still held");
+  assert.ok(waited >= LIST_WAIT_MS - 5, `answered after ${waited} ms`);
+  const made = new Set(reads.slice(from).map((one) => one.actor));
+  assert.ok(made.size >= 1, "the creation's Actor was made");
+  assert.ok(!listed.some((one) => made.has(one.agent)), "listed while held");
+  // The reads its events caused answered the same, at the bound.
+  for (const one of reads.slice(from)) {
+    const read = await one.listed;
+    assert.ok(read, "the list answers");
+    assert.ok(!read.some((agent) => made.has(agent)), "listed while held");
+  }
+  release();
+  const { agent } = await making;
+  assert.ok(made.has(agent));
+  assert.ok(
+    (await person.call<AgentsListed>("agents", "list")).agents.some((one) => one.agent === agent),
+  );
 });

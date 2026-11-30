@@ -466,6 +466,8 @@ export function createStacks(parts: StackParts) {
   const { self, hub, records, save, library, creating, log, changed, recordOf } = parts;
 
   const queues = new Map<string, Promise<void>>();
+  /** The creations under way, each settling once it has ended, made or undone. */
+  const underWay = new Set<Promise<void>>();
   /** A hash of the `now` each instance last said that was weighed: each is weighed once. */
   const weighed = new Map<string, string>();
   /** One change to an agent at a time, in the order they came: each spans many calls. */
@@ -2007,6 +2009,21 @@ export function createStacks(parts: StackParts) {
     );
 
   return {
+    /**
+     * Settles once each creation under way now has ended, made or undone, or after `ms`, whichever
+     * comes first.
+     */
+    async created(ms: number) {
+      if (!underWay.size) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all([...underWay]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms);
+        }),
+      ]);
+      clearTimeout(timer);
+    },
     serial,
     fromUnit,
     reachHeld,
@@ -2217,76 +2234,93 @@ export function createStacks(parts: StackParts) {
       return { problems: problems.slice(0, MAX_PROBLEMS) };
     },
 
-    /** All or none: what this made is undone, last first, if a step fails. */
+    /**
+     * All or none: what this made is undone, last first, if a step fails. While it is under way,
+     * `created` waits for it.
+     */
     async create(input: CreateInput, caller: string, child?: Child) {
-      const stack = await stackOf(input);
-      const { provider, creatable } = await baseOf(stack.base);
-      const { placed, problems } = await plan(stack.units, child?.reach, creatable.capability?.id);
-      if (problems.length) throw refusal(problems);
-
-      const undo: Work["undo"] = [];
+      let ended = () => {};
+      const ending = new Promise<void>((resolve) => {
+        ended = resolve;
+      });
+      underWay.add(ending);
       try {
-        const made = await provider.call.create({
-          creatable: creatable.id,
-          name: input.name,
-          answers: stack.base.answers ?? {},
-        });
-        const { agent } = made;
-        undo.push(() => parts.closing(agent, () => parts.removeAgent(agent, provider.actor)));
-        const record: TheAgent = {
-          provider: provider.actor,
-          creatable: creatable.id,
-          instructions: creatable.instructions,
-          skills: [],
-          units: [],
-          capabilities: [],
-          mounted: [],
-          chat: made.chat,
-          ...(input.purpose ? { purpose: input.purpose } : {}),
-          ...(input.avatar ? { avatar: input.avatar } : {}),
-          ...(stack.template ? { template: stack.template } : {}),
-          ...(child ? { parent: child.parent } : {}),
-          ...(child?.computer ? { computer: child.computer } : {}),
-        };
-        creating.set(agent, record);
-        undo.push(() => creating.delete(agent));
-        await reachSkills(agent, true);
-        // Its provider holds what is mounted on it from its first word: the record being made.
-        await provider.call.mounted({ agent, mounted: parts.listOf(agent) });
+        const stack = await stackOf(input);
+        const { provider, creatable } = await baseOf(stack.base);
+        const { placed, problems } = await plan(
+          stack.units,
+          child?.reach,
+          creatable.capability?.id,
+        );
+        if (problems.length) throw refusal(problems);
 
-        const work: Work = { agent, name: input.name, caller, record, undo, origins: {} };
-        const applied = new Map<number | string, TheUnitRecord>();
-        for (const [position, one] of placed.entries()) {
-          const unit = await run(work, one, (ref) => applied.get(ref));
-          if (unit) applied.set(position, unit);
-        }
+        const undo: Work["undo"] = [];
+        try {
+          const made = await provider.call.create({
+            creatable: creatable.id,
+            name: input.name,
+            answers: stack.base.answers ?? {},
+          });
+          const { agent } = made;
+          undo.push(() => parts.closing(agent, () => parts.removeAgent(agent, provider.actor)));
+          const record: TheAgent = {
+            provider: provider.actor,
+            creatable: creatable.id,
+            instructions: creatable.instructions,
+            skills: [],
+            units: [],
+            capabilities: [],
+            mounted: [],
+            chat: made.chat,
+            ...(input.purpose ? { purpose: input.purpose } : {}),
+            ...(input.avatar ? { avatar: input.avatar } : {}),
+            ...(stack.template ? { template: stack.template } : {}),
+            ...(child ? { parent: child.parent } : {}),
+            ...(child?.computer ? { computer: child.computer } : {}),
+          };
+          creating.set(agent, record);
+          undo.push(() => creating.delete(agent));
+          await reachSkills(agent, true);
+          // Its provider holds what is mounted on it from its first word: the record being made.
+          await provider.call.mounted({ agent, mounted: parts.listOf(agent) });
 
-        if (child) {
-          for (const { slot, connection } of child.shares)
-            await parts.exposeConnection(agent, connection, slot);
-          for (const name of child.skills)
-            if (library.has(name) && !record.skills.includes(name)) record.skills.push(name);
+          const work: Work = { agent, name: input.name, caller, record, undo, origins: {} };
+          const applied = new Map<number | string, TheUnitRecord>();
+          for (const [position, one] of placed.entries()) {
+            const unit = await run(work, one, (ref) => applied.get(ref));
+            if (unit) applied.set(position, unit);
+          }
+
+          if (child) {
+            for (const { slot, connection } of child.shares)
+              await parts.exposeConnection(agent, connection, slot);
+            for (const name of child.skills)
+              if (library.has(name) && !record.skills.includes(name)) record.skills.push(name);
+          }
+          await hub.grants.expose({ provider: agent, export: made.chat, to: "person" });
+          if (creatable.capability) await holdOwn(record, agent, creatable.capability, undo);
+          records.agents[agent] = record;
+          undo.push(() => delete records.agents[agent]);
+          keepOrigins(work);
+          save();
+          creating.delete(agent);
+          // And what its units gave it, before this returns.
+          await parts.give(agent);
+          // Its maker reaches it before this returns, as does it every other agent if it is at
+          // "all"; any other agent at "all" reaches it in its own queue's time. The maker reaches its
+          // Work once it is connected.
+          const now = (reached: string, holder: string) =>
+            holder === agent || (reached === agent && holder === child?.parent.agent);
+          await reachAgents(now);
+          void reachAgents((reached, holder) => reached === agent && !now(reached, holder));
+          return { agent };
+        } catch (error) {
+          await unwind(undo);
+          throw error;
         }
-        await hub.grants.expose({ provider: agent, export: made.chat, to: "person" });
-        if (creatable.capability) await holdOwn(record, agent, creatable.capability, undo);
-        records.agents[agent] = record;
-        undo.push(() => delete records.agents[agent]);
-        keepOrigins(work);
-        save();
-        creating.delete(agent);
-        // And what its units gave it, before this returns.
-        await parts.give(agent);
-        // Its maker reaches it before this returns, as does it every other agent if it is at
-        // "all"; any other agent at "all" reaches it in its own queue's time. The maker reaches its
-        // Work once it is connected.
-        const now = (reached: string, holder: string) =>
-          holder === agent || (reached === agent && holder === child?.parent.agent);
-        await reachAgents(now);
-        void reachAgents((reached, holder) => reached === agent && !now(reached, holder));
-        return { agent };
-      } catch (error) {
-        await unwind(undo);
-        throw error;
+      } finally {
+        underWay.delete(ending);
+        ended();
       }
     },
 
