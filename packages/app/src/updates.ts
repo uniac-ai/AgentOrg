@@ -11,6 +11,7 @@ import {
   type RELEASE,
   recordedChannel,
 } from "./installed.js";
+import type { ServiceSystem } from "./service.js";
 
 /** How old the fact may be before it is read again. */
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -41,6 +42,13 @@ export function byTheLine(userHome: string): boolean {
     return false;
   }
 }
+
+/**
+ * Whether `agentorg update`, and `update --back`, move AgentOrg on `system`: on a Mac where the
+ * line installed it. AgentOrg from npm, with `npm install -g` or npx, is updated with npm.
+ */
+export const updatable = (system: Pick<ServiceSystem, "platform" | "userHome">) =>
+  system.platform === "darwin" && byTheLine(system.userHome);
 
 /** The fact as it was last kept, if it is one. */
 export function keptFact(userHome: string): UpdateFact | undefined {

@@ -358,13 +358,16 @@ async function serviceCommand(name: "start" | "stop" | "status" | "update" | "un
   };
   try {
     if (name === "update" || name === "uninstall") {
-      const installed = await import("./installed.js");
+      const [installed, { updatable }] = await Promise.all([
+        import("./installed.js"),
+        import("./updates.js"),
+      ]);
       if (name === "uninstall")
         await installed.uninstall(system, home, {
           deleteHome: values["delete-home"] === true,
           say: (line) => write(process.stdout, line),
         });
-      else if (process.platform !== "darwin") throw new service.ServiceError(installed.ELSEWHERE);
+      else if (!updatable(system)) throw new service.ServiceError(installed.ELSEWHERE);
       else if (values.back) {
         const step = installed.backStep(homedir());
         if (!step) throw new service.ServiceError(installed.NO_STEP_BACK);
@@ -414,6 +417,7 @@ async function serviceCommand(name: "start" | "stop" | "status" | "update" | "un
       const { url, note } = await service.start(system, {
         program,
         cli: fileURLToPath(import.meta.url),
+        version: VERSION,
         home,
         env: { PATH: path, ...(data ? { AGENTCOMPUTER_DATA: data } : {}) },
       });

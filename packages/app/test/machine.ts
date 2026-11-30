@@ -22,6 +22,7 @@ export const run = (
 ) => ({
   program: "/opt/node/bin/node",
   cli: "/opt/agentorg/dist/src/cli.js",
+  version: "0.0.43",
   home,
   env,
 });
