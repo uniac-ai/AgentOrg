@@ -2,8 +2,10 @@
 # The published package as a person gets it: @agentorg/cli packed, with the other @agentorg
 # packages inside it (dist/node_modules), installed from its tarball into an empty folder with a
 # cache of its own, and globally with a prefix of its own. Then `agentorg` runs on a fresh home:
-# first run must make ChatGPT, the providers and management, all connected; an agent must be made
-# with `agentorg call agents create`; and the gateway must serve the shell and the sign-in page.
+# first run must make ChatGPT, the providers and management, all connected, and the first
+# Assistant, running, with the web, control and memory and no computer, since no AgentOrg Mac is
+# there to give it one; an agent must be made with `agentorg call agents create`; and the gateway
+# must serve the shell and the sign-in page.
 # The app runs one Computers Actor, AgentComputer's connector, inside it.
 # Last, this build must start on a home each published version made, AgentComputer's service
 # running beside it:
@@ -397,6 +399,31 @@ ps -A -o pid=,ppid=,args= | node -e '
   if (connectors.length) { console.error(connectors.map((row) => row.args).join("\n")); process.exit(1); }
   console.log(`One Computers Actor; ${under.size} processes under the app, none a connector`);
 ' "$pid"
+
+step "first run: the Assistant, running, with the web, control and memory"
+# No AgentOrg Mac is there to give it a computer: the app runs with an account folder of its own.
+# Made at once where the machine has none, and after a few seconds' wait for it on a Mac.
+assistant=""
+for _ in $(seq 1 60); do
+  if "$agentorg" call agents list --home "$home" >"$work/first.json" 2>/dev/null; then
+    assistant="$(node -e '
+      const { agents } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      const one = agents.find((a) => a.name === "Assistant" && a.status.state === "running");
+      if (one) console.log(one.agent);
+    ' "$work/first.json")"
+    [ -n "$assistant" ] && break
+  fi
+  kill -0 "$pid" 2>/dev/null || { cat "$work/app.log" >&2; exit 1; }
+  sleep 0.5
+done
+[ -n "$assistant" ] ||
+  { echo "No first Assistant running after 30 s" >&2; cat "$work/first.json" "$work/app.log" >&2; exit 1; }
+"$agentorg" call agents get "{\"agent\":\"$assistant\"}" --home "$home" | node -e '
+  const { units } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  const names = units.map((unit) => unit.unit).join(", ");
+  if (names !== "web, control, memory") { console.error(`The first Assistant has ${names}`); process.exit(1); }
+  console.log(`The first Assistant runs with ${names}`);
+'
 
 step "agentorg call agents create makes an Assistant, running"
 # Management hears of its providers as first run exposes them: asked until it offers Assistant.

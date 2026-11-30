@@ -192,7 +192,7 @@ async function open(
     dataFolder: string;
     webUrl: string;
     agentsFolder: string;
-    macRecord?: string;
+    macRecord?: string | null;
   },
   fetch?: (request: Request) => Promise<Response>,
   firstRun: {
@@ -203,7 +203,8 @@ async function open(
 ) {
   const home = newFolder("agentorg-programs-");
   const started: { app: App; person: Person }[] = [];
-  const start = async () => {
+  /** Start the app, giving the first Assistant as `open` was asked unless `assistant` says. */
+  const start = async (assistant = firstRun.assistant ?? false) => {
     const app = await startApp({
       home,
       defaultPort: 0,
@@ -213,7 +214,7 @@ async function open(
         computer: { path: "", ...computer },
         ...(fetch ? { fetch } : {}),
         // Made only where a test asks for it, so no other test's agents change.
-        assistant: firstRun.assistant ?? false,
+        assistant,
         ...(firstRun.carried ? { carried: firstRun.carried } : {}),
       },
     });
@@ -1363,18 +1364,30 @@ test("the bundled Assistant is a computer and the web, and its computer goes wit
   assert.ok(existsSync(folder), "it's a folder someone can see, so it stays");
 });
 
-/** What the first Assistant's file under the home's programs says, once it says `made`. */
-async function firstMade(home: string) {
+/** What the first Assistant's file under the home's programs says. */
+type FirstFile = {
+  made?: boolean;
+  agent?: string;
+  switched?: boolean;
+  computer?: string;
+  at?: string;
+};
+/** What the first Assistant's file says once `done` holds of it: by default, once it says `made`. */
+async function firstMade(home: string, done = (read: FirstFile) => read.made !== undefined) {
   const file = join(home, "programs", "assistant.json");
   for (const end = Date.now() + 60_000; Date.now() < end; ) {
     try {
-      const read = JSON.parse(readFileSync(file, "utf8")) as { made?: boolean; agent?: string };
-      if (read.made !== undefined) return read;
+      const read = JSON.parse(readFileSync(file, "utf8")) as FirstFile;
+      if (done(read)) return read;
     } catch {}
-    await new Promise((done) => setTimeout(done, 100));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error("The first Assistant's file never said whether it was made.");
+  throw new Error(
+    `The first Assistant's file never said what was waited for: ${existsSync(file) ? readFileSync(file, "utf8") : "no file"}`,
+  );
 }
+/** The file as it says it, but when. */
+const kept = ({ at: _, ...rest }: FirstFile) => rest;
 /** AgentOrg Mac's parts, as its service says: which are on. */
 async function partsOn(service: { apiUrl: string; apiKey: string }) {
   const { capabilities } = (await (
@@ -1384,145 +1397,306 @@ async function partsOn(service: { apiUrl: string; apiKey: string }) {
   ).json()) as { capabilities: { capability: string; on: boolean }[] };
   return Object.fromEntries(capabilities.map((one) => [one.capability, one.on]));
 }
-
-test("a fresh home's first start makes the Assistant once AgentOrg Mac comes, with its parts switched on, and never again", async (t) => {
-  const root = newFolder("agentorg-first-");
-  // AgentOrg Mac's folder, where its service, which starts with its parts off, keeps its record.
-  const mac = join(root, "mac");
-  const agentsFolder = join(root, "Agents");
-  const said: string[] = [];
-  const s = await open(
-    t,
-    {
-      dataFolder: join(root, "unused"),
-      webUrl: "http://127.0.0.1:9/mcp",
-      agentsFolder,
-      macRecord: mac,
-    },
-    undefined,
-    { assistant: true, log: (line) => said.push(line) },
-  );
-  const { person } = await s.start();
-  type Listed = { agents: { agent: string; name: string }[] };
-  // No AgentOrg Mac yet: nothing is made, and the app goes on waiting for it.
-  assert.deepEqual((await person.call<Listed>("agents", "list")).agents, []);
-  assert.equal(existsSync(join(s.home, "programs", "assistant.json")), false);
-
-  const reached = await startService(t, mac, ["--lend"]);
-  const first = await firstMade(s.home);
-  assert.equal(first.made, true);
-  const listed = (await person.call<Listed>("agents", "list")).agents;
-  assert.deepEqual(
-    listed.map((one) => [one.agent, one.name]),
-    [[first.agent, "Assistant"]],
-  );
-  // Its parts were switched on, all but the person's own browser.
-  assert.deepEqual(await partsOn(reached), {
-    terminal: true,
-    files: true,
-    screen: true,
-    browser: false,
+/** Switch a part of AgentOrg Mac's service off, as the person can. */
+const switchOff = (service: { apiUrl: string; apiKey: string }, part: string) =>
+  fetch(`${service.apiUrl}/v1/setup/${part}`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${service.apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ on: false }),
   });
-  // This computer, with commands, the screen when it can be had, the web, its own agents, and
-  // memory.
-  const read = await person.call<{
-    units: { unit: string; values: Record<string, unknown> }[];
-    skills: { name: string }[];
-    capabilities: { id: string; plugins?: { name: string }[] }[];
-  }>("agents", "get", { agent: first.agent });
+const ALL_ON = { terminal: true, files: true, screen: true, browser: false };
+const ALL_OFF = { terminal: false, files: false, screen: false, browser: false };
+const WITHOUT_YET =
+  "First run: the Assistant is made without its computer, since AgentOrg's Mac app doesn't answer yet; its computer is added when it does.";
+const ADDED = "First run: the Assistant's computer is added.";
+/** What the first run said of the Assistant and the Mac's parts. */
+const firstLines = (said: string[]) => said.filter((line) => line.startsWith("First run: "));
+type Got = {
+  units: { unit: string; values: Record<string, unknown> }[];
+  skills: { name: string }[];
+  capabilities: { id: string; plugins?: { name: string }[] }[];
+};
+type AgentsListed = { agents: { agent: string; name: string; status: { state: string } }[] };
+/** A first start's options for a home whose AgentOrg Mac keeps its record in `root`'s `mac`. */
+const onAMac = (root: string, macRecord: string | null = join(root, "mac")) => ({
+  dataFolder: join(root, "unused"),
+  webUrl: "http://127.0.0.1:9/mcp",
+  agentsFolder: join(root, "Agents"),
+  macRecord,
+});
+/** The first Assistant's units, by name, and that it runs. */
+async function madeWith(person: Person, agent: string) {
+  const { agents } = await person.call<AgentsListed>("agents", "list");
   assert.deepEqual(
-    read.units.map((one) => one.unit),
-    ["computer", "web", "control", "memory"],
+    agents.map((one) => [one.agent, one.name, one.status.state]),
+    [[agent, "Assistant", "running"]],
   );
+  const read = await person.call<Got>("agents", "get", { agent });
+  return { read, units: read.units.map((one) => one.unit) };
+}
+/**
+ * Its AgentOrg control unit's values, as the first Assistant is given them: its agents' computers
+ * can do what its own can, `access`, which is none where it has none.
+ */
+function controlGiven(read: Got, access: string) {
+  const control = read.units.find((one) => one.unit === "control");
+  const { agents, templates, places, browser, ...rest } = control?.values ?? {};
+  assert.deepEqual(
+    { agents, templates, places, access: rest.access, browser },
+    { agents: "own", templates: ["assistant"], places: ["own"], access, browser: false },
+  );
+  assert.equal(read.units.find((one) => one.unit === "web")?.values.service, "exa");
   // It holds memory: the capability, with its part inside the agent to load.
   assert.deepEqual(
     read.capabilities.find((one) => one.id === "memory")?.plugins?.map((one) => one.name),
     ["memory"],
   );
-  const [computer, web, control] = read.units;
-  // Which computer isn't asked, and the person's browser, which can't be had here, isn't either.
+  assert.ok(read.skills.some((one) => one.name === "delegating"));
+}
+/**
+ * Its computer: this one, with commands, the screen when it can be had, and the person's browser,
+ * which can't be had here, not asked. Which computer isn't asked either.
+ */
+function computerGiven(read: Got, said: string[], without: string) {
+  const computer = read.units.find((one) => one.unit === "computer");
   assert.deepEqual(
     { ...computer?.values, screen: undefined },
     { access: "terminal", screen: undefined },
   );
-  // Here the screen can't be had (no driver), and the log says so.
-  const withoutScreen = said.filter((line) =>
-    line.startsWith("First run: the Assistant was made without the screen: "),
-  );
-  // A screen that can't be had isn't asked, so no answer for it is kept.
+  // Here the screen can't be had (no driver), and the log says so. A screen that can't be had
+  // isn't asked, so no answer for it is kept.
+  const withoutScreen = said.filter((line) => line.startsWith(without));
   assert.equal(computer?.values.screen, withoutScreen.length ? undefined : "on");
-  assert.equal(web?.values.service, "exa");
-  assert.deepEqual(
-    {
-      agents: control?.values.agents,
-      templates: control?.values.templates,
-      places: control?.values.places,
-      access: control?.values.access,
-      browser: control?.values.browser,
-    },
-    {
-      agents: "own",
-      templates: ["assistant"],
-      places: ["own"],
-      access: "terminal",
-      browser: false,
-    },
+}
+
+test("a fresh home's first start makes the Assistant at once while AgentOrg Mac doesn't answer, and adds its computer once it comes, with its parts switched on, and never again", async (t) => {
+  const root = newFolder("agentorg-first-");
+  const said: string[] = [];
+  const s = await open(t, onAMac(root), undefined, {
+    assistant: true,
+    log: (line) => said.push(line),
+  });
+  const { person } = await s.start();
+  // No AgentOrg Mac yet: the Assistant is made with all but its computer, and the app waits for it.
+  const first = await firstMade(s.home);
+  const agent = first.agent as string;
+  assert.deepEqual(kept(first), { made: true, agent, computer: "waiting" });
+  const before = await madeWith(person, agent);
+  assert.deepEqual(before.units, ["web", "control", "memory"]);
+  controlGiven(before.read, "none");
+  assert.deepEqual(firstLines(said), [WITHOUT_YET]);
+
+  const reached = await startService(t, join(root, "mac"), ["--lend"]);
+  const added = await firstMade(s.home, (read) => read.computer !== "waiting");
+  assert.deepEqual(kept(added), { made: true, agent, switched: true, computer: "added" });
+  // Its parts were switched on, all but the person's own browser.
+  assert.deepEqual(await partsOn(reached), ALL_ON);
+  const after = await madeWith(person, agent);
+  assert.deepEqual(after.units, ["web", "control", "memory", "computer"]);
+  computerGiven(
+    after.read,
+    said,
+    "First run: the Assistant's computer is added without the screen: ",
   );
-  assert.ok(read.skills.some((one) => one.name === "delegating"));
-  assert.ok(
-    existsSync(join(agentsFolder, "Assistant")),
-    "its work happens in a folder named for it",
-  );
+  // Nothing else of it changes.
+  controlGiven(after.read, "none");
+  assert.equal(said.filter((line) => line === ADDED).length, 1);
   assert.deepEqual(
     said.filter((line) => line.includes("couldn't")),
     [],
   );
+  assert.ok(
+    existsSync(join(root, "Agents", "Assistant")),
+    "its work happens in a folder named for it",
+  );
+  assert.equal((await Computer.list(reached)).length, 1);
+
+  // Added once: a part switched off stays off at the next start, and no other computer comes.
+  await switchOff(reached, "screen");
+  await s.stop();
+  said.length = 0;
+  const again = await s.start();
+  assert.deepEqual(await firstMade(s.home), added);
+  assert.deepEqual((await madeWith(again.person, agent)).units, [
+    "web",
+    "control",
+    "memory",
+    "computer",
+  ]);
+  assert.equal((await partsOn(reached)).screen, false);
+  assert.equal((await Computer.list(reached)).length, 1);
+  assert.deepEqual(firstLines(said), []);
+});
+
+test("a fresh home's first start, with AgentOrg Mac answering, makes the Assistant with its computer, its parts switched on, and never again", async (t) => {
+  const root = newFolder("agentorg-first-");
+  // AgentOrg Mac's service, which starts with its parts off, there before the app.
+  const reached = await startService(t, join(root, "mac"), ["--lend"]);
+  const said: string[] = [];
+  const s = await open(t, onAMac(root), undefined, {
+    assistant: true,
+    log: (line) => said.push(line),
+  });
+  const { person } = await s.start();
+  const first = await firstMade(s.home);
+  const agent = first.agent as string;
+  assert.deepEqual(kept(first), { switched: true, made: true, agent });
+  assert.deepEqual(await partsOn(reached), ALL_ON);
+  // This computer, with commands, the screen when it can be had, the web, its own agents, and
+  // memory, all at once.
+  const { read, units } = await madeWith(person, agent);
+  assert.deepEqual(units, ["computer", "web", "control", "memory"]);
+  computerGiven(read, said, "First run: the Assistant was made without the screen: ");
+  controlGiven(read, "terminal");
+  assert.ok(
+    existsSync(join(root, "Agents", "Assistant")),
+    "its work happens in a folder named for it",
+  );
+  assert.deepEqual(
+    said.filter((line) => line.includes("couldn't") || line === WITHOUT_YET),
+    [],
+  );
 
   // Made once: removed, and a part switched off, neither comes back at the next start.
-  await person.call("agents", "remove", { agent: first.agent });
-  await fetch(`${reached.apiUrl}/v1/setup/screen`, {
-    method: "PUT",
-    headers: { Authorization: `Bearer ${reached.apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ on: false }),
-  });
+  await person.call("agents", "remove", { agent });
+  await switchOff(reached, "screen");
   await s.stop();
   const again = await s.start();
-  assert.deepEqual((await again.person.call<Listed>("agents", "list")).agents, []);
+  assert.deepEqual((await again.person.call<AgentsListed>("agents", "list")).agents, []);
   assert.equal((await partsOn(reached)).screen, false);
 });
 
-test("a home that has agents gets no first Assistant, also one the person makes while the app waits, and its parts stay off", async (t) => {
+test("a fresh home's first start on a machine with no AgentOrg Mac makes the Assistant at once without a computer, and gives it none of a service the person runs", async (t) => {
   const root = newFolder("agentorg-first-");
-  const mac = join(root, "mac");
+  const options = onAMac(root, null);
+  // A service the person runs, there before the app: it is theirs to give.
+  const theirs = await startService(t, options.dataFolder);
+  const said: string[] = [];
+  const s = await open(t, options, undefined, { assistant: true, log: (line) => said.push(line) });
+  const { person } = await s.start();
+  const first = await firstMade(s.home);
+  const agent = first.agent as string;
+  assert.deepEqual(kept(first), { made: true, agent });
+  const { read, units } = await madeWith(person, agent);
+  assert.deepEqual(units, ["web", "control", "memory"]);
+  controlGiven(read, "none");
+  assert.deepEqual(firstLines(said), [
+    "First run: the Assistant is made without a computer: this machine has no AgentOrg Mac app to give it one. A computer can be added to it on the page.",
+  ]);
+  assert.equal((await Computer.list(theirs)).length, 0);
+  // Nothing more at the next start.
+  await s.stop();
+  said.length = 0;
+  const again = await s.start();
+  assert.deepEqual(await firstMade(s.home), first);
+  assert.deepEqual((await madeWith(again.person, agent)).units, ["web", "control", "memory"]);
+  assert.deepEqual(firstLines(said), []);
+});
+
+test("a first Assistant removed before AgentOrg Mac answers is given no computer, and the Mac's parts stay off", async (t) => {
+  const root = newFolder("agentorg-first-");
+  const said: string[] = [];
+  const s = await open(t, onAMac(root), undefined, {
+    assistant: true,
+    log: (line) => said.push(line),
+  });
+  const { person } = await s.start();
+  const first = await firstMade(s.home);
+  const agent = first.agent as string;
+  await person.call("agents", "remove", { agent });
+  const reached = await startService(t, join(root, "mac"), ["--lend"]);
+  const marked = await firstMade(s.home, (read) => read.computer !== "waiting");
+  assert.deepEqual(kept(marked), { made: true, agent, computer: "not added" });
+  assert.deepEqual(firstLines(said), [
+    WITHOUT_YET,
+    "First run: the Assistant's computer isn't added: it is gone.",
+  ]);
+  assert.deepEqual((await person.call<AgentsListed>("agents", "list")).agents, []);
+  assert.deepEqual(await partsOn(reached), ALL_OFF);
+  assert.equal((await Computer.list(reached)).length, 0);
+});
+
+test("a home that has agents gets no first Assistant, and its parts stay off once AgentOrg Mac comes", async (t) => {
+  const root = newFolder("agentorg-first-");
+  const s = await open(t, onAMac(root), undefined, { assistant: true });
+  // An agent of the person's own, made at a start that gives no first Assistant.
+  const mine = await createAssistant((await s.start(false)).person, "Mine");
+  await s.stop();
+  const { person } = await s.start();
+  const marked = await firstMade(s.home);
+  assert.deepEqual(kept(marked), { made: false });
+  const reached = await startService(t, join(root, "mac"), ["--lend"]);
+  assert.deepEqual(
+    (await person.call<AgentsListed>("agents", "list")).agents.map((one) => one.agent),
+    [mine],
+  );
+  assert.deepEqual(await partsOn(reached), ALL_OFF);
+});
+
+test("a turn of the first Assistant's under way as its computer is added goes on to its answer", async (t) => {
+  const root = newFolder("agentorg-first-");
+  // The stand-in model: the turn's first request is answered only once let go.
+  const fake = await fakeOpenAI();
+  let asked = 0;
+  let letGo = () => {};
+  const held = new Promise<void>((done) => {
+    letGo = done;
+  });
   const s = await open(
     t,
-    {
-      dataFolder: join(root, "unused"),
-      webUrl: "http://127.0.0.1:9/mcp",
-      agentsFolder: join(root, "Agents"),
-      macRecord: mac,
+    onAMac(root),
+    async (request) => {
+      if (!request.url.endsWith("/responses")) return fake.handle(request);
+      if (++asked === 1) await held;
+      return fake.handle(request);
     },
-    undefined,
     { assistant: true },
   );
   const { person } = await s.start();
-  // While the app waits for AgentOrg Mac, the person makes an agent of their own.
-  const mine = await createAssistant(person, "Mine");
-  const reached = await startService(t, mac, ["--lend"]);
-  const marked = await firstMade(s.home);
-  assert.equal(marked.made, false);
-  assert.equal(marked.agent, undefined);
-  type Listed = { agents: { agent: string }[] };
-  assert.deepEqual(
-    (await person.call<Listed>("agents", "list")).agents.map((one) => one.agent),
-    [mine],
-  );
-  assert.deepEqual(await partsOn(reached), {
-    terminal: false,
-    files: false,
-    screen: false,
-    browser: false,
+  const { authorizeUrl } = await person.call<{ authorizeUrl: string }>("login", "start", {
+    redirectUri: "http://127.0.0.1:4321/oauth/chatgpt",
   });
+  await person.call("login", "complete", { callbackUrl: await fake.authorize(authorizeUrl) });
+  const first = await firstMade(s.home);
+  const agent = first.agent as string;
+  assert.equal(first.computer, "waiting");
+  const slot = await chatOf(person, agent);
+  // It answers by sending, which answers all its turn took.
+  fake.script({
+    events: [
+      completed([
+        {
+          type: "function_call",
+          call_id: "s1",
+          name: "send",
+          arguments: '{"message":1,"text":"Done."}',
+        },
+      ]),
+    ],
+  });
+  await person.call(slot, "send", { text: "a long one" });
+  await until(() => asked === 1, "the model to be asked");
+
+  // The computer is added while the turn's request is under way.
+  await startService(t, join(root, "mac"), ["--lend"]);
+  assert.equal((await firstMade(s.home, (read) => read.computer !== "waiting")).computer, "added");
+  assert.deepEqual((await madeWith(person, agent)).units, ["web", "control", "memory", "computer"]);
+  // The turn wasn't cut or begun again: it still waits on its one request.
+  assert.equal(asked, 1);
+  assert.equal((await person.call<{ state: string }>(slot, "state")).state, "working");
+
+  letGo();
+  const texts = async () =>
+    (await person.call<{ messages: { text: string }[] }>(slot, "history", {})).messages.map(
+      (message) => message.text,
+    );
+  await until(
+    async () => (await person.call<{ state: string }>(slot, "state")).state === "idle",
+    "the turn to end",
+  );
+  assert.deepEqual(await texts(), ["a long one", "Done."]);
+  // Asked once more after its reply, which called nothing: its turn ended there.
+  assert.equal(asked, 2);
 });
 
 test("a socket from the person reaches a computer's surfaces live, with no token in it", async (t) => {
