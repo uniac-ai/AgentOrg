@@ -1271,7 +1271,7 @@ test("with no provider that makes, the person's computer is this one: a new one 
   );
 });
 
-test("the bundled Assistant is a computer and the web, and its computer goes with it", async (t) => {
+test("the bundled Assistant is a computer and the web, its computer left out of it while it can't be had, and its computer goes with it", async (t) => {
   const root = newFolder("agentorg-assistant-");
   const data = join(root, "service");
   const workspace = join(root, "workspace");
@@ -1279,13 +1279,28 @@ test("the bundled Assistant is a computer and the web, and its computer goes wit
   const agentsFolder = join(root, "Agents");
   const s = await open(t, { dataFolder: data, webUrl: "http://127.0.0.1:9/mcp", agentsFolder });
   const { person } = await s.start();
-  const { templates } = await person.call<{
-    templates: { id: string; units: { unit: string }[] }[];
-  }>("agents", "templates");
-  assert.deepEqual(
-    templates.map((one) => [one.id, one.units.map((unit) => unit.unit)]),
-    [["assistant", ["computer", "web"]]],
-  );
+  type Listed = {
+    id: string;
+    base: { provider: string; creatable: string };
+    units: { provider: string; unit: string; values?: Record<string, unknown> }[];
+  };
+  const listed = async () =>
+    (await person.call<{ templates: Listed[] }>("agents", "templates")).templates;
+  const unitsOf = async () =>
+    (await listed()).map((one) => [one.id, one.units.map((unit) => unit.unit)]);
+  // A template of the person's own, saved with a computer while none can be had, stays as saved.
+  await person.call("agents", "saveTemplate", {
+    id: "mine",
+    title: "Mine",
+    description: "",
+    base: { provider: "AgentOrg", creatable: "assistant" },
+    units: [{ provider: "Computers", unit: "computer", values: { access: "read" } }],
+  });
+  // No computer can be had: the Assistant the app ships is answered without one.
+  assert.deepEqual(await unitsOf(), [
+    ["assistant", ["web"]],
+    ["mine", ["computer"]],
+  ]);
   // With AgentComputer not installed, the app says how to install it, and starts nothing.
   const { units } = await person.call<{
     units: { id: string; provider: string }[];
@@ -1312,8 +1327,38 @@ test("the bundled Assistant is a computer and the web, and its computer goes wit
   );
   assert.deepEqual((await person.call<{ agents: unknown[] }>("agents", "list")).agents, []);
   assert.equal(existsSync(join(data, "server.json")), false);
+  // Drafted from what is answered, as the page's Create drafts, it is made from a name and a
+  // purpose, with no computer.
+  const [shipped] = await listed();
+  const providers = new Map(units.map((one) => [one.id, one.provider]));
+  const { agent: drafted } = await person.call<{ agent: string }>("agents", "create", {
+    stack: {
+      base,
+      units: shipped?.units.map((one) => ({
+        provider: providers.get(one.unit),
+        unit: one.unit,
+        values: one.values ?? {},
+      })),
+      template: "assistant",
+    },
+    name: "Without",
+    purpose: "Looking things up.",
+  });
+  const without = await person.call<{ units: { unit: string }[] }>("agents", "get", {
+    agent: drafted,
+  });
+  assert.deepEqual(
+    without.units.map((one) => one.unit),
+    ["web"],
+  );
+  await person.call("agents", "remove", { agent: drafted });
 
   const reached = await startService(t, data);
+  // A computer can be had now: the Assistant comes with it.
+  assert.deepEqual(await unitsOf(), [
+    ["assistant", ["computer", "web"]],
+    ["mine", ["computer"]],
+  ]);
 
   const { agent } = await person.call<{ agent: string }>("agents", "create", {
     template: "assistant",
@@ -1635,6 +1680,54 @@ test("a home that has agents gets no first Assistant, and its parts stay off onc
     [mine],
   );
   assert.deepEqual(await partsOn(reached), ALL_OFF);
+});
+
+test("a home whose person makes an agent while the first run waits for AgentOrg Mac gets no first Assistant", async (t) => {
+  const root = newFolder("agentorg-first-");
+  const home = newFolder("agentorg-programs-");
+  // The first run's own look at the agents, before and after its wait: the person's agent is made
+  // once the first look has found none, and the second waits for it.
+  let looks = 0;
+  let looked = () => {};
+  const firstLook = new Promise<void>((done) => {
+    looked = done;
+  });
+  let made = () => {};
+  const personMade = new Promise<void>((done) => {
+    made = done;
+  });
+  const app = await startGateway({
+    home,
+    defaultPort: 0,
+    closePackageActors,
+    startPrograms: (side, given) =>
+      startPrograms(
+        {
+          async call(slot, method, input) {
+            if (slot !== "agents" || method !== "list") return side.call(slot, method, input);
+            if (++looks > 1) await personMade;
+            const listed = await side.call(slot, method, input);
+            looked();
+            return listed;
+          },
+        },
+        { ...given, log: () => {}, computer: { path: "", ...onAMac(root) }, assistant: true },
+      ),
+  });
+  const person = personOf(app, home);
+  t.after(async () => {
+    await person.close();
+    await app.close();
+  });
+  await firstLook;
+  const mine = await createAssistant(person, "Mine");
+  made();
+  assert.deepEqual(kept(await firstMade(home)), { made: false });
+  assert.equal(looks, 2);
+  assert.deepEqual(
+    (await person.call<AgentsListed>("agents", "list")).agents.map((one) => one.agent),
+    [mine],
+  );
 });
 
 test("a turn of the first Assistant's under way as its computer is added goes on to its answer", async (t) => {
