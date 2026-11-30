@@ -191,6 +191,36 @@ wait_reached() {
   return 1
 }
 
+# A call on the person's agents slot by this build ($1) on a home an older version ($3) made
+# ($2), the method and its input after them; its answer is printed. As this build starts there,
+# the person joins first and management last: until management joins, the Hub holds the older
+# version's agents@1 for it, and refuses the call as at another version. Asked again while that
+# is the answer and Management isn't connected, a minute at most; that answer once Management is
+# connected, or any other error, fails at once.
+agents_call() {
+  local connected="" end=$((SECONDS + 60))
+  until "$1" call agents "${@:4}" --home "$2" >"$work/agents-call.json" 2>"$work/agents-call.err"; do
+    if ! grep -q '^Refused (version_mismatch): ' "$work/agents-call.err"; then
+      cat "$work/agents-call.err" >&2
+      return 1
+    elif [ -n "$connected" ]; then
+      echo "agents $4 on the $3 home: refused as at another version, Management connected" >&2
+      cat "$work/agents-call.err" >&2
+      return 1
+    elif [ "$SECONDS" -ge "$end" ]; then
+      echo "agents $4 on the $3 home: still refused as at another version after a minute," \
+        "Management not connected" >&2
+      cat "$work/agents-call.err" >&2
+      return 1
+    fi
+    if "$1" actors --home "$2" 2>/dev/null | node -e '
+      const { actors } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+      process.exit(actors.some((a) => a.name === "Management" && a.connected) ? 0 : 1);
+    '; then connected=1; else sleep 0.5; fi
+  done
+  cat "$work/agents-call.json"
+}
+
 # The computer and web units a version's `agents units` ($1) offers, filled in as a person would, as
 # the JSON of a stack's units: this computer, read-only, working in a folder ($2), with no screen
 # and no browser; and Exa's web search. Only the fields that version's form has are given.
@@ -757,7 +787,8 @@ for v in 0.0.7 0.0.8 0.0.9; do
   # the version kept there; the other chat is gone.
   "$agentorg" call "$slot" send '{"text":"And on this build."}' --home "$homev" >/dev/null
   "$agentorg" call "$slot" history '{}' --home "$homev" >"$work/history-$v.json"
-  "$agentorg" call agents list --home "$homev" >"$work/agents-$v.json"
+  agents_call "$agentorg" "$homev" "$v" list >"$work/agents-$v.json" ||
+    { cat "$work/up-$v.log" >&2; exit 1; }
   node -e '
     const read = (f) => JSON.parse(require("fs").readFileSync(f, "utf8"));
     const got = {
@@ -928,7 +959,8 @@ for v in $loop; do
       break
     sleep 0.5
   done
-  "$agentorg" call agents get "{\"agent\":\"$elder\"}" --home "$homev" >"$work/get-$v.json"
+  agents_call "$agentorg" "$homev" "$v" get "{\"agent\":\"$elder\"}" >"$work/get-$v.json" ||
+    { cat "$work/up-$v.log" >&2; exit 1; }
   node -e '
     const { composition = [] } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
     const offered = new Set(composition.flatMap((part) => part.added?.functions ?? []));
