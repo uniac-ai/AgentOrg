@@ -48,3 +48,8 @@ jobs:
         run: node --test scripts/sdk/pack.test.mjs
       - name: The packed package installs and runs
         run: scripts/smoke-packed.sh
+      # The page the packed cli carries, served by the real core, in the headless shell installed
+      # above: no other step opens it. A red one names the step of the walk that failed, and a name
+      # the page no longer has by its key in the table at the top of the script.
+      - name: "The packed page in a browser: sign-in, Create, a message, the computer's form"
+        run: node scripts/page-packed.mjs
