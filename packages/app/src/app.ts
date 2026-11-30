@@ -1,8 +1,9 @@
 // The app, put together: the person's gateway, with the programs as its first run and the shell
 // this package carries as its frontend.
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { type Gateway, type GatewayOptions, startGateway } from "./gateway.js";
+import { type Gateway, type GatewayOptions, startGateway } from "@agentorg/gateway";
 import {
   closePackageActors,
   type Programs,
@@ -22,6 +23,13 @@ export interface AppOptions
 }
 
 export type App = Gateway<Programs>;
+
+/** The cli's version: this core's, which its own frontend has too. */
+const VERSION = (
+  JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+    version: string;
+  }
+).version;
 
 /** The frontend this package carries, `@agentorg/shell`'s build, when it is installed with it. */
 function carriedFrontend(): string | undefined {
@@ -44,6 +52,7 @@ export async function startApp(options: AppOptions): Promise<App> {
   return startGateway({
     ...where,
     frontend,
+    version: VERSION,
     closePackageActors,
     startPrograms: (person, given) => startPrograms(person, { ...given, ...firstRun }),
   });

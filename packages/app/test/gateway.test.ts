@@ -13,11 +13,16 @@ import { connect as connectTcp, createServer as createTcpServer } from "node:net
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { FRONTEND_CONTRACT, frontendOf, HUB_OPTIONS } from "@agentorg/gateway";
 import { Hub } from "@agentorg/hub";
 import { connect } from "@agentorg/sdk/client";
 import WebSocket from "ws";
-import { FRONTEND_CONTRACT, frontendOf, HUB_OPTIONS } from "../src/gateway.ts";
 import { type App, SignIn, startApp } from "../src/index.ts";
+
+/** The cli's own version, which the app it starts is. */
+const { version: VERSION } = JSON.parse(
+  readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+) as { version: string };
 
 async function setup(t: test.TestContext) {
   const home = mkdtempSync(join(tmpdir(), "agentorg-app-"));
@@ -362,11 +367,13 @@ test("loopback answers only its own name, so DNS rebinding reaches nothing", asy
   assert.equal((await fetch(app.url)).status, 200);
 });
 
-test("the app leaves its address and the CLI's token in the home, readable by its owner only", async (t) => {
+test("the app leaves its address, its version and the CLI's token in the home, readable by its owner only", async (t) => {
   const { app, home } = await setup(t);
   for (const file of ["app.json", "cli-token"])
     assert.equal(statSync(join(home, file)).mode & 0o777, 0o600, file);
-  assert.equal(JSON.parse(readFileSync(join(home, "app.json"), "utf8")).url, app.url);
+  const left = JSON.parse(readFileSync(join(home, "app.json"), "utf8"));
+  assert.equal(left.url, app.url);
+  assert.equal(left.version, VERSION, "the cli's version, not the gateway package's");
 });
 
 test("the app's pages carry their policy, and the shell's tree can't be left", async (t) => {
@@ -576,20 +583,25 @@ test("a frontend of another contract, or a folder that isn't one, is refused bef
     const home = join(folder, "home");
     await assert.rejects(startApp({ home, frontend: folder }), /isn't a frontend/);
     assert.equal(existsSync(home), false);
-    assert.throws(() => frontendOf(folder), /isn't a frontend: it has no index\.html/);
+    assert.throws(() => frontendOf(folder, VERSION), /isn't a frontend: it has no index\.html/);
     writeFileSync(join(folder, "index.html"), "<p>one</p>");
-    assert.equal(frontendOf(folder), folder, "with no frontend.json, it speaks the first");
+    assert.equal(frontendOf(folder, VERSION), folder, "with no frontend.json, it speaks the first");
     writeFileSync(join(folder, "frontend.json"), JSON.stringify({ version: "9.9.9", contract: 2 }));
     assert.throws(
-      () => frontendOf(folder),
+      () => frontendOf(folder, VERSION),
       /, 9\.9\.9, speaks contract 2, and this core, .+, speaks contract 1\. Use the frontend of the same release/,
+    );
+    // The core the app names is the cli's release.
+    await assert.rejects(
+      startApp({ home, frontend: folder }),
+      new RegExp(`and this core, ${VERSION.replaceAll(".", "\\.")}, speaks contract 1`),
     );
     for (const unreadable of ["{", "null", "[2]", "5"]) {
       writeFileSync(join(folder, "frontend.json"), unreadable);
-      assert.throws(() => frontendOf(folder), /frontend\.json can't be read/, unreadable);
+      assert.throws(() => frontendOf(folder, VERSION), /frontend\.json can't be read/, unreadable);
     }
     writeFileSync(join(folder, "frontend.json"), JSON.stringify({ contract: "1" }));
-    assert.throws(() => frontendOf(folder), /speaks contract "1", and this core/);
+    assert.throws(() => frontendOf(folder, VERSION), /speaks contract "1", and this core/);
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }

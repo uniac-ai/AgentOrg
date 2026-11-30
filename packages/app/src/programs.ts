@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { startComputerProvider } from "@agentorg/computer-sdk/connector";
+import type { PersonCalls } from "@agentorg/gateway";
 import { HubState } from "@agentorg/hub";
 import { type CapabilityDefinition, PERSON } from "@agentorg/interfaces";
 import { type ManagerOptions, startManager } from "@agentorg/manager";
@@ -15,7 +16,6 @@ import type { AgentPlugin } from "assistant/plugins";
 import { startAgentProvider } from "assistant/provider";
 import { startChatGPT } from "chatgpt";
 import type { z } from "zod";
-import type { PersonCalls } from "./oauth.js";
 
 export interface ProgramsOptions {
   home: string;

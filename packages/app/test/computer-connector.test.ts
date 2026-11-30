@@ -20,13 +20,13 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { serveSocket } from "@agentorg/gateway";
 import { Hub, listen, PERSON } from "@agentorg/hub";
 import * as contracts from "@agentorg/interfaces";
 import { kv, unitProvider } from "@agentorg/interfaces";
 import { describeInterface, NotConnected, OutcomeUnknown, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import WebSocket from "ws";
-import { serveSocket } from "../src/api.ts";
 import { startApp } from "../src/index.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
