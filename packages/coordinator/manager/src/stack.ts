@@ -1432,6 +1432,51 @@ export function createStacks(parts: StackParts) {
     };
   };
 
+  /**
+   * A template without the units that can't be had now: those whose own check finds a problem
+   * with the values the template gives, as `check` would report it, and those that need one of
+   * them. A unit not on offer now, or whose values its form doesn't take, stays: creating says why.
+   */
+  const withoutWhatCantBeHad = async (
+    template: TheTemplate,
+    offers: Offer[],
+  ): Promise<TheTemplate> => {
+    const cant = new Set<number>();
+    await Promise.all(
+      template.units.map(async (unit, position) => {
+        const offer = offers.find(
+          (one) => one.providerName === unit.provider && one.unit.id === unit.unit,
+        );
+        if (!offer) return;
+        const settled = settle(offer.unit.form, unit.values ?? {}, []);
+        if (settled.problems.length) return;
+        if ((await unitProblems(offer, settled.values, settled.secrets)).length) cant.add(position);
+      }),
+    );
+    if (!cant.size) return template;
+    // What needs a unit that goes, goes with it.
+    for (let more = true; more; ) {
+      more = false;
+      for (const [position, unit] of template.units.entries())
+        if (!cant.has(position) && Object.values(unit.needs ?? {}).some((one) => cant.has(one))) {
+          cant.add(position);
+          more = true;
+        }
+    }
+    const kept = [...template.units.keys()].filter((position) => !cant.has(position));
+    return {
+      ...template,
+      units: kept.map((position) => {
+        const unit = template.units[position] as TheTemplate["units"][number];
+        if (!unit.needs) return unit;
+        const needs = Object.fromEntries(
+          Object.entries(unit.needs).map(([kind, one]) => [kind, kept.indexOf(one)]),
+        );
+        return { ...unit, needs };
+      }),
+    };
+  };
+
   const baseProviderNamed = async (name: string) => {
     for (const { actor } of parts.agentProviders())
       if ((await parts.nameOf(actor)) === name) return actor;
@@ -2100,12 +2145,24 @@ export function createStacks(parts: StackParts) {
           .map(({ unit, provider, providerName }) => ({ ...unit, provider, providerName })),
       };
     },
-    /** Each template, with `shipped` on one the app ships: one that is not a saved one. */
-    templates: () => ({
-      templates: templates().map((one) =>
-        one === records.templates[one.id] ? one : { ...one, shipped: true as const },
-      ),
-    }),
+    /**
+     * Each template, with `shipped` on one the app ships: one that is not a saved one. One the app
+     * ships comes without the units that can't be had now, as each unit's own check says, so a
+     * stack drafted from it can be made; a saved one is as it was saved.
+     */
+    async templates() {
+      const listed = templates();
+      const offers = listed.some((one) => one !== records.templates[one.id]) ? await catalog() : [];
+      return {
+        templates: await Promise.all(
+          listed.map(async (one) =>
+            one === records.templates[one.id]
+              ? one
+              : { ...(await withoutWhatCantBeHad(one, offers)), shipped: true as const },
+          ),
+        ),
+      };
+    },
     /** With `agent`, it's that agent's own: it replaces nothing, and starts no program. */
     async saveTemplate(template: TheTemplate, agent?: string) {
       if (agent && templates().some((one) => one.id === template.id))
