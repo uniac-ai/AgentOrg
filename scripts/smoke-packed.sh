@@ -275,7 +275,7 @@ found="$(find "$work/install/node_modules" -name agentcomputer.js)"
 # Inside the cli, the workspace's packages, and no computer connector of its own: the one it runs
 # is AgentComputer's.
 inside="$(ls "$work/install/node_modules/@agentorg/cli/dist/node_modules/@agentorg" | tr '\n' ' ')"
-[ "$inside" = "coordinator gateway hub interfaces looper manager mcp memory sdk shell summary wire " ] ||
+[ "$inside" = "coordinator gateway hub interfaces looper manager mcp memory person-cli sdk shell summary wire " ] ||
   { echo "Inside the cli: $inside" >&2; exit 1; }
 echo "inside the cli: $inside"
 "$agentorg" --version

@@ -1,12 +1,21 @@
 #!/usr/bin/env node
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { hubHome, personCall, UsageError } from "@agentorg/sdk/person-commands";
-import WebSocket from "ws";
+import {
+  answers,
+  asPerson,
+  hubHome,
+  openApp,
+  openBrowser,
+  personCall,
+  signBrowserIn,
+  throughApp,
+  UsageError,
+} from "@agentorg/person-cli";
 
 const USAGE = `Usage: agentorg [command] [--home DIR]
        agentorg --version
@@ -41,8 +50,13 @@ function usage(problem?: string): never {
   process.stderr.write(USAGE);
   process.exit(2);
 }
+function unknownOption(name: string): never {
+  usage(
+    `Unknown option ${name.length === 1 ? "-" : "--"}${name}. An argument that starts with - goes after --.`,
+  );
+}
 
-// Loose: commands the SDK serves take their own options, and it reads them itself.
+// Loose: each command's options are checked below, so a mistake gets this command's usage.
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2),
   options: {
@@ -60,27 +74,25 @@ const { values, positionals } = parseArgs({
   strict: false,
 });
 const [command, ...rest] = positionals as string[];
-// `hub` is the SDK's, which reads its options itself, strictly. Everything else is
-// this command's: an option it doesn't know is a mistake, never a reason to start the app.
-if (command !== "hub") {
-  const known = ["home", "port", "frontend", "no-open", "help", "version"];
-  if (command === "uninstall") known.push("delete-home");
-  if (command === "update") known.push("back", "yes");
-  const unknown = Object.keys(values).find((name) => !known.includes(name));
-  if (unknown !== undefined)
-    usage(
-      `Unknown option ${unknown.length === 1 ? "-" : "--"}${unknown}. An argument that starts with - goes after --.`,
-    );
-  // A value is a word of its own: an option in its place means the value is missing.
-  for (const [name, what] of [
-    ["home", "a directory"],
-    ["port", "a port number"],
-    ["frontend", "a directory"],
-  ] as const) {
-    const value = values[name];
-    if (typeof value === "boolean" || value === "" || value?.startsWith("-"))
-      usage(`--${name} takes ${what}.`);
-  }
+// An option a command doesn't know is a mistake, never a reason to start the app. `hub` takes
+// only --home and --port.
+const known =
+  command === "hub"
+    ? ["home", "port", "help", "version"]
+    : ["home", "port", "frontend", "no-open", "help", "version"];
+if (command === "uninstall") known.push("delete-home");
+if (command === "update") known.push("back", "yes");
+const unknown = Object.keys(values).find((name) => !known.includes(name));
+if (unknown !== undefined) unknownOption(unknown);
+// A value is a word of its own: an option in its place means the value is missing.
+for (const [name, what] of [
+  ["home", "a directory"],
+  ["port", "a port number"],
+  ["frontend", "a directory"],
+] as const) {
+  const value = values[name];
+  if (typeof value === "boolean" || value === "" || value?.startsWith("-"))
+    usage(`--${name} takes ${what}.`);
 }
 /** This core's version. */
 const VERSION = (
@@ -123,19 +135,6 @@ function recorded(at: string): { url: string; pid: number; version?: string } | 
   }
 }
 
-/**
- * Whether the app answers at its address. A record left by an app that crashed can name a process
- * that has since been given to something else, so a living pid isn't enough.
- */
-async function answers(url: string): Promise<boolean> {
-  try {
-    await fetch(url, { signal: AbortSignal.timeout(2_000) });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** The app on a home, if its process lives and its address answers. */
 async function runningOn(at: string) {
   const app = recorded(at);
@@ -151,90 +150,6 @@ function running(): { url: string; token: string } | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** Open an address in the person's browser; whether something took it. */
-function openBrowser(url: string): Promise<boolean> {
-  const [program, args] =
-    process.platform === "darwin"
-      ? ["open", [url]]
-      : process.platform === "win32"
-        ? ["cmd", ["/c", "start", '""', url]]
-        : ["xdg-open", [url]];
-  return new Promise((done) => {
-    const child = spawn(program as string, args as string[], { stdio: "ignore", detached: true });
-    child.once("error", () => done(false));
-    child.once("spawn", () => {
-      child.unref();
-      done(true);
-    });
-  });
-}
-
-/** A fresh sign-in address from the running app, through the CLI's token. */
-async function signInAddress(app: { url: string; token: string }): Promise<string> {
-  const response = await fetch(`${app.url}/api/code`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${app.token}` },
-  });
-  if (!response.ok)
-    throw new Error(`AgentOrg at ${app.url} refused to sign a browser in (${response.status}).`);
-  const { code } = (await response.json()) as { code: string };
-  return `${app.url}/signin#${code}`;
-}
-
-/**
- * One call through the running app's gateway, as the person; its result printed as JSON.
- * `unreachable` when nothing answers there, so the caller can go another way.
- */
-function throughApp(
-  app: { url: string; token: string },
-  call: { slot: string; method: string; input: unknown },
-): Promise<"done" | "unreachable"> {
-  return new Promise((done) => {
-    let answered = false;
-    const socket = new WebSocket(`${app.url.replace(/^http/, "ws")}/api`, {
-      headers: { Authorization: `Bearer ${app.token}` },
-    });
-    socket.once("open", () => socket.send(JSON.stringify({ id: 1, op: "call", ...call })));
-    socket.on("message", (data) => {
-      const reply = JSON.parse(String(data)) as {
-        id?: number;
-        result?: unknown;
-        error?: { name: string; message: string; code?: string };
-      };
-      if (reply.id !== 1) return;
-      answered = true;
-      socket.close();
-      if (reply.error) {
-        write(
-          process.stderr,
-          reply.error.name === "Refused"
-            ? `Refused (${reply.error.code}): ${reply.error.message}`
-            : `${reply.error.name}: ${reply.error.message}`,
-        );
-        process.exitCode = 1;
-      } else write(process.stdout, JSON.stringify(reply.result, null, 2));
-      done("done");
-    });
-    socket.once("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "ECONNREFUSED") return done("unreachable");
-      write(process.stderr, `The app didn't answer: ${error.message}`);
-      process.exitCode = 1;
-      done("done");
-    });
-    socket.once("close", () => {
-      if (answered) return;
-      write(process.stderr, "The app closed the connection before answering; check its state.");
-      process.exitCode = 1;
-      done("done");
-    });
-  });
-}
-
-/** Sign a browser in to the running app; whether one opened. */
-async function signBrowserIn(app: { url: string; token: string }): Promise<boolean> {
-  return openBrowser(await signInAddress(app));
 }
 
 async function runApp() {
@@ -291,6 +206,30 @@ async function runApp() {
     write(process.stdout, "No browser opened here. Run agentorg open where you have one.");
   const stop = async () => {
     await app.close();
+    process.exit(0);
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+}
+
+/** Run a bare Hub in the home, and leave its address in `<home>/url` for the person's commands. */
+async function runHub() {
+  const port = values.port as string | undefined;
+  if (port !== undefined && (!/^\d{1,5}$/.test(port) || Number(port) > 65535))
+    usage("--port takes a port number.");
+  // The Hub is loaded only to run it: a command through it needs none of it.
+  const { serve } = await import("@agentorg/hub");
+  let hub: Awaited<ReturnType<typeof serve>>;
+  try {
+    hub = await serve({ home, port: port === undefined ? 0 : Number(port) });
+  } catch (error) {
+    // Another Hub already has the home, or it is from a newer version.
+    write(process.stderr, error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+  write(process.stdout, `Hub at ${hub.url}, home ${home}`);
+  const stop = async () => {
+    await hub.close();
     process.exit(0);
   };
   process.once("SIGINT", stop);
@@ -443,27 +382,8 @@ else if (["start", "stop", "status", "update", "uninstall"].includes(command)) {
     usage(`agentorg ${command} takes no --port or --frontend.`);
   if (values.yes && !values.back) usage("--yes goes with agentorg update --back.");
   await serviceCommand(command as "start" | "stop" | "status" | "update" | "uninstall");
-} else if (command === "open") {
-  const app = running();
-  if (!app || !(await answers(app.url))) {
-    write(
-      process.stderr,
-      `AgentOrg isn't running in ${home}. Run ${process.platform === "darwin" ? "agentorg start" : "agentorg"} first.`,
-    );
-    process.exit(1);
-  }
-  let opened: boolean;
-  try {
-    opened = await signBrowserIn(app);
-  } catch (error) {
-    write(process.stderr, error instanceof Error ? error.message : String(error));
-    process.exit(1);
-  }
-  if (!opened) {
-    write(process.stderr, "No browser could be opened here.");
-    process.exit(1);
-  }
-} else if (command === "hub") await import("@agentorg/sdk/cli");
+} else if (command === "open") await openApp(home, running());
+else if (command === "hub") await runHub();
 else {
   let call: ReturnType<typeof personCall>;
   try {
@@ -474,6 +394,11 @@ else {
   }
   if (!call) usage(`Unknown command ${JSON.stringify(command)}.`);
   const app = running();
-  // With no app answering, the SDK's CLI acts as the person over its own channel.
-  if (!app || (await throughApp(app, call)) === "unreachable") await import("@agentorg/sdk/cli");
+  // With no app answering, it acts as the person over the Hub's channel itself, which takes no
+  // --frontend or --no-open.
+  if (!app || (await throughApp(app, call)) === "unreachable") {
+    const other = (["frontend", "no-open"] as const).find((name) => values[name] !== undefined);
+    if (other !== undefined) unknownOption(other);
+    await asPerson(home, call);
+  }
 }

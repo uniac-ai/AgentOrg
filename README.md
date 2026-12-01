@@ -92,8 +92,6 @@ If either doesn't answer, the service is stopped and both go back to what ran be
 - **The home** is `--home`, else `$AGENTORG_HUB_HOME`, else `$XDG_DATA_HOME/agentorg` when `XDG_DATA_HOME` is an absolute path, else `~/.local/share/agentorg`, on Linux and macOS alike.
 - **Output:** results are JSON on stdout. A refusal exits 1 with its reason on stderr, and a usage mistake exits 2.
 
-`@agentorg/sdk`'s own bin is `agentorg-sdk`, with the same commands but no app.
-
 ## Try it
 
 From a clone, after `npm ci` and `npm run build`, with `agentorg` being `node packages/app/dist/src/cli.js`:

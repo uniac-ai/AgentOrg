@@ -1,12 +1,7 @@
 {
   "modules": {
     "core": ["packages/wire", "packages/sdk", "packages/interfaces"],
-    "person": [
-      "packages/shell",
-      "packages/sdk/src/cli.ts",
-      "packages/sdk/src/person-commands.ts",
-      "packages/coordinator/hub/test/cli.test.ts"
-    ],
+    "person": ["packages/shell", "packages/person/cli"],
     "coordinator": [
       "packages/coordinator/hub",
       "packages/coordinator/manager",
@@ -38,11 +33,7 @@
     "@agentorg/computer": "capability",
     "@agentorg/computer-sdk": "capability"
   },
-  "crossings in src": {
-    "packages/sdk/src/cli.ts": {
-      "coordinator": "loads @agentorg/hub by name to run a Hub for `agentorg hub`"
-    }
-  },
+  "crossings in src": {},
   "crossings in tests and scripts": {
     "packages/agent-provider/assistant/test/provider.test.ts": {
       "coordinator": "stands up a real Hub to test against"
