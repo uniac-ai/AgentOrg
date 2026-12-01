@@ -6,6 +6,7 @@ import { defineActor } from "@agentorg/sdk";
 import { summary } from "@agentorg/summary";
 import type { Context } from "cordis";
 import type { z } from "zod";
+import { agentTools } from "../src/agents.ts";
 import type { KvStore } from "../src/bundled.ts";
 import { connections } from "../src/capabilities/connections.ts";
 import { instructions } from "../src/capabilities/instructions.ts";
@@ -63,7 +64,7 @@ function everyAgent(
       apply: (ctx: Context) => void ctx.provide("hub", hub),
     });
     await one.mount(model(() => chosen()));
-    await one.mount(connections());
+    await one.mount(connections({ agentTools }));
     await one.mount(summary());
     context = one;
     return one;

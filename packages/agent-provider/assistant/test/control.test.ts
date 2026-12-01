@@ -3,6 +3,7 @@ import test from "node:test";
 import { tools } from "@agentorg/interfaces";
 import { describeInterface } from "@agentorg/sdk";
 import type { Context } from "cordis";
+import { agentTools } from "../src/agents.ts";
 import { connections } from "../src/capabilities/connections.ts";
 import { control } from "../src/capabilities/control.ts";
 import { OFFERED_MAX, offered } from "../src/capabilities/offered.ts";
@@ -90,7 +91,7 @@ async function holding(reached?: object, others: Capability[] = []) {
 test("control offers no function of its own: its three are management's tools at control, which connections offers once, and a call runs through that slot", async () => {
   const { asked, call } = management();
   const { plugins } = await holding(call);
-  await plugins.mount(connections());
+  await plugins.mount(connections({ agentTools }));
   await plugins.hold([{ name: "control" }]);
   assert.deepEqual(plugins.tools(), []);
   await plugins.turn();

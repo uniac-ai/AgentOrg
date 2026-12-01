@@ -6,10 +6,9 @@
  */
 import { type ToolEntry, tools as toolsInterface } from "@agentorg/interfaces";
 import type { Outcome } from "@agentorg/looper";
-import { type DescribedInterface, describeInterface } from "@agentorg/sdk";
+import { type DescribedInterface, describeInterface, type ExposedSlot } from "@agentorg/sdk";
 import type { Context } from "cordis";
 import type { z } from "zod";
-import { agentTools } from "../agents.js";
 import { type Candidate, codeOf, type LeftOut } from "../shapes.js";
 import type { Capability } from "../substrate.js";
 
@@ -73,8 +72,15 @@ export async function listedBy(
   return { candidates, leftOut: [] };
 }
 
-/** The `connections` capability, which every agent holds. */
-export const connections = (): Capability => ({
+/**
+ * The `connections` capability, which every agent holds. The functions over the agents it talks
+ * to are `agentTools`'s, which its parent hands in.
+ */
+export const connections = ({
+  agentTools,
+}: {
+  agentTools: (exposed: readonly ExposedSlot[], now?: () => readonly ExposedSlot[]) => Candidate[];
+}): Capability => ({
   name: "connections",
   title: "Connections",
   inject: ["context", "hub"],

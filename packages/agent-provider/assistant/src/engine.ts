@@ -20,6 +20,7 @@ import {
 } from "@agentorg/looper";
 import { Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
+import { agentTools } from "./agents.js";
 import { connections, listsTools } from "./capabilities/connections.js";
 import { control } from "./capabilities/control.js";
 import { instructions as instructionsCapability } from "./capabilities/instructions.js";
@@ -436,7 +437,7 @@ export function startEngine(
      * The capabilities it brings, which its host mounts after its connector, in this order: its
      * model, which asks with the model chosen for it, and its connections.
      */
-    brings: [modelCapability(chosen), connections()],
+    brings: [modelCapability(chosen), connections({ agentTools })],
     /** The models the agent can use, and the one chosen for it. */
     async models() {
       const [{ models }, current] = await Promise.all([ctx.slots.model.call.models({}), chosen()]);

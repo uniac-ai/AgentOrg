@@ -3,6 +3,7 @@ import test from "node:test";
 import { chat, tools } from "@agentorg/interfaces";
 import { describeInterface, NotConnected } from "@agentorg/sdk";
 import type { Context } from "cordis";
+import { agentTools } from "../src/agents.ts";
 import { connections } from "../src/capabilities/connections.ts";
 import { control } from "../src/capabilities/control.ts";
 import { instructions } from "../src/capabilities/instructions.ts";
@@ -159,7 +160,7 @@ test("connections lists every exposed tools@1 slot once a turn, offers the agent
     provides: ["hub"],
   });
   await plugins.mount(connector(hub));
-  await plugins.mount(connections());
+  await plugins.mount(connections({ agentTools }));
   await plugins.hold([{ name: "notes" }]);
   await plugins.turn();
   plugins.pass(fresh());
@@ -197,7 +198,7 @@ test("instructions and skills tell the agent's words first, then what each skill
     skills(),
   ]).open("agent", { store: memory(), provides: ["hub"] });
   await plugins.mount(connector(hub));
-  await plugins.mount(connections());
+  await plugins.mount(connections({ agentTools }));
   await plugins.hold([
     { name: "instructions", settings: { text: `${EARLIER}\n\nWhat you are for: docs.` } },
     {
@@ -266,7 +267,7 @@ test("while management can't answer at settings and control, its four tools aren
     provides: ["hub"],
   });
   await plugins.mount(connector(hub));
-  await plugins.mount(connections());
+  await plugins.mount(connections({ agentTools }));
   await plugins.hold([{ name: "skills", settings: { skills: [REVIEW] } }, { name: "control" }]);
   await plugins.turn();
   const away = plugins.pass(fresh());
