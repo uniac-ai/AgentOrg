@@ -10,8 +10,9 @@ import type { KvStore } from "../src/bundled.ts";
 import { connections } from "../src/capabilities/connections.ts";
 import { instructions } from "../src/capabilities/instructions.ts";
 import { skills } from "../src/capabilities/skills.ts";
-import { type AgentHub, model } from "../src/connector.ts";
+import type { AgentHub } from "../src/connector.ts";
 import { startEngine } from "../src/engine.ts";
+import { model } from "../src/model.ts";
 import { type AgentContext, type AgentPlugins, createPluginHost } from "../src/plugins.ts";
 
 /** What the agent is told when it is given no tree. */
