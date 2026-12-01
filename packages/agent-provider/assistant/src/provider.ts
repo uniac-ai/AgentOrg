@@ -42,7 +42,7 @@ import {
   createPluginHost,
   type Without,
 } from "./plugins.js";
-import { head } from "./tools.js";
+import { head } from "./shapes.js";
 
 /**
  * Start an agent's engine, with what the agent reaches of the Hub through its channel: the

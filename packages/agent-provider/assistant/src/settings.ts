@@ -5,15 +5,10 @@
  * and every request is told while the skill is exposed (see the README).
  */
 import type { SkillEntry } from "@agentorg/interfaces";
-import { FRAME, type Part } from "@agentorg/looper";
+import type { Part } from "@agentorg/looper";
 import type { z } from "zod";
-import type { LeftOut } from "./tools.js";
+import { type LeftOut, MAX_INSTRUCTIONS } from "./shapes.js";
 
-/**
- * The longest the agent's own instructions may be: what a request can carry, less room for what
- * the looper tells a worker before them, its frame, and after them.
- */
-export const MAX_INSTRUCTIONS = 198_000 - FRAME.length - 2;
 /** Where management exposes the `tools@1` whose one tool reads a skill's files. */
 const SLOT = "settings";
 /** The file of a skill whose words the agent is told in every request while it has the skill. */

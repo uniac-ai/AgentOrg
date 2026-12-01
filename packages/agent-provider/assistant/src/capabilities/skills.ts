@@ -8,8 +8,8 @@ import { SkillEntry } from "@agentorg/interfaces";
 import type { Context } from "cordis";
 import { z } from "zod";
 import { alwaysOf, instructionsWith } from "../settings.js";
+import { WORDS } from "../shapes.js";
 import type { Capability } from "../substrate.js";
-import { WORDS } from "./instructions.js";
 
 /** Where the skills go among what a request is told: after the agent's own words. */
 export const SKILLS_ORDER = -30;

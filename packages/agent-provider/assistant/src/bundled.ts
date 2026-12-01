@@ -15,8 +15,8 @@ import type { kv } from "@agentorg/interfaces";
 import type { Part } from "@agentorg/looper";
 import type { Log, Slot } from "@agentorg/sdk";
 import { type Context, Service } from "cordis";
+import type { Candidate } from "./shapes.js";
 import { type Capability, callerOf, type Host } from "./substrate.js";
-import type { Candidate } from "./tools.js";
 
 export type KvStore = Slot<typeof kv>["call"];
 

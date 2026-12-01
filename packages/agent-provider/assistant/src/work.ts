@@ -7,6 +7,7 @@ import type { Activity, ActivityPage, capability, tools } from "@agentorg/interf
 import { cut, cutInside, type Retry, type WorkEntry } from "@agentorg/looper";
 import { type Export, Refused } from "@agentorg/sdk";
 import type { z } from "zod";
+import { fits } from "./shapes.js";
 
 /** The view a page draws of it. */
 export const ACTIVITY = "activity";
@@ -17,8 +18,6 @@ const LATEST = 3;
 const PAGE_MAX = 20;
 /** What one entry says keeps this many characters. */
 const SHOWN = 2_000;
-/** An answer is at most this many characters, so another agent's loop takes it whole. */
-const BUDGET = 28_000;
 
 export const WORK_TOOL = {
   name: "work",
@@ -75,8 +74,6 @@ function shown(entry: WorkEntry): WorkEntry {
   if ("words" in entry) return { ...entry, words: cut(entry.words, SHOWN) };
   return { ...entry, line: cut(entry.line, SHOWN) };
 }
-/** Whether an answer is within what another agent's loop takes whole. */
-export const fits = (answer: object) => JSON.stringify(answer).length <= BUDGET;
 
 /**
  * The answer with no `work`: its oldest entries go first, then its least recently active pieces
