@@ -29,6 +29,7 @@ import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { summary } from "@agentorg/summary";
 import { asAsked, followsSend, named, sendOf } from "assistant/as-asked";
+import { startEngine } from "assistant/engine";
 import type { AgentPlugin } from "assistant/plugins";
 import { startAgentProvider } from "assistant/provider";
 import { saying } from "assistant/saying";
@@ -160,6 +161,7 @@ async function setup(
       offers,
       // What the agent provider module's start gives every agent to mount.
       mounted: [summary()],
+      engine: startEngine,
     });
   const running = { current: await start() };
   leaving.push(() => running.current.close());
