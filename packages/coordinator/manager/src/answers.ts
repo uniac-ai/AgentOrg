@@ -1,7 +1,8 @@
 /**
- * Management's answers to the person's page: `agents@1` and `agents@2`, of the management set, with
- * its records and nothing more. It takes nothing of management's other parts: what it calls of them,
- * the hub end's, the agent end's and the capability end's calls and the build's, it is handed.
+ * Management's answers to the person's page: `agents@1`, `agents@2`, `connections@1` and `skills@1`,
+ * of the management set, with its records and nothing more. It takes nothing of management's other
+ * parts: what it calls of them, the hub end's, the agent end's and the capability end's calls and the
+ * build's, it is handed.
  *
  * Whoever calls management is let through a gate: the person, or another program. An agent is
  * refused there, and comes through its control's tools instead, which call these as it once their
@@ -14,12 +15,15 @@ import {
   type agents2,
   type ConnectionOrigin,
   connections,
+  type FieldValues,
   type HeldCapability,
   skills,
   type Template2,
+  type Unit,
 } from "@agentorg/interfaces";
 import { type Export, Refused } from "@agentorg/sdk";
 import type { z } from "zod";
+import { schemaOf, secretsSchemaOf, settle, slotFieldOf } from "./form.js";
 import {
   type Activity,
   AGENTS_UNIT,
@@ -38,17 +42,16 @@ type In<M extends keyof Methods> = z.output<Methods[M]["input"]>;
 type Out<M extends keyof Methods> = z.input<Methods[M]["output"]>;
 type AgentHandlers = Parameters<Export<typeof agents>["implement"]>[0];
 type Agents2Handlers = Parameters<Export<typeof agents2>["implement"]>[0];
-/** The handlers of the two the parent still answers, by name, which the gate wraps. */
-type Gated = {
-  connections: Parameters<Export<typeof connections>["implement"]>[0];
-  skills: Parameters<Export<typeof skills>["implement"]>[0];
-};
+type ConnectionsHandlers = Parameters<Export<typeof connections>["implement"]>[0];
+type SkillsHandlers = Parameters<Export<typeof skills>["implement"]>[0];
 type Json = z.infer<typeof Arguments>[string];
 type Held = z.infer<typeof HeldCapability>;
 /** How a mount stands, as its provider says it. */
 type Stood = { state: Held["state"]; detail?: string };
 /** A provider exposed to management now, as an end lists it: what else it holds is the end's. */
 type Listed = { actor: string };
+/** What a skill says of itself. */
+type Entry = Omit<Out<"get">["skills"][number], "instance">;
 
 /** Who a control call is made as, when it isn't on an agent's own behalf. */
 const PERSON_CALLER = "person";
@@ -60,6 +63,12 @@ type Handler = (input: unknown, context: { caller: string }) => unknown;
  * person's command and an agent's control tools among them.
  */
 const LIST_WAIT_MS = 5000;
+/** What one agent may add of its own, at most. */
+const AGENT_CONNECTIONS = 16;
+const AGENT_SKILLS = 32;
+const AGENT_SKILL_BYTES = 1024 * 1024;
+/** The slot a connection is made for by the person: no agent has it yet, so it names nothing. */
+const PERSON_SLOT = "tools";
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -123,11 +132,28 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
   agentOf(caller: string): string | undefined;
   /** Whether the caller sees a skill: one an agent added is seen by it and the agents below it. */
   seesSkill(caller: string, name: string): boolean;
-  /** The skills: whether there is one, and what one says of itself. */
+  /** Where a connection came from; refused `unknown` when management has none of that id. */
+  originOf(connection: string): Origin;
+  /** Drop what is kept of a connection. */
+  forget(connection: string): void;
+  /** Which unit made a connection, if one did. */
+  unitMaking(connection: string): object | undefined;
+  /** The skills: each kept, read, added and deleted here. */
   library: {
     has(name: string): boolean;
-    entry(name: string): Omit<Out<"get">["skills"][number], "instance"> | undefined;
+    entry(name: string): Entry | undefined;
+    /** The name a skill's files give themselves; refused as `add` would refuse them. */
+    nameOf(files: Record<string, string>): string;
+    /** Add a skill, or replace the one of its name, whole; with `expected`, of that name only. */
+    add(files: Record<string, string>, expected?: string): Entry;
+    list(): Entry[];
+    read(name: string, path?: string): string | undefined;
+    /** Its files' paths. */
+    paths(name: string): string[];
+    remove(name: string): void;
   };
+  /** A skill's files, read from a folder on this machine. */
+  readSkillFolder(folder: string): Record<string, string>;
   /** The control log: a line kept, and its lines read. */
   activity: { add(entry: Activity): void; read(input: In<"activity">): Out<"activity"> };
   /** What every one of these answers; one that doesn't is logged and left out. */
@@ -142,6 +168,10 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
     exposeConnection(agent: string, connection: string, as?: string): Promise<string>;
     /** `hub.grants@1`'s `unexpose`, made once, as given. */
     unexpose(input: { to: string; slot: string }): Promise<unknown>;
+    /** `hub.actors@1`'s `close`, made once, as given. */
+    closeActor(input: { actorId: string }): Promise<unknown>;
+    /** For undoing: whatever the provider says, the thing goes. */
+    closing(what: string, remove: () => Promise<void>): Promise<void>;
   };
   /** The agent end's calls it makes. */
   agentEnd: {
@@ -173,6 +203,24 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
       provider: U,
       input: { instance: string; surface: In<"live">["surface"]; mode: In<"live">["mode"] },
     ) => Promise<Out<"live">>;
+    /** One of them's `units`, made once: what it offers, the kinds of connection among them. */
+    kinds: (provider: U) => Promise<{ units: z.infer<typeof Unit>[] }>;
+    /** One of them's `apply`, made once, as given. */
+    makeConnection: (
+      provider: U,
+      input: {
+        unit: string;
+        values: z.infer<typeof FieldValues>;
+        secrets: Record<string, string>;
+        needs: Record<string, never>;
+        agent: string;
+        name: string;
+      },
+    ) => Promise<{ instance: string; connections: { connection: string; target: string }[] }>;
+    /** One of them's `remove`, made once, as given. */
+    removeInstance: (provider: U, input: { instance: string }) => Promise<unknown>;
+    /** Remove a connection through its provider; one that has lost it leaves only the Actor. */
+    removeConnection(connection: string, provider: string): Promise<void>;
     /** What the capability providers offer now, each naming its provider. */
     offered(): Promise<Out<"capabilities">["capabilities"]>;
     /** How a connection stands, as its provider says; one exposed by hand, as the Hub says. */
@@ -234,8 +282,9 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
 }
 
 /**
- * Management's answers for one Hub connection: `agents@1`'s and `agents@2`'s handlers, each to be
- * implemented as it is, and the gate's two ends, which control and its offers call.
+ * Management's answers for one Hub connection: `agents@1`'s, `agents@2`'s, `connections@1`'s and
+ * `skills@1`'s handlers, each to be implemented as it is, and the gate's two ends, which control and
+ * its offers call.
  */
 export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerParts<A, U>) {
   const {
@@ -248,7 +297,11 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     recordOf,
     agentOf,
     seesSkill,
+    originOf,
+    forget,
+    unitMaking,
     library,
+    readSkillFolder,
     activity,
     fromEach,
     hubEnd,
@@ -264,7 +317,15 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     start: startAgent,
     stop: stopAgent,
   } = agentEnd;
-  const { unitProviders, offered, connectionStatus } = capabilityEnd;
+  const {
+    unitProviders,
+    offered,
+    connectionStatus,
+    kinds,
+    makeConnection,
+    removeInstance,
+    removeConnection,
+  } = capabilityEnd;
   /** Keep a line of the control log. Its failure is its own: it never fails what it records. */
   const note = (entry: Activity) => {
     try {
@@ -750,6 +811,227 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     unexpose: carried("unexpose"),
   };
 
+  const named = <T extends { actor: string }>(list: T[], actor: string, what: string) => {
+    const found = list.find((one) => one.actor === actor);
+    if (!found) throw new Refused("unknown", `${actor} isn't a connected ${what}.`);
+    return found;
+  };
+  /** Delete a skill, and settle once each agent it was exposed to has been given that. */
+  const dropSkill = (name: string) => {
+    library.remove(name);
+    delete records.copies[name];
+    records.uncopied = records.uncopied.filter((one) => one !== name);
+    const told: Promise<void>[] = [];
+    for (const [agent, record] of Object.entries(records.agents))
+      if (record.skills.includes(name)) {
+        record.skills = record.skills.filter((skill) => skill !== name);
+        for (const unit of record.units)
+          unit.skills = unit.skills.filter((skill) => skill !== name);
+        told.push(changed(agent));
+      }
+    return Promise.all(told);
+  };
+
+  const connectionsAnswering = personOnly<ConnectionsHandlers>("connections", {
+    providers: async () => ({
+      providers: (
+        await fromEach(unitProviders(), async (provider) => ({
+          provider: provider.actor,
+          name: await hubEnd.nameOf(provider.actor),
+          kinds: (
+            await kinds(provider)
+          ).units.flatMap((unit) => {
+            const slot = slotFieldOf(unit);
+            // One that builds a capability is for an agent to hold: not a kind to connect.
+            if (!slot || unit.capability) return [];
+            const fields = unit.form.filter((field) => field.id !== slot);
+            return [
+              {
+                kind: unit.id,
+                title: unit.title,
+                params: JSON.parse(JSON.stringify(schemaOf(fields))),
+                secrets: JSON.parse(JSON.stringify(secretsSchemaOf(fields))),
+              },
+            ];
+          }),
+        }))
+      ).filter(({ kinds }) => kinds.length > 0),
+    }),
+    // `secrets` go straight to the provider: nothing here keeps or logs them.
+    async create({ provider, kind, params, secrets = {}, name }, { caller }) {
+      const agent = agentOf(caller);
+      if (
+        agent &&
+        Object.values(records.connections).filter((one) => one.madeBy === agent).length >=
+          AGENT_CONNECTIONS
+      )
+        throw new Refused("limit", `An agent can add at most ${AGENT_CONNECTIONS} connections.`);
+      const maker = named(unitProviders(), provider, "connection provider");
+      const unit = (await kinds(maker)).units.find((one) => one.id === kind);
+      const slot = unit && slotFieldOf(unit);
+      if (!unit || !slot) throw new Refused("invalid", `${provider} offers no ${kind}.`);
+      // A connection made for no agent has no agent to hold what the unit builds.
+      if (unit.capability)
+        throw new Refused(
+          "invalid",
+          `${unit.title} builds a ${unit.capability.title}, which an agent holds: add it to an agent.`,
+        );
+      const declared = Object.keys(secrets).filter((id) =>
+        unit.form.some((field) => field.id === id && field.value === "secret"),
+      );
+      const settled = settle(
+        unit.form,
+        { ...params, [slot]: PERSON_SLOT } as z.infer<typeof FieldValues>,
+        declared,
+      );
+      if (settled.problems.length)
+        throw new Refused("invalid", settled.problems.map((one) => one.message).join(" "));
+      const applied = await makeConnection(maker, {
+        unit: kind,
+        values: settled.values,
+        secrets,
+        needs: {},
+        agent: "person",
+        name,
+      });
+      const [made] = applied.connections;
+      if (!made || applied.connections.length !== 1) {
+        await removeInstance(maker, { instance: applied.instance }).catch(async () => {
+          for (const one of applied.connections)
+            await hubEnd.closeActor({ actorId: one.connection });
+        });
+        throw new Refused("failed", `${kind} didn't make one connection.`);
+      }
+      const { connection, target } = made;
+      try {
+        records.connections[connection] = {
+          provider,
+          kind,
+          target,
+          madeBy: caller,
+          // One an agent made goes with it.
+          ...(agent ? { madeFor: agent } : {}),
+          at: new Date().toISOString(),
+        };
+        records.instances[connection] = applied.instance;
+        save();
+      } catch (error) {
+        await hubEnd.closing(connection, () => removeConnection(connection, provider));
+        forget(connection);
+        throw error;
+      }
+      return { connection };
+    },
+    async list() {
+      const actors = await hubEnd.openActors();
+      return {
+        connections: await Promise.all(
+          Object.entries(records.connections).flatMap(([connection, origin]) => {
+            const actor = actors.get(connection);
+            return actor
+              ? [
+                  connectionStatus(connection).then(({ state }) => ({
+                    connection,
+                    name: actor.name,
+                    state,
+                    origin,
+                  })),
+                ]
+              : [];
+          }),
+        ),
+      };
+    },
+    async get({ connection }) {
+      const origin = originOf(connection);
+      return {
+        connection,
+        name: await hubEnd.nameOf(connection),
+        origin,
+        status: await connectionStatus(connection),
+      };
+    },
+    async remove({ connection }, { caller }) {
+      const origin = originOf(connection);
+      if (agentOf(caller) && origin.madeBy !== caller)
+        throw new Refused("unknown", `You have no connection ${connection}.`);
+      if (unitMaking(connection))
+        throw new Refused("state", "This connection came with a unit: remove the unit.");
+      await removeConnection(connection, origin.provider);
+      forget(connection);
+      save();
+      return {};
+    },
+  });
+
+  const skillsAnswering = personOnly<SkillsHandlers>("skills", {
+    add: async (input, { caller }) => {
+      const agent = agentOf(caller);
+      if (agent) {
+        // An agent writes a skill of its own: it can't read a folder, or replace one there is.
+        if ("path" in input) throw new Refused("forbidden", "An agent gives a skill as files.");
+        const named = library.nameOf(input.files);
+        if (library.has(named)) throw new Refused("state", `There is a skill ${named} already.`);
+        if (
+          Object.values(records.authors.skills).filter((one) => one === agent).length >=
+          AGENT_SKILLS
+        )
+          throw new Refused("limit", `An agent can write at most ${AGENT_SKILLS} skills.`);
+        const bytes = Object.values(input.files).reduce(
+          (sum, text) => sum + Buffer.byteLength(text),
+          0,
+        );
+        if (bytes > AGENT_SKILL_BYTES)
+          throw new Refused("limit", "An agent's skill can be at most 1 MB.");
+        const added = library.add(input.files, named);
+        // An agent's own: no unit's copy any more.
+        delete records.copies[added.name];
+        records.uncopied = records.uncopied.filter((one) => one !== added.name);
+        records.authors.skills[added.name] = agent;
+        save();
+        return added;
+      }
+      const added = library.add("path" in input ? readSkillFolder(input.path) : input.files);
+      // The person's own: no unit's copy any more, and never brought up to date.
+      delete records.copies[added.name];
+      records.uncopied = records.uncopied.filter((one) => one !== added.name);
+      // Replaced by the person, it's the person's.
+      delete records.authors.skills[added.name];
+      save();
+      await Promise.all(
+        Object.entries(records.agents).flatMap(([agent, record]) =>
+          record.skills.includes(added.name) ? [changed(agent)] : [],
+        ),
+      );
+      return added;
+    },
+    list: (_, { caller }) => ({
+      skills: library.list().filter((one) => seesSkill(caller, one.name)),
+    }),
+    get: ({ name }, { caller }) => {
+      const entry = seesSkill(caller, name) ? library.entry(name) : undefined;
+      if (!entry) throw new Refused("unknown", `Management has no skill ${name}.`);
+      return {
+        ...entry,
+        text: library.read(name) as string,
+        files: library.paths(name),
+        agents: Object.entries(records.agents)
+          .filter(([, record]) => record.skills.includes(name))
+          .map(([agent]) => agent),
+      };
+    },
+    remove: async ({ name }, { caller }) => {
+      const agent = agentOf(caller);
+      if (!library.has(name) || (agent && records.authors.skills[name] !== agent))
+        throw new Refused("unknown", `Management has no skill ${name}.`);
+      const told = dropSkill(name);
+      delete records.authors.skills[name];
+      save();
+      await told;
+      return {};
+    },
+  });
+
   return {
     /** Management's interfaces, as the person reaches them: what control's tools call. */
     person,
@@ -759,10 +1041,9 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     agents: agentsAnswering,
     /** `agents@2`'s handlers. */
     agents2: agents2Answering,
-    /**
-     * Temporary: the gate, for `connections@1` and `skills@1` while management's parent still
-     * answers them. The next pull request moves them here and removes this.
-     */
-    gate: <N extends keyof Gated>(name: N, handlers: Gated[N]) => personOnly(name, handlers),
+    /** `connections@1`'s handlers, through the gate. */
+    connections: connectionsAnswering,
+    /** `skills@1`'s handlers, through the gate. */
+    skills: skillsAnswering,
   };
 }

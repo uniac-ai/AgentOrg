@@ -581,6 +581,14 @@ export function createMounts(parts: MountParts) {
     /** `unit.provider`'s `live` of one of `unitProviders`, made once, as given. */
     live: (provider: { call: Units }, input: Parameters<Units["live"]>[0]) =>
       provider.call.live(input),
+    /** `unit.provider`'s `units` of one of `unitProviders`, made once, as given. */
+    kinds: (provider: { call: Units }) => provider.call.units({}),
+    /** `unit.provider`'s `apply` of one of `unitProviders`, made once, as given. */
+    makeConnection: (provider: { call: Units }, input: Parameters<Units["apply"]>[0]) =>
+      provider.call.apply(input),
+    /** `unit.provider`'s `remove` of one of `unitProviders`, made once, as given. */
+    removeInstance: (provider: { call: Units }, input: Parameters<Units["remove"]>[0]) =>
+      provider.call.remove(input),
     /** How a unit's instance stands, as its provider says: none while its provider isn't here. */
     statusOf,
     /** How a connection stands, as its provider says; one exposed by hand, as the Hub says. */
