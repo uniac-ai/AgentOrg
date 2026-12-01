@@ -11,20 +11,13 @@ import { z } from "zod";
 import { schemaOf, settle } from "./form.js";
 import {
   type Activity,
+  AGENTS_SLOT,
   AGENTS_UNIT,
   type AgentRecord,
   type Offer,
   type StackInput,
 } from "./records.js";
 
-export const AGENTS_SLOT = "control";
-/**
- * Where a release before exposed management's `agents@1` to an agent holding control, beside its
- * `control` tools. None is now: management takes it off as it starts.
- */
-export const AGENTS_REACH = "agents";
-/** Management's `agents@1` export. */
-export const AGENTS_EXPORT = "agents";
 /** Each scope's answers, each containing the one before. */
 const AGENTS = ["none", "own", "all"];
 const REACH = ["none", "see", "use", "add"];

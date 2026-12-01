@@ -13,7 +13,13 @@
 import { type SettingsRoot, type SkillEntry, SkillName, SkillPath } from "@agentorg/interfaces";
 import { Refused } from "@agentorg/sdk";
 import { z } from "zod";
-import { AGENTS_UNIT, type AgentRecord } from "./records.js";
+import {
+  type AgentRecord,
+  CONTROL_ROOT,
+  holdsControl,
+  SKILLS_SLOT,
+  unitControls,
+} from "./records.js";
 
 type TheAgent = z.infer<typeof AgentRecord>;
 type Root = z.infer<typeof SettingsRoot>;
@@ -22,16 +28,7 @@ type Root = z.infer<typeof SettingsRoot>;
 export const OFFERED_ROOT = "offered";
 /** The roots that are management's own: no caller mounts or unmounts them. */
 export const OWN_ROOTS = ["instructions", "skills", OFFERED_ROOT];
-/** The root an AgentOrg control unit gives its agent, or that is mounted on it as `control`. */
-export const CONTROL_ROOT = "control";
 
-/**
- * Where management's `skillTools` is exposed to each agent, so its model is offered the one tool as
- * `settings__skill`, the name it was offered when the agent read skills through its settings.
- */
-export const SKILLS_SLOT = "settings";
-/** Management's `tools@1` whose one tool reads a skill's files. */
-export const SKILL_TOOLS_EXPORT = "skillTools";
 /** The one tool `skillTools` lists, as an agent's model is offered it. */
 export const SKILL_TOOL = {
   name: "skill",
@@ -83,13 +80,6 @@ export function alwaysOf(text: string | undefined) {
   const cut = trimmed.slice(0, ALWAYS_MAX);
   return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
-
-/** Whether its AgentOrg control unit gives the agent its control. */
-export const unitControls = (record: TheAgent, self: string) =>
-  record.units.some((unit) => unit.provider === self && unit.unit === AGENTS_UNIT);
-/** Whether the agent holds control: from its unit, or mounted on it. */
-export const holdsControl = (record: TheAgent, self: string) =>
-  unitControls(record, self) || record.mounted.some((one) => one.capability === CONTROL_ROOT);
 
 /**
  * The tree of what is mounted on an agent, in order: management's own roots, its control, its
