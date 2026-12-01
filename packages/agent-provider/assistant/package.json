@@ -13,6 +13,18 @@
     "./plugins": {
       "types": "./dist/src/plugins.d.ts",
       "default": "./dist/src/plugins.js"
+    },
+    "./as-asked": {
+      "types": "./dist/test/as-asked.d.ts",
+      "default": "./dist/test/as-asked.js"
+    },
+    "./saying": {
+      "types": "./dist/test/saying.d.ts",
+      "default": "./dist/test/saying.js"
+    },
+    "./engine-actor": {
+      "types": "./dist/test/engine-actor.d.ts",
+      "default": "./dist/test/engine-actor.js"
     }
   },
   "files": [
@@ -30,7 +42,6 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@agentorg/hub": "0.0.0",
     "@agentorg/summary": "0.0.0"
   }
 }
