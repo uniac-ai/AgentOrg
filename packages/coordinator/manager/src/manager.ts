@@ -1,13 +1,10 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  type Arguments,
   agents,
   agents2,
-  type ConnectionOrigin,
   connections,
   type FieldValues,
-  type HeldCapability,
   hubActors,
   hubBindings,
   hubGrants,
@@ -22,40 +19,22 @@ import { connect } from "@agentorg/sdk/client";
 import type { z } from "zod";
 import { createActivity } from "./activity.js";
 import { createAgentEnd } from "./agent.js";
+import { createAnswers } from "./answers.js";
 import { createControl } from "./control.js";
 import { schemaOf, secretsSchemaOf, settle } from "./form.js";
 import { createHubEnd } from "./hub.js";
-import { createMounts, keysOf } from "./mounts.js";
+import { createMounts } from "./mounts.js";
 import { createOffers } from "./offers.js";
-import {
-  type Activity,
-  AGENTS_UNIT,
-  type AgentRecord,
-  CONTROL_ROOT,
-  createRecords,
-  holdsControl,
-} from "./records.js";
+import { CONTROL_ROOT, createRecords, holdsControl } from "./records.js";
 import { fitted, SKILL_TOOL, skillAsked } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
 import { createStacks, slotFieldOf } from "./stack.js";
 
-type Origin = z.infer<typeof ConnectionOrigin>;
-
 const ACTIVITY = "activity.jsonl";
-/** Who a control call is made as, when it isn't on an agent's own behalf. */
-const PERSON_CALLER = "person";
-type Handler = (input: unknown, context: { caller: string }) => unknown;
 /** What one agent may add of its own, at most. */
 const AGENT_CONNECTIONS = 16;
 const AGENT_SKILLS = 32;
 const AGENT_SKILL_BYTES = 1024 * 1024;
-/**
- * How long `agents list` waits, at most, for the creations under way when it is asked, so that a
- * read caused by a new agent's Actor being made or connected lists the agent. 5 s is the page's own
- * interval between reads of its agents; a longer wait would hold every reader of `list`, the
- * person's command and an agent's control tools among them.
- */
-const LIST_WAIT_MS = 5000;
 
 export interface ManagerOptions {
   hubUrl: string;
@@ -81,52 +60,9 @@ export interface Manager {
 const quiet: Log = { info() {}, warn() {}, error() {} };
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-/**
- * The control unit's name for a change the person makes through `agents@1`, so the control log
- * reads one set of names; none for a call that changes no agent. A creation is named by its
- * template, as control names one; one from a stack alone is `agent_create`.
- */
-function changeOf(method: string, input: Record<string, unknown>): string | undefined {
-  const stack = input.stack as { template?: string } | undefined;
-  const template = typeof input.template === "string" ? input.template : stack?.template;
-  switch (method) {
-    case "create":
-      return template ? `create_${template}` : "agent_create";
-    case "start":
-    case "stop":
-    case "remove":
-      return `agent_${method}`;
-    case "addUnit":
-      return "agent_add_unit";
-    case "removeUnit":
-      return "agent_remove_unit";
-    case "mount":
-      return "agent_mount";
-    case "unmount":
-      return "agent_unmount";
-    case "expose":
-      return "connection" in input ? "connection_expose" : "skill_expose";
-    case "unexpose":
-      return "slot" in input ? "connection_unexpose" : "skill_unexpose";
-  }
-  return undefined;
-}
-
-/** The secret values a call carries, in any `secrets` within its input. */
-function secretsIn(value: unknown, found: string[] = []): string[] {
-  if (Array.isArray(value)) for (const one of value) secretsIn(one, found);
-  else if (value && typeof value === "object")
-    for (const [key, inner] of Object.entries(value))
-      if (key === "secrets" && inner && typeof inner === "object")
-        found.push(...Object.values(inner).filter((one): one is string => typeof one === "string"));
-      else secretsIn(inner, found);
-  return found;
-}
 /** The slot a connection is made for by the person: no agent has it yet, so it names nothing. */
 const PERSON_SLOT = "tools";
 const alreadyGone = (error: unknown) => error instanceof Refused && error.code === "unknown";
-/** A skill's or connection's `instance`: the unit of its stack that gave it, if one did. */
-const withInstance = (instance: string | undefined) => (instance ? { instance } : {});
 
 /**
  * Run management as an Actor exporting `agents@1`, `connections@1`, `skills@1`, and, as
@@ -158,14 +94,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
   } = createRecords(dir, log);
   const library = createSkills(join(dir, "skills"));
   const activity = createActivity(join(dir, ACTIVITY));
-  /** Keep a line of the control log. Its failure is its own: it never fails what it records. */
-  const note = (entry: Activity) => {
-    try {
-      activity.add(entry);
-    } catch {
-      // Nothing else to do.
-    }
-  };
 
   const client = await connect({
     hubUrl: options.hubUrl,
@@ -229,14 +157,8 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         wireControl: (agent, record) => stacks.wireControl(agent, record),
         nameOf: hubEnd.nameOf,
       });
-      const {
-        unitProviders,
-        capabilityProviders,
-        offered,
-        readOffers,
-        removeConnection,
-        connectionStatus,
-      } = capabilityEnd;
+      const { unitProviders, capabilityProviders, readOffers, removeConnection, connectionStatus } =
+        capabilityEnd;
       const agentEnd = createAgentEnd({
         self: options.actorId,
         exposed,
@@ -251,13 +173,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         offersRead: capabilityEnd.offersRead,
       });
       const {
-        agentProviders,
         give,
         giveAll,
         giveOwed,
         changed,
         status: agentStatus,
-        makerOf,
         start: startAgent,
         stop: stopAgent,
         removeAgent,
@@ -267,16 +187,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         if (!found) throw new Refused("unknown", `${actor} isn't a connected ${what}.`);
         return found;
       };
-
-      const parentOf = ({ parent }: z.infer<typeof AgentRecord>) =>
-        parent
-          ? {
-              parent: {
-                ...parent,
-                ...(records.agents[parent.agent] ? {} : { gone: true as const }),
-              },
-            }
-          : {};
       /** Delete a skill, and settle once each agent it was exposed to has been given that. */
       const dropSkill = (name: string) => {
         library.remove(name);
@@ -328,14 +238,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           await stacks.reachAgents((_, reaching) => reaching === agent);
         return made;
       };
-      const withControl = async <T extends { id: string; arguments: unknown }>(all: T[]) => {
-        const schema = all.some((one) => one.id === CONTROL_ROOT)
-          ? await stacks.controlSchema()
-          : undefined;
-        return all.map((one) =>
-          one.id === CONTROL_ROOT && schema ? { ...one, arguments: schema as never } : one,
-        );
-      };
 
       /** Its units and connections go first: if one can't, the agent is here to be tried again. */
       const removeWhole = (agent: string) =>
@@ -364,6 +266,33 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           );
           return {};
         });
+      /** `agents@1` and `agents@2` as they answer, behind the gate that control and its offers call. */
+      const answers = createAnswers({
+        self: options.actorId,
+        listWaitMs: options.listWaitMs,
+        capabilityTemplates: options.capabilityTemplates,
+        records,
+        save,
+        creating,
+        recordOf,
+        agentOf,
+        seesSkill,
+        library,
+        activity,
+        fromEach,
+        hubEnd,
+        agentEnd,
+        capabilityEnd,
+        stacks,
+        removeWhole,
+        mount: (input, caller) =>
+          mountReaching(input.agent, input.capability, () => capabilityEnd.mount(input, caller)),
+        // A template is mounted under its id.
+        mountTemplate: (input, caller) =>
+          mountReaching(input.agent, input.template.id, () =>
+            capabilityEnd.mountTemplate(input, caller),
+          ),
+      });
       const reaching = (agent: string) =>
         void hubEnd
           .reachChats(agent)
@@ -429,7 +358,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           if (!actor || capabilityProviders().some((one) => one.actor === actor)) readOffers();
           // One that has closed, or isn't back yet, has nothing to reach, and the agent that
           // made it reaches its Work no more until it is back.
-          if (actor && !(await hub.actors.get({ actorId: actor })).connected)
+          if (actor && !(await hubEnd.actorOf({ actorId: actor })).connected)
             return void (await stacks.reachAgents((reached) => reached === actor));
           // A unit provider that is back may serve newer skills than were copied here.
           if (actor && unitProviders().some((one) => one.actor === actor)) void refreshing();
@@ -471,10 +400,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       // And an agent provider exposed to it anew, as at management's start, is given its agents'
       // lists; and any that didn't take a list may take it now.
       ctx.onExposed(agentEnd.providersChanged);
-      /** The person's own handlers, which an agent's control tools call after their checks. */
-      const personHandlers: Partial<
-        Record<"agents" | "connections" | "skills", Record<string, Handler>>
-      > = {};
       const control = createControl({
         self: options.actorId,
         records,
@@ -490,95 +415,12 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         start: startAgent,
         stop: stopAgent,
         remove: removeWhole,
-        // Held to the interface's own input, as the person's calls are by the Hub.
-        person: async (iface, method, input, caller = PERSON_CALLER) => {
-          const handler = personHandlers[iface]?.[method];
-          const spec = (
-            { agents, connections, skills }[iface].methods as Record<string, { input: z.ZodType }>
-          )[method];
-          if (!handler || !spec) throw new Refused("unimplemented", `${iface} has no ${method}.`);
-          return handler(spec.input.parse(input), { caller });
-        },
+        person: answers.person,
         hasSkill: (name, caller) => library.has(name) && seesSkill(caller, name),
         templateAuthor: (id) => records.authors.templates[id],
         madeBy: (connection) => records.connections[connection]?.madeBy,
         log: (entry) => activity.add(entry),
       });
-      /** Calls an agent's control tools make as the agent, once their own checks are done. */
-      const byControl = new WeakSet<object>();
-      /**
-       * Those who call management: the person, or another program. An agent comes through its
-       * control's tools instead, which call these as it.
-       */
-      const personOnly = <E extends { implement(handlers: never): void }>(
-        exported: E,
-        name: keyof typeof personHandlers,
-      ) => ({
-        implement(handlers: Parameters<E["implement"]>[0]) {
-          const held = handlers as Record<string, Handler>;
-          personHandlers[name] = held;
-          exported.implement(
-            Object.fromEntries(
-              Object.entries(held).map(([method, handler]) => [
-                method,
-                async (input: unknown, context: { caller: string }) => {
-                  if (
-                    !byControl.has(context) &&
-                    (records.agents[context.caller] || creating.has(context.caller))
-                  )
-                    throw new Refused(
-                      "forbidden",
-                      "An agent reaches this through its control unit.",
-                    );
-                  // The person's own change to an agent is kept in the control log, as control's
-                  // are; control's own calls reach these handlers directly, and are logged there.
-                  const asked = input as Record<string, unknown>;
-                  const tool = name === "agents" ? changeOf(method, asked) : undefined;
-                  if (!tool) return handler(input, context);
-                  const about = typeof asked.agent === "string" ? asked.agent : undefined;
-                  const { caller } = context;
-                  try {
-                    const output = (await handler(input, context)) as {
-                      agent?: unknown;
-                      problems?: { message: string }[];
-                    };
-                    const target =
-                      about ?? (typeof output?.agent === "string" ? output.agent : undefined);
-                    // A mount whose arguments didn't fit made nothing: it was refused.
-                    if (output?.problems)
-                      note({
-                        caller,
-                        tool,
-                        outcome: "refused",
-                        ...(target ? { target } : {}),
-                        reason: output.problems
-                          .map((one) => one.message)
-                          .join(" ")
-                          .slice(0, 2000),
-                      });
-                    else note({ caller, tool, outcome: "done", ...(target ? { target } : {}) });
-                    return output;
-                  } catch (error) {
-                    note({
-                      caller,
-                      tool,
-                      outcome: "refused",
-                      ...(about ? { target: about } : {}),
-                      // A provider's refusal may echo what it was given: no secret is kept.
-                      reason: secretsIn(input)
-                        .filter((secret) => secret.length > 0)
-                        .reduce((text, secret) => text.split(secret).join("…"), messageOf(error))
-                        .slice(0, 2000),
-                    });
-                    throw error;
-                  }
-                },
-              ]),
-            ) as never,
-          );
-        },
-      });
-
       /** Control's own three tools, which list, mount and unmount on the agent and those it made. */
       const offers = createOffers({
         holds: (agent) => {
@@ -589,15 +431,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           const record = records.agents[agent];
           return record ? record.parent?.agent : false;
         },
-        handler:
-          (method) =>
-          async (input, { caller }) => {
-            const handler = answering[method];
-            if (!handler) throw new Refused("unimplemented", `agents has no ${method}.`);
-            const context = { caller };
-            byControl.add(context);
-            return handler(input, context);
-          },
+        handler: answers.asControl,
       });
 
       ctx.exports.tools.implement({
@@ -641,384 +475,10 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         stop: () => ({}),
       });
 
-      /** `agents@1` as it answers, a change kept in the control log: what control's tools call. */
-      let answering: Record<string, Handler> = {};
-      const agentsAnswering = {
-        implement(handlers: Parameters<typeof ctx.exports.agents.implement>[0]) {
-          answering = handlers as Record<string, Handler>;
-          ctx.exports.agents.implement(handlers);
-        },
-      };
-      personOnly(agentsAnswering, "agents").implement({
-        capabilities: async () => ({ capabilities: await withControl(await offered()) }),
-        creatable: async () => ({
-          creatables: (
-            await fromEach(agentProviders(), async ({ actor, call }) =>
-              (await call.creatable({})).creatables.map((one) => ({ ...one, provider: actor })),
-            )
-          ).flat(),
-        }),
-        providers: async () => ({
-          providers: await Promise.all(
-            agentProviders().map(async ({ actor }) => ({
-              provider: actor,
-              name: await hubEnd.nameOf(actor),
-            })),
-          ),
-        }),
+      ctx.exports.agents.implement(answers.agents);
+      ctx.exports.agents2.implement(answers.agents2);
 
-        units: () => stacks.units(),
-        templates: () => stacks.templates(),
-        saveTemplate: (template, { caller }) => stacks.saveTemplate(template, agentOf(caller)),
-        removeTemplate: (input, { caller }) => stacks.removeTemplate(input, agentOf(caller)),
-        check: (input) => stacks.check(input),
-        create: (input, { caller }) => stacks.create(input, caller),
-        async addUnit(input, { caller }) {
-          const added = await stacks.serial(input.agent, () => stacks.addUnit(input, caller));
-          // An agents unit added reaches the agents it may talk to.
-          if (input.unit.unit === AGENTS_UNIT)
-            await stacks.reachAgents((_, holder) => holder === input.agent);
-          return added;
-        },
-        removeUnit: (input) => stacks.serial(input.agent, () => stacks.removeUnit(input)),
-        activity: (input) => activity.read(input),
-        async live({ agent, instance, surface, mode }) {
-          const record = recordOf(agent);
-          const unit = record.units.find((one) => one.instance === instance);
-          // A capability mounted through management, by its mount: what its provider made is
-          // opened through the provider's `live`, under the id it gave the mount, as a unit's is.
-          const mount = record.mounted.find((one) => one.mounted === instance && one.made);
-          const made = unit
-            ? { provider: unit.provider, instance: unit.providerInstance }
-            : mount && { provider: mount.provider, instance: mount.providerMounted };
-          if (!made || made.provider === options.actorId)
-            throw new Refused("unknown", `${agent} has nothing like that to open live.`);
-          const provider = unitProviders().find((one) => one.actor === made.provider);
-          if (!provider) throw new Refused("not_connected", "Its provider can't be reached now.");
-          return provider.call.live({ instance: made.instance, surface, mode });
-        },
-
-        async list() {
-          // An agent being made is listed once it is made, or not at all if it is undone.
-          await stacks.created(options.listWaitMs ?? LIST_WAIT_MS);
-          const actors = await hubEnd.openActors();
-          return {
-            agents: await Promise.all(
-              Object.entries(records.agents).flatMap(([agent, record]) => {
-                const actor = actors.get(agent);
-                return actor
-                  ? [
-                      agentStatus(agent, record.provider).then(({ state, detail }) => ({
-                        agent,
-                        name: actor.name,
-                        status: { state, ...(detail ? { detail } : {}) },
-                        provider: record.provider,
-                        creatable: record.creatable,
-                        ...(record.purpose ? { purpose: record.purpose } : {}),
-                        ...(record.avatar ? { avatar: record.avatar } : {}),
-                        ...(record.template ? { template: record.template } : {}),
-                        ...parentOf(record),
-                      })),
-                    ]
-                  : [];
-              }),
-            ),
-          };
-        },
-        async get({ agent }) {
-          const record = recordOf(agent);
-          const { units, tools, instanceOfSkill, instanceOfSlot, capabilities } = await stacks.read(
-            agent,
-            record,
-          );
-          const [name, { mounted: held, ...status }, mcp, outside] = await Promise.all([
-            hubEnd.nameOf(agent),
-            agentStatus(agent, record.provider),
-            Promise.all(
-              tools.map(async (b) => ({
-                slot: b.slot,
-                connection: b.provider,
-                ...(records.connections[b.provider]
-                  ? { origin: records.connections[b.provider] as Origin }
-                  : {}),
-                status: await connectionStatus(b.provider),
-                ...withInstance(instanceOfSlot(b.slot)),
-              })),
-            ),
-            capabilityEnd.outside(agent, record),
-          ]);
-          return {
-            agent,
-            name,
-            status,
-            provider: record.provider,
-            creatable: record.creatable,
-            ...(record.purpose ? { purpose: record.purpose } : {}),
-            ...(record.avatar ? { avatar: record.avatar } : {}),
-            ...(record.template ? { template: record.template } : {}),
-            ...parentOf(record),
-            instructions: record.instructions,
-            skills: record.skills.flatMap((skill) => {
-              const entry = library.entry(skill);
-              return entry ? [{ ...entry, ...withInstance(instanceOfSkill(skill)) }] : [];
-            }),
-            mcp,
-            units,
-            capabilities,
-            mounted: capabilityEnd.tree(record, held, outside),
-            // Everything it is made of, as the agent says it, while it can be asked.
-            ...(held ? { composition: held } : {}),
-          };
-        },
-        start: ({ agent }) => startAgent(agent),
-        stop: ({ agent }) => stopAgent(agent),
-        models: ({ agent }) => makerOf(agent).models({ agent }),
-        setModel: (input) => makerOf(input.agent).setModel(input),
-        expose: (input, { caller }) =>
-          stacks.serial(input.agent, async () => {
-            const record = recordOf(input.agent);
-            if ("connection" in input)
-              return {
-                slot: await hubEnd.exposeConnection(input.agent, input.connection, input.as),
-              };
-            if (!library.has(input.skill) || !seesSkill(caller, input.skill))
-              throw new Refused("unknown", `Management has no skill ${input.skill}.`);
-            // The person giving an agent's skill to anyone shares it: it's the person's now.
-            if (!agentOf(caller)) delete records.authors.skills[input.skill];
-            if (!record.skills.includes(input.skill)) {
-              record.skills.push(input.skill);
-              save();
-              await changed(input.agent);
-            }
-            return {};
-          }),
-        unexpose: (input) =>
-          stacks.serial(input.agent, async () => {
-            const record = recordOf(input.agent);
-            if (stacks.fromUnit(record, input))
-              throw new Refused("state", "This came with a unit: remove the unit.");
-            if ("slot" in input) {
-              await hub.grants.unexpose({ to: input.agent, slot: input.slot });
-              return {};
-            }
-            if (record.skills.includes(input.skill)) {
-              record.skills = record.skills.filter((skill) => skill !== input.skill);
-              save();
-              await changed(input.agent);
-            }
-            return {};
-          }),
-        /** Units and connections go first: if one can't, the agent is still here to be tried again. */
-        remove: ({ agent }) => removeWhole(agent),
-        mount: (input, { caller }) =>
-          mountReaching(input.agent, input.capability, () => capabilityEnd.mount(input, caller)),
-        unmount: (input) => capabilityEnd.unmount(input),
-      });
-
-      /**
-       * `agents@2`: an agent made empty and what is mounted on it, each call answered the same,
-       * whoever calls. What it carries over from `agents@1` is answered by the same handlers.
-       */
-      const first = personHandlers.agents as Record<
-        string,
-        (input: unknown, info: { caller: string }) => Promise<unknown>
-      >;
-      /** The `agents@1` handler of a method, which `agents@2` answers the same. */
-      const handlerOf = (method: string) => {
-        const handler = first[method];
-        if (!handler) throw new Refused("unimplemented", `agents@1 has no ${method}.`);
-        return handler;
-      };
-      const carried = (method: string) => (input: unknown, info: { caller: string }) =>
-        handlerOf(method)(input, info) as never;
-      const shippedTemplates = options.capabilityTemplates ?? [];
-      /** The templates of capabilities: those shipped, each in its place where one is saved under its id. */
-      const templateList = () => {
-        const saved = records.capabilityTemplates;
-        return [
-          ...shippedTemplates.map((one) => saved[one.id] ?? { ...one, shipped: true as const }),
-          ...Object.values(saved).filter(
-            (one) => !shippedTemplates.some(({ id }) => id === one.id),
-          ),
-        ];
-      };
-      /** Each provider's name on the Hub, by its id. */
-      const namesOf = async (listed: { provider: string }[]) =>
-        new Map(
-          await Promise.all(
-            [...new Set(listed.map(({ provider }) => provider))].map(
-              async (actor) => [actor, await hubEnd.nameOf(actor)] as const,
-            ),
-          ),
-        );
-      type Json = z.infer<typeof Arguments>[string];
-      /**
-       * A template as a capability management offers: its arguments have one property for each
-       * capability it lists, by key, that capability's own arguments, needing only what the
-       * template leaves empty. None while something it lists isn't on offer.
-       */
-      const asCapability = (
-        template: z.infer<typeof Template2>,
-        listed: { id: string; provider: string; arguments: Record<string, Json> }[],
-        names: Map<string, string>,
-      ) => {
-        const keys = keysOf(template);
-        const properties: Record<string, Json> = {};
-        const required: string[] = [];
-        for (const [at, one] of template.capabilities.entries()) {
-          const defined = listed.find(
-            ({ id, provider }) => id === one.capability && names.get(provider) === one.provider,
-          );
-          if (!defined) return undefined;
-          const key = keys[at] as string;
-          const needs = (
-            Array.isArray(defined.arguments.required) ? defined.arguments.required : []
-          )
-            .map(String)
-            .filter((name) => one.arguments[name] === undefined);
-          properties[key] = { ...defined.arguments, required: needs };
-          if (needs.length) required.push(key);
-        }
-        return {
-          id: template.id,
-          title: template.title,
-          description: template.description,
-          arguments: { type: "object" as const, properties, required, additionalProperties: false },
-          provider: options.actorId,
-        };
-      };
-      ctx.exports.agents2.implement({
-        async create({ name, purpose, avatar }, { caller }) {
-          // On the agents' executor: what every agent holds, and nothing mounted.
-          const [base] = (
-            (await handlerOf("creatable")({}, { caller })) as {
-              creatables: { provider: string; id: string }[];
-            }
-          ).creatables;
-          if (!base) throw new Refused("not_connected", "No agent provider is connected.");
-          return stacks.create(
-            {
-              stack: { base: { provider: base.provider, creatable: base.id }, units: [] },
-              name,
-              ...(purpose ? { purpose } : {}),
-              ...(avatar ? { avatar } : {}),
-            } as never,
-            caller,
-          );
-        },
-        remove: ({ agent }) => removeWhole(agent),
-        async list(input, info) {
-          const { agents: listed } = (await handlerOf("list")(input, info)) as {
-            agents: Record<string, unknown>[];
-          };
-          return {
-            agents: listed.map(({ creatable: _, template: __, ...one }) => one) as never,
-          };
-        },
-        async get(input, info) {
-          const {
-            creatable: _,
-            template: __,
-            units: ___,
-            mounted = [],
-            ...rest
-          } = (await handlerOf("get")(input, info)) as Record<string, unknown> & {
-            mounted?: unknown[];
-            composition?: z.infer<typeof HeldCapability>[];
-          };
-          // Each mounted as a template's names the template's mount.
-          const { agent } = input as { agent: string };
-          const parents = new Map(
-            recordOf(agent).mounted.flatMap(({ mounted: id, parent }) =>
-              parent ? [[id, parent] as const] : [],
-            ),
-          );
-          return {
-            ...rest,
-            mounted: (mounted as { mounted: string }[]).map((one) => {
-              const parent = parents.get(one.mounted);
-              return parent ? { ...one, parent } : one;
-            }),
-          } as never;
-        },
-        async capabilities() {
-          const listed = await withControl(await offered());
-          const names = await namesOf(listed);
-          return {
-            capabilities: [
-              ...listed,
-              ...templateList().flatMap((template) => {
-                const offer = asCapability(template, listed, names);
-                return offer ? [offer] : [];
-              }),
-            ],
-          };
-        },
-        mount(input, { caller }) {
-          if (input.provider !== options.actorId)
-            return mountReaching(input.agent, input.capability, () =>
-              capabilityEnd.mount(input, caller),
-            );
-          const template = templateList().find((one) => one.id === input.capability);
-          if (!template)
-            throw new Refused("unknown", `Management offers no template ${input.capability}.`);
-          return mountReaching(input.agent, input.capability, () =>
-            capabilityEnd.mountTemplate(
-              { agent: input.agent, template, arguments: input.arguments },
-              caller,
-            ),
-          );
-        },
-        unmount: (input) => capabilityEnd.unmount(input),
-        templates: () => ({ templates: templateList() }),
-        async saveTemplate(template) {
-          // Never a secret: each it lists is looked up, to tell its secrets apart.
-          const listed = await offered();
-          const names = await namesOf(listed);
-          for (const one of template.capabilities) {
-            const defined = listed.find(
-              ({ id, provider }) => id === one.capability && names.get(provider) === one.provider,
-            );
-            if (!defined)
-              throw new Refused(
-                "not_connected",
-                `${one.provider} offers no ${one.capability} now, so its secrets can't be told apart.`,
-              );
-            const properties = defined.arguments.properties as Record<string, unknown> | undefined;
-            const secret = Object.keys(one.arguments).find(
-              (name) => (properties?.[name] as { secret?: unknown } | undefined)?.secret === true,
-            );
-            if (secret)
-              throw new Refused(
-                "forbidden",
-                `A template never keeps a secret: ${one.capability}'s ${secret} is given as it is mounted.`,
-              );
-          }
-          records.capabilityTemplates[template.id] = template;
-          save();
-          return {};
-        },
-        removeTemplate({ id }) {
-          if (records.capabilityTemplates[id]) {
-            delete records.capabilityTemplates[id];
-            save();
-            return {};
-          }
-          if (shippedTemplates.some((one) => one.id === id))
-            throw new Refused("forbidden", "It came with the app: it can't be removed.");
-          throw new Refused("unknown", `There is no template ${id}.`);
-        },
-        start: carried("start"),
-        stop: carried("stop"),
-        activity: carried("activity"),
-        live: carried("live"),
-        models: carried("models"),
-        setModel: carried("setModel"),
-        expose: carried("expose"),
-        unexpose: carried("unexpose"),
-      });
-
-      personOnly(ctx.exports.connections, "connections").implement({
+      const connectionsAnswering = answers.gate("connections", {
         providers: async () => ({
           providers: (
             await fromEach(unitProviders(), async ({ actor, call }) => ({
@@ -1087,7 +547,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           if (!made || applied.connections.length !== 1) {
             await call.remove({ instance: applied.instance }).catch(async () => {
               for (const one of applied.connections)
-                await hub.actors.close({ actorId: one.connection });
+                await hubEnd.closeActor({ actorId: one.connection });
             });
             throw new Refused("failed", `${kind} didn't make one connection.`);
           }
@@ -1152,8 +612,9 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           return {};
         },
       });
+      ctx.exports.connections.implement(connectionsAnswering);
 
-      personOnly(ctx.exports.skills, "skills").implement({
+      const skillsAnswering = answers.gate("skills", {
         add: async (input, { caller }) => {
           const agent = agentOf(caller);
           if (agent) {
@@ -1221,6 +682,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           return {};
         },
       });
+      ctx.exports.skills.implement(skillsAnswering);
     },
   });
 

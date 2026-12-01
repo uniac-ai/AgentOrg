@@ -225,6 +225,19 @@ export const holdsControl = (record: TheAgent, self: string) =>
   unitControls(record, self) || record.mounted.some((one) => one.capability === CONTROL_ROOT);
 
 /**
+ * Each capability a template lists by its key: its capability's id, with `-2`, `-3` and on for a
+ * repeat.
+ */
+export const keysOf = (template: { capabilities: { capability: string }[] }) => {
+  const seen = new Map<string, number>();
+  return template.capabilities.map(({ capability }) => {
+    const count = (seen.get(capability) ?? 0) + 1;
+    seen.set(capability, count);
+    return count === 1 ? capability : `${capability}-${count}`;
+  });
+};
+
+/**
  * One line of the control log: a control call or a change of the person's that changed something,
  * or was refused. Never a message or a secret.
  */

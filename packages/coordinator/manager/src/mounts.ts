@@ -38,6 +38,7 @@ import {
   type AgentRecord,
   CONTROL_ROOT,
   holdsControl,
+  keysOf,
   type MountRecord,
   type Offer,
   type Offered,
@@ -137,19 +138,6 @@ const atPath = ({ field, message }: { field?: string; message: string }): Proble
 });
 const isObject = (value: unknown): value is Record<string, Json> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-
-/**
- * Each capability a template lists by its key: its capability's id, with `-2`, `-3` and on for a
- * repeat.
- */
-export const keysOf = (template: TheTemplate) => {
-  const seen = new Map<string, number>();
-  return template.capabilities.map(({ capability }) => {
-    const count = (seen.get(capability) ?? 0) + 1;
-    seen.set(capability, count);
-    return count === 1 ? capability : `${capability}-${count}`;
-  });
-};
 
 const alreadyGone = (error: unknown) => error instanceof Refused && error.code === "unknown";
 const ownRoot = (name: string) =>
@@ -590,6 +578,9 @@ export function createMounts(parts: MountParts) {
     /** The read of what is on offer under way, if one is: read when called. */
     offersRead: () => readingOffers,
     unitsOffered,
+    /** `unit.provider`'s `live` of one of `unitProviders`, made once, as given. */
+    live: (provider: { call: Units }, input: Parameters<Units["live"]>[0]) =>
+      provider.call.live(input),
     /** How a unit's instance stands, as its provider says: none while its provider isn't here. */
     statusOf,
     /** How a connection stands, as its provider says; one exposed by hand, as the Hub says. */

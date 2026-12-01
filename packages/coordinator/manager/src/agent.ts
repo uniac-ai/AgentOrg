@@ -371,6 +371,12 @@ export function createAgentEnd(parts: AgentEndParts) {
     /** How an agent stands, as its provider says; `down` when it can't be reached. */
     status: agentStatus,
     makerOf,
+    /** `agent.provider`'s `creatable` of one of `agentProviders`, made once, as given. */
+    creatables: (provider: { call: Agents }) => provider.call.creatable({}),
+    /** The agent's own provider's `models`, made once, as given. */
+    models: (input: Parameters<Agents["models"]>[0]) => makerOf(input.agent).models(input),
+    /** The agent's own provider's `setModel`, made once, as given. */
+    setModel: (input: Parameters<Agents["setModel"]>[0]) => makerOf(input.agent).setModel(input),
     start: startAgent,
     stop: stopAgent,
     removeAgent,
