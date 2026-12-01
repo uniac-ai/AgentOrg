@@ -476,15 +476,16 @@ export async function startPrograms(
           if (not) return await notAdded(not);
           throw error;
         }
+        // Its control is left as it was made, which taking it off would undo for the agents it
+        // made: their access stays none until the person puts control back. Read before the file
+        // says added, so that once it does, every line below has been said.
+        const { units } = await call<{
+          units: { unit: string; values: Record<string, unknown> }[];
+        }>("agents", "get", { agent }).catch(() => ({ units: [] }));
         mark({ made: true, agent, switched, computer: "added" });
         say("First run: the Assistant's computer is added.");
         if (without)
           say(`First run: the Assistant's computer is added without the screen: ${without}`);
-        // Its control is left as it was made, which taking it off would undo for the agents it
-        // made: their access stays none until the person puts control back.
-        const { units } = await call<{
-          units: { unit: string; values: Record<string, unknown> }[];
-        }>("agents", "get", { agent }).catch(() => ({ units: [] }));
         if (units.some((one) => one.unit === "control" && one.values.access === "none"))
           say(
             "First run: the Assistant's own agents keep the computer access its AgentOrg control was made with, none; to let them use its computer, take AgentOrg control off it and put it back.",
