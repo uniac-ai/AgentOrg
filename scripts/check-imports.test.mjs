@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { folders, isReference, listOf, literals, siblingOf } from "./check-imports.mjs";
+import { folders, isReference, listOf, literals, sharedName, siblingOf } from "./check-imports.mjs";
 
 /** The references the scanner finds in a source, as `line text`, with `(import)` on specifiers. */
 const found = (source) =>
@@ -90,11 +90,43 @@ test("a path up into a nested workspace's folder counts, by its path or by its n
   });
 });
 
-test("two workspaces with the same name are refused", () => {
-  assert.throws(
-    () => folders(["packages/coordinator/kv", "packages/agent-provider/kv"]),
-    /packages\/coordinator\/kv and packages\/agent-provider\/kv are both named kv/,
+test("a name two workspaces share isn't a folder's name: a literal using it fails, naming both", () => {
+  const [named, shared] = folders([
+    "packages/coordinator/kv",
+    "packages/agent-provider/kv",
+    "packages/app",
+  ]);
+  assert.deepEqual(Object.fromEntries(named), {
+    "coordinator/kv": "packages/coordinator/kv",
+    "agent-provider/kv": "packages/agent-provider/kv",
+    app: "packages/app",
+  });
+  assert.deepEqual(Object.fromEntries(shared), {
+    kv: ["packages/coordinator/kv", "packages/agent-provider/kv"],
+  });
+  // Here, start is the folder of both the coordinator's start and the agent provider's.
+  const source = [
+    'readFileSync(new URL("../../start/package.json", import.meta.url));',
+    'import { startAgents } from "../../start/src/index.ts";',
+    'join(here, "../../../coordinator/start/package.json");',
+  ].join("\n");
+  const references = literals(source).filter(isReference);
+  assert.deepEqual(
+    references.map((one) => sharedName("packages/app/test/any.ts", one)),
+    [
+      "packages/app/test/any.ts:1 writes ../../start/, which is the folder of both " +
+        "packages/coordinator/start and packages/agent-provider/start: write its path under " +
+        "packages/ (coordinator/start or agent-provider/start)",
+      // An import's specifier is resolved against its file, which says which.
+      undefined,
+      // A path under packages/ says which, and is judged as any sibling's path is.
+      undefined,
+    ],
   );
+  assert.deepEqual(siblingOf("../../../coordinator/start/package.json"), {
+    dir: "packages/coordinator/start",
+    path: "packages/coordinator/start/package.json",
+  });
 });
 
 test("a nested workspace's tests and scripts go on the tests-and-scripts list", () => {

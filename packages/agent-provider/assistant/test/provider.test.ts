@@ -27,6 +27,7 @@ import {
 } from "@agentorg/interfaces";
 import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
+import { summary } from "@agentorg/summary";
 import type { Context } from "cordis";
 import type { z } from "zod";
 import { createLocalStore } from "../src/local-store.ts";
@@ -151,6 +152,8 @@ async function setup(
       dir,
       plugins,
       offers,
+      // What the agent provider module's start gives every agent to mount.
+      mounted: [summary()],
     });
   const running = { current: await start() };
   leaving.push(() => running.current.close());

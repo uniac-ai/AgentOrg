@@ -29,6 +29,7 @@
     "test": "node --import ./dist/test/own-home.js --test --test-timeout=120000 \"dist/test/**/*.test.js\""
   },
   "dependencies": {
+    "@agentorg/agent-provider": "0.0.0",
     "@agentorg/computer-sdk": "0.0.42",
     "@agentorg/coordinator": "0.0.0",
     "@agentorg/gateway": "0.0.0",

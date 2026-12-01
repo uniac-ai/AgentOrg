@@ -14,7 +14,8 @@
       "packages/agent-provider/looper",
       "packages/agent-provider/chatgpt",
       "packages/agent-provider/memory",
-      "packages/agent-provider/summary"
+      "packages/agent-provider/summary",
+      "packages/agent-provider/start"
     ],
     "mac-install": ["packages/mac-install"],
     "all-in-one": [
