@@ -4,19 +4,13 @@
  * message. The entries are read when a conversation is first asked for, all of them, and then
  * stay in memory.
  */
-import {
-  type ChatMessage,
-  Conversation,
-  type chat,
-  type kv,
-  LATEST_TEXT_MAX,
-} from "@agentorg/interfaces";
+import { type ChatMessage, Conversation, type chat, LATEST_TEXT_MAX } from "@agentorg/interfaces";
 import { Entry, type Looper, type LooperOut, textOf } from "@agentorg/looper";
-import { type Export, type Log, Refused, type Slot } from "@agentorg/sdk";
+import { type Export, type Log, Refused } from "@agentorg/sdk";
 import { z } from "zod";
+import type { KvStore as Store } from "./bundled.js";
 import { head } from "./shapes.js";
 
-type Store = Slot<typeof kv>["call"];
 type Listed = z.input<typeof Conversation>;
 type Message = z.input<typeof ChatMessage>;
 type Input<M extends keyof (typeof chat)["methods"]> = z.output<

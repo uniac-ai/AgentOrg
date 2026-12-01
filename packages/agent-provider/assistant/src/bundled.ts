@@ -11,14 +11,28 @@
  * context, and its fiber is the capability. What a capability registers is its own, that agent's
  * alone, and goes when the capability goes.
  */
-import type { kv } from "@agentorg/interfaces";
 import type { Part } from "@agentorg/looper";
-import type { Log, Slot } from "@agentorg/sdk";
+import type { Log } from "@agentorg/sdk";
 import { type Context, Service } from "cordis";
 import type { Candidate } from "./shapes.js";
 import { type Capability, callerOf, type Host } from "./substrate.js";
 
-export type KvStore = Slot<typeof kv>["call"];
+/** A JSON value. */
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+/**
+ * The agent's durable store, as its executor keeps it: JSON values by key, in `kv@1`'s shape.
+ * `get`'s `value` is absent when there is none; `list` pages through the keys.
+ */
+export type KvStore = {
+  readonly get: (input: { key: string }) => Promise<{ value?: Json | undefined }>;
+  readonly set: (input: { key: string; value: Json }) => Promise<Record<string, never>>;
+  readonly delete: (input: { key: string }) => Promise<{ deleted: boolean }>;
+  readonly list: (input: {
+    prefix?: string | undefined;
+    after?: string | undefined;
+    limit?: number | undefined;
+  }) => Promise<{ keys: string[]; next: string | null }>;
+};
 
 /** A section of what the model is told, as a capability adds it. */
 export interface Section {
