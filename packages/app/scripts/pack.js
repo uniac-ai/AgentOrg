@@ -41,6 +41,7 @@ const BUNDLED = [
   "interfaces",
   "coordinator/hub",
   "shell",
+  "person/cli",
   "coordinator/mcp",
   "coordinator/manager",
   "coordinator/gateway",

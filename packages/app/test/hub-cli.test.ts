@@ -9,8 +9,8 @@ import { defineInterface, method } from "@agentorg/sdk";
 import { connect, openChannel } from "@agentorg/sdk/client";
 import { z } from "zod";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "..");
-const cli = join(root, "packages", "sdk", "dist", "src", "cli.js");
+// dist/test/hub-cli.test.js → the app's built command.
+const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.js");
 const notes = defineInterface({
   name: "notes",
   major: 1,
@@ -108,7 +108,6 @@ test("refusals exit 1 with the reason, and usage mistakes exit 2", async (t) => 
   assert.equal((await run("call", "nope", "list", "{}", "--home", home)).code, 1);
 
   for (const args of [
-    [],
     ["frob"],
     ["bind", "person"],
     ["call", "actors"],

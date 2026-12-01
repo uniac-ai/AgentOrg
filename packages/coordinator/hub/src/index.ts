@@ -1,5 +1,6 @@
 export { HubActor } from "./hub-actor.js";
 export { type ChannelHandle, Hub, type HubOptions } from "./router.js";
+export { serve } from "./serve.js";
 export { type Listener, listen } from "./server.js";
 export {
   type ActorRecord,

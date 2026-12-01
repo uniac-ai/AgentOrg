@@ -1,0 +1,30 @@
+{
+  "name": "@agentorg/person-cli",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The person's commands: the Hub home they use, each command's call, made through the running app or else over the Hub's channel, and signing a browser in to the app.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@agentorg/sdk": "0.0.0",
+    "ws": "^8.22.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  }
+}

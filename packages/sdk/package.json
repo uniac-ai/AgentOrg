@@ -17,14 +17,6 @@
     "./client": {
       "types": "./dist/src/client.d.ts",
       "default": "./dist/src/client.js"
-    },
-    "./cli": {
-      "types": "./dist/src/cli.d.ts",
-      "default": "./dist/src/cli.js"
-    },
-    "./person-commands": {
-      "types": "./dist/src/person-commands.d.ts",
-      "default": "./dist/src/person-commands.js"
     }
   },
   "files": [
@@ -42,8 +34,5 @@
   },
   "dependencies": {
     "@agentorg/wire": "0.0.0"
-  },
-  "bin": {
-    "agentorg-sdk": "dist/src/cli.js"
   }
 }
