@@ -4,15 +4,13 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { startAgents } from "@agentorg/agent-provider";
 import { startComputerProvider } from "@agentorg/computer-sdk/connector";
 import { hubBinding, programKit, startManagement, startMcp } from "@agentorg/coordinator";
 import type { PersonCalls } from "@agentorg/gateway";
 import type { CapabilityDefinition } from "@agentorg/interfaces";
 import type { ManagerOptions } from "@agentorg/manager";
-import { memory } from "@agentorg/memory";
 import type { AgentPlugin } from "assistant/plugins";
-import { startAgentProvider } from "assistant/provider";
-import { startChatGPT } from "chatgpt";
 import type { z } from "zod";
 
 export interface ProgramsOptions {
@@ -49,27 +47,6 @@ export interface ProgramsOptions {
   /** How long management's `agents list` waits, at most, for the creations under way. For tests. */
   listWaitMs?: number;
 }
-
-/**
- * Memory, as the agents' executor offers it through `capability.provider@1`: a person, an agent
- * or another program mounts it through management. It takes no arguments.
- */
-export const MEMORY = {
-  id: "memory",
-  title: "Memory",
-  description: "It remembers what you tell it to, across its conversations.",
-  arguments: { type: "object" as const, properties: {}, additionalProperties: false },
-};
-/**
- * Control, as the agents' executor offers it: what lets an agent mount and unmount capabilities on
- * itself and on the agents it made. An AgentOrg control unit gives it too. It takes no arguments.
- */
-export const CONTROL = {
-  id: "control",
-  title: "Control",
-  description: "It mounts and unmounts capabilities on the agent itself and on the agents it made.",
-  arguments: { type: "object" as const, properties: {}, additionalProperties: false },
-};
 
 export interface Programs {
   /** The Actors running now, by program. */
@@ -159,46 +136,13 @@ export async function startPrograms(
   chmodSync(root, 0o700);
   // The start helpers every program's start uses: the coordinator's.
   const kit = programKit(person, { hubUrl, root, log });
-  const { call, programLog, dirOf, identity, personSlot, closers, attempt } = kit;
+  const { call, programLog, dirOf, identity, closers, attempt } = kit;
 
-  const chatgpt = await attempt("ChatGPT", async () => {
-    const { actorId, credential } = await identity("chatgpt", "ChatGPT", []);
-    const running = await startChatGPT({
-      hubUrl,
-      actorId,
-      credential,
-      dir: dirOf("chatgpt"),
-      log: programLog,
-      ...(options.fetch ? { fetch: options.fetch } : {}),
-    });
-    closers.unshift(() => running.close());
-    await personSlot("login", actorId, "login");
-    return actorId;
+  // ChatGPT, then the agent provider: the agent provider module's start, with the same kit.
+  const { chatgpt, agents } = await startAgents(kit, {
+    fetch: options.fetch,
+    carried: options.carried,
   });
-
-  // Each agent's binding to the model comes from the provider's own, so ChatGPT goes first.
-  const agents =
-    chatgpt &&
-    (await attempt("the agent provider", async () => {
-      const { actorId, credential } = await identity("agents", "AgentOrg", [
-        hubBinding("actors"),
-        { slot: "model", provider: chatgpt, export: "session" },
-      ]);
-      const running = await startAgentProvider({
-        hubUrl,
-        actorId,
-        credential,
-        model: { actor: chatgpt, export: "session" },
-        dir: dirOf("agents"),
-        // The plugins an agent's capabilities may name: each loaded only in an agent that holds it.
-        plugins: [memory, ...(options.carried ?? []).map(({ plugin }) => plugin)],
-        // What it offers to be mounted on its agents, each by the plugin's own name.
-        offers: [MEMORY, CONTROL, ...(options.carried ?? []).map(({ offer }) => offer)],
-        log: programLog,
-      });
-      closers.unshift(() => running.close());
-      return actorId;
-    }));
 
   const mcp = await startMcp(kit);
 

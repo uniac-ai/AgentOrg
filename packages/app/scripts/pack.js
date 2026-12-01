@@ -51,6 +51,7 @@ const BUNDLED = [
   "agent-provider/summary",
   "agent-provider/assistant",
   "agent-provider/memory",
+  "agent-provider/start",
   "mac-install",
 ];
 /** The names of the workspace's own packages: shipped inside the cli, never fetched. */

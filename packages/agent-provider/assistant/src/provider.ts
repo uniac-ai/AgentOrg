@@ -29,7 +29,6 @@ import {
 } from "@agentorg/interfaces";
 import { type Log, NotConnected, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
-import { summary } from "@agentorg/summary";
 import { z } from "zod";
 import { connections } from "./capabilities/connections.js";
 import { control } from "./capabilities/control.js";
@@ -43,6 +42,7 @@ import {
   type AgentContext,
   type AgentPlugin,
   type AgentPlugins,
+  type Capability,
   createPluginHost,
   type Without,
 } from "./plugins.js";
@@ -99,6 +99,11 @@ export interface AgentProviderOptions {
    * id and its plugin's name are one and the same. None unless given.
    */
   offers?: z.infer<typeof CapabilityDefinition>[];
+  /**
+   * The capabilities every agent it opens mounts, as its own: no settings name them, and each is
+   * mounted after its model and its connections, in this order. None unless given.
+   */
+  mounted?: Capability[];
   log?: Log;
 }
 
@@ -160,6 +165,7 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
   const log = options.log ?? quiet;
   const { hubUrl, dir } = options;
   const offers = options.offers ?? [];
+  const mounts = options.mounted ?? [];
   // Its own, then those it is given.
   const plugins = [
     instructions({ now: () => ASSISTANT_INSTRUCTIONS, earlier: EARLIER_INSTRUCTIONS }),
@@ -310,13 +316,14 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
       });
       if (!channel || !engine) throw new Error("Its channel opened with no engine.");
       // Its model, for its capabilities' own questions, with the model chosen for it; its
-      // connections, which offer the model what is exposed to it; and its summary, which writes a
-      // work's summary once its earlier steps are past the budget.
+      // connections, which offer the model what is exposed to it; and what every agent is given to
+      // mount, such as its summary, which writes a work's summary once its earlier steps are past
+      // the budget.
       const running = engine;
       try {
         await context.mount(model(() => running.chosen()));
         await context.mount(connections());
-        await context.mount(summary());
+        for (const capability of mounts) await context.mount(capability);
       } finally {
         isMounted();
       }
