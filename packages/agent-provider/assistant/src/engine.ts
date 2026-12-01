@@ -8,7 +8,7 @@
  * here too: its creatable, its words and the plugins it carries of its own, which the start hands
  * its host.
  */
-import type { kv, SettingsRoot } from "@agentorg/interfaces";
+import type { SettingsRoot } from "@agentorg/interfaces";
 import {
   type Conversed,
   type Model,
@@ -18,9 +18,10 @@ import {
   type Summarizer,
   type Tool,
 } from "@agentorg/looper";
-import { Refused, type Slot } from "@agentorg/sdk";
+import { Refused } from "@agentorg/sdk";
 import type { z } from "zod";
 import { agentTools } from "./agents.js";
+import type { KvStore } from "./bundled.js";
 import { connections, listsTools } from "./capabilities/connections.js";
 import { control } from "./capabilities/control.js";
 import { instructions as instructionsCapability } from "./capabilities/instructions.js";
@@ -136,7 +137,7 @@ function offered(candidates: Candidate[], loop?: Conversed): { tools: Tool[]; le
 export function startEngine(
   ctx: AgentHub,
   options: {
-    store: Slot<typeof kv>["call"];
+    store: KvStore;
     /** What the agent is told when its host gives no tree. */
     instructions(): string;
     /**

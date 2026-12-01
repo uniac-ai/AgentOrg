@@ -24,14 +24,14 @@ import {
   chat,
   HELD_MAX,
   hubActors,
-  type kv,
   llmSession,
   type SettingsRoot,
   tools,
 } from "@agentorg/interfaces";
-import { type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
+import { type Log, NotConnected, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { z } from "zod";
+import type { KvStore } from "./bundled.js";
 import { type AgentHub, type Channel, connector } from "./connector.js";
 import { createLocalStore } from "./local-store.js";
 import {
@@ -51,7 +51,7 @@ import { head } from "./shapes.js";
 export type StartAgent = (
   hub: AgentHub,
   options: {
-    store: Slot<typeof kv>["call"];
+    store: KvStore;
     instructions(): string;
     mounted?(): z.infer<typeof SettingsRoot>[] | undefined;
     self?: string;

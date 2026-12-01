@@ -1,17 +1,16 @@
 /**
  * The engine's record when it runs as an ordinary program: one small JSON file per key, in the
  * agent's own folder. A new message writes one file, however long the record is, and each write
- * lands whole. It answers as `kv@1` does, so the engine reads it as it reads any store.
+ * lands whole. It keeps `kv@1`'s shape, so the engine reads it as it reads any store.
  */
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { kv } from "@agentorg/interfaces";
-import type { Slot } from "@agentorg/sdk";
+import type { KvStore } from "./bundled.js";
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
-export function createLocalStore(dir: string): Slot<typeof kv>["call"] {
+export function createLocalStore(dir: string): KvStore {
   const keys = join(dir, "kv");
   const scratch = join(dir, "tmp");
   const pathOf = (key: string) => join(keys, encodeURIComponent(key));

@@ -2,8 +2,8 @@
  * The ChatGPT sign-in this Actor owns: its registration, its tokens and their refresh. The tokens
  * stay inside, apart from where they are kept: nothing here returns, emits or logs one.
  */
-import type { kv, LoginState } from "@agentorg/interfaces";
-import { Refused, type Slot } from "@agentorg/sdk";
+import type { LoginState } from "@agentorg/interfaces";
+import { Refused } from "@agentorg/sdk";
 import type { z } from "zod";
 import { challengeOf, random } from "./encoding.js";
 import { type Claims, verifyIdToken } from "./jwt.js";
@@ -26,8 +26,14 @@ import {
 } from "./oauth.js";
 
 type State = z.output<typeof LoginState>;
-/** Where the sign-in is kept: the program's own file. */
-export type Store = Pick<Slot<typeof kv>["call"], "get" | "set" | "delete">;
+/** A JSON value. */
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+/** Where the sign-in is kept: the program's own file, of JSON values by key, in `kv@1`'s shape. */
+export type Store = {
+  readonly get: (input: { key: string }) => Promise<{ value?: Json | undefined }>;
+  readonly set: (input: { key: string; value: Json }) => Promise<Record<string, never>>;
+  readonly delete: (input: { key: string }) => Promise<{ deleted: boolean }>;
+};
 /** This host's registration: its own opaque id, and the client id OpenAI issued it. */
 interface Registration {
   hostId: string;

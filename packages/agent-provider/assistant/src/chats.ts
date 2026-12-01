@@ -4,7 +4,6 @@
  * record, and who it is with, is the conversations' own, which are handed in; the looper's calls by
  * thread are handed back to them.
  */
-import type { kv } from "@agentorg/interfaces";
 import {
   type Call,
   type Conversed,
@@ -21,11 +20,10 @@ import {
   type Summarize,
   type Tool,
 } from "@agentorg/looper";
-import { type Log, Refused, type Slot } from "@agentorg/sdk";
+import { type Log, Refused } from "@agentorg/sdk";
+import type { KvStore as Store } from "./bundled.js";
 import { relayed } from "./shapes.js";
 import type { Heard, Life } from "./substrate.js";
-
-type Store = Slot<typeof kv>["call"];
 
 /**
  * The looper's keys in the agent's store. A conversation's entry names its thread, and a thread's
