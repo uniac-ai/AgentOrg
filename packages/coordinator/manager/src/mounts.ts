@@ -1,4 +1,13 @@
 /**
+ * Management's capability end: what it does through the unit and capability providers exposed to
+ * it, `unit.provider` and `capability.provider` of the provider set, with its records and nothing
+ * more. It takes nothing of management's other parts: what it calls of them, the hub end's calls,
+ * the agent end's giving and the build's queue and wiring, it is handed.
+ *
+ * It keeps what is on offer, as read from the capability providers: the agent end tells it to each
+ * agent holding control, and reads it from here. It reads what the unit providers offer, how a
+ * connection or a unit's instance stands, and removes a connection.
+ *
  * Capabilities mounted on agents through management: each made by a connected capability provider,
  * kept in the agent's record with its arguments, and taken off through the same provider.
  *
@@ -17,19 +26,32 @@
  * or a problem that echoes it says "…" in its place. So a capability with one isn't mounted again
  * with it when its agent starts; how it is, is for the step that rebuilds how agents are made.
  */
-import type { capabilityProvider, HeldCapability, Template2 } from "@agentorg/interfaces";
-import { type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
+import {
+  type ConnectionStatus,
+  capabilityProvider,
+  type HeldCapability,
+  unitProvider,
+} from "@agentorg/interfaces";
+import { type Interface, type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
 import {
   type AgentRecord,
   CONTROL_ROOT,
   holdsControl,
   type MountRecord,
+  type Offer,
+  type Offered,
   OWN_ROOTS,
+  type Records,
+  type UnitRecord,
   unitControls,
 } from "./records.js";
 
 type Provider = Slot<typeof capabilityProvider>["call"];
+type Units = Slot<typeof unitProvider>["call"];
+type TheRecords = z.infer<typeof Records>;
+type TheUnitRecord = z.infer<typeof UnitRecord>;
+type Status = z.infer<typeof ConnectionStatus>;
 type Made = Awaited<ReturnType<Provider["mount"]>>;
 type TheAgent = z.infer<typeof AgentRecord>;
 type Root = z.infer<typeof MountRecord>;
@@ -38,7 +60,12 @@ type Held = z.infer<typeof HeldCapability>;
 type Stood = { state: Held["state"]; detail?: string };
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 type Json = Root["arguments"][string];
-type TheTemplate = z.infer<typeof Template2>;
+/** A template of capabilities, as mounting one reads it: what its capabilities are, in order. */
+type TheTemplate = {
+  id: string;
+  title: string;
+  capabilities: { provider: string; capability: string; arguments: Record<string, Json> }[];
+};
 type Problem = { path?: string; message: string };
 type Mounting = { mounted: string } | { problems: Problem[] };
 interface Input {
@@ -51,14 +78,27 @@ interface Input {
 export interface MountParts {
   /** Management's own id. */
   self: string;
-  records: { agents: Record<string, TheAgent> };
+  /** The providers of an interface exposed to management now, as this Hub connection has them. */
+  exposed<T>(iface: Interface): { actor: string; call: T }[];
+  /** The hub end's calls it makes. */
+  hub: {
+    /** `hub.actors@1`'s `get`, made once, as given. */
+    actorOf(input: { actorId: string }): Promise<{ connected: boolean }>;
+    /** `hub.actors@1`'s `close`, made once, as given. */
+    closeActor(input: { actorId: string }): Promise<unknown>;
+  };
+  records: TheRecords;
   save(): void;
   log: Log;
   recordOf(agent: string): TheAgent;
+  /** A connection's provider's id for it. */
+  instanceOf(connection: string): string;
+  /** Which unit made a connection, if one did. */
+  unitMaking(connection: string): TheUnitRecord | undefined;
+  /** What every one of these answers; one that doesn't is logged and left out. */
+  fromEach<T, R>(list: T[], read: (one: T) => Promise<R>): Promise<R[]>;
   /** One change to an agent at a time. */
   serial<T>(agent: string, work: () => T | Promise<T>): Promise<T>;
-  /** The capability providers exposed to management now. */
-  providers(): { actor: string; call: Provider }[];
   /** What is mounted on the agent changed: give its provider its list. Settles once answered. */
   changed(agent: string): Promise<void>;
   /** Give the agent's provider its list, with no word to the agent: settles once answered. */
@@ -156,8 +196,28 @@ const under = (held: Held[], name: string) => {
   return held.filter((one) => found.includes(one));
 };
 
+/**
+ * Management's capability end for one Hub connection: the unit and capability providers exposed to
+ * it, what is on offer, a connection's status and removal, and what is mounted through management.
+ */
 export function createMounts(parts: MountParts) {
-  const { self, save, log, recordOf, serial, changed } = parts;
+  const {
+    self,
+    exposed,
+    hub,
+    records,
+    save,
+    log,
+    recordOf,
+    instanceOf,
+    unitMaking,
+    fromEach,
+    serial,
+    changed,
+    give,
+  } = parts;
+  const unitProviders = () => exposed<Units>(unitProvider);
+  const capabilityProviders = () => exposed<Provider>(capabilityProvider);
   /** Whether a root of the agent's tree came with a unit: its control, or a plugin of one. */
   const fromUnit = (record: TheAgent, mounted: string) =>
     mounted === CONTROL_ROOT
@@ -165,7 +225,7 @@ export function createMounts(parts: MountParts) {
       : record.capabilities.some(({ plugins = [] }) =>
           plugins.some((plugin) => plugin.name === mounted),
         );
-  const providerOf = (actor: string) => parts.providers().find((one) => one.actor === actor);
+  const providerOf = (actor: string) => capabilityProviders().find((one) => one.actor === actor);
   /** Take a root off through its provider; one the provider no longer has is gone already. */
   const takeOff = async (agent: string, root: Root) => {
     if (!root.providerMounted) return;
@@ -334,7 +394,7 @@ export function createMounts(parts: MountParts) {
       .filter((key) => !keys.includes(key))
       .map((key) => ({ path: `/${key}`, message: `${template.title} has no ${key}.` }));
     const named = await Promise.all(
-      parts.providers().map(async (one) => ({ ...one, name: await parts.nameOf(one.actor) })),
+      capabilityProviders().map(async (one) => ({ ...one, name: await parts.nameOf(one.actor) })),
     );
     const children: (Input & { key: string })[] = [];
     const kept: Record<string, Json> = {};
@@ -418,7 +478,123 @@ export function createMounts(parts: MountParts) {
     return { mounted: root.mounted };
   };
 
+  /** What capability providers offer, each naming its provider: control's arguments are management's. */
+  const offered = async () =>
+    (
+      await fromEach(capabilityProviders(), async ({ actor, call }) =>
+        (await call.capabilities({})).capabilities.map((one) => ({ ...one, provider: actor })),
+      )
+    ).flat();
+  /** What the capability providers offer, as an agent holding control is told it: kept as read. */
+  let onOffer: Offered[] = [];
+  /** The read of it under way, if one is. */
+  let readingOffers: Promise<void> | undefined;
+  /**
+   * Read what is on offer again: as a provider comes or goes, and as management starts. When
+   * it changed, each agent holding control is given its list again, which tells it. One read
+   * at a time, and one more after it for whatever asked while it ran.
+   */
+  let readAgain = false;
+  const readOffers = () => {
+    readAgain = true;
+    readingOffers ??= (async () => {
+      while (readAgain) {
+        readAgain = false;
+        const now = (await offered()).map(({ id, title, description }) => ({
+          id,
+          title,
+          description,
+        }));
+        if (JSON.stringify(now) === JSON.stringify(onOffer)) continue;
+        onOffer = now;
+        for (const [agent, record] of Object.entries(records.agents))
+          if (holdsControl(record, self)) void give(agent);
+      }
+    })()
+      .catch((error) => log.warn(`Reading what is on offer: ${messageOf(error)}`))
+      .finally(() => {
+        readingOffers = undefined;
+        // Asked again as this one ended.
+        if (readAgain) readOffers();
+      });
+  };
+  /** Every unit the unit providers offer now; one that doesn't answer offers none. */
+  const unitsOffered = () =>
+    fromEach(unitProviders(), async ({ actor, call }) => {
+      const name = await parts.nameOf(actor);
+      return (await call.units({})).units.map(
+        (unit): Offer => ({ unit, provider: actor, providerName: name, call }),
+      );
+    });
+  const statusOf = async (unit: Pick<TheUnitRecord, "provider" | "providerInstance">) =>
+    unit.provider === self
+      ? { state: "connected" as const, detail: undefined, connections: [] }
+      : unitProviders()
+          .find((one) => one.actor === unit.provider)
+          ?.call.status({ instance: unit.providerInstance });
+  const DOWN = { state: "down" as const, detail: "Its provider can't be reached." };
+  /** How one connection a unit made stands, as its unit says. */
+  const unitConnectionStatus = async (
+    unit: Pick<TheUnitRecord, "provider" | "providerInstance">,
+    connection: string,
+  ): Promise<z.infer<typeof ConnectionStatus>> => {
+    if (unit.provider === self) return { state: "connected", tools: [] };
+    try {
+      const found = (await statusOf(unit))?.connections.find(
+        (one) => one.connection === connection,
+      );
+      if (found) {
+        const { connection: _, ...status } = found;
+        return status;
+      }
+    } catch (error) {
+      log.warn(`A unit's status: ${messageOf(error)}`);
+    }
+    return { ...DOWN, tools: [] };
+  };
+  const connectionStatus = async (connection: string): Promise<Status> => {
+    const unit = unitMaking(connection);
+    if (unit) return unitConnectionStatus(unit, connection);
+    const origin = records.connections[connection];
+    if (!origin) {
+      // Exposed by hand, so no provider is known: the Hub says whether it is there.
+      const { connected } = await hub.actorOf({ actorId: connection });
+      return { state: connected ? "connected" : "down", tools: [] };
+    }
+    return unitConnectionStatus(
+      { provider: origin.provider, providerInstance: instanceOf(connection) },
+      connection,
+    );
+  };
+  /** Remove a connection through its provider; one that has lost it leaves only the Actor. */
+  const removeConnection = async (connection: string, provider: string) => {
+    const maker = unitProviders().find((one) => one.actor === provider);
+    try {
+      if (maker) return void (await maker.call.remove({ instance: instanceOf(connection) }));
+    } catch (error) {
+      if (!alreadyGone(error)) throw error;
+    }
+    await hub.closeActor({ actorId: connection });
+  };
+
   return {
+    /** The unit providers exposed to management now. */
+    unitProviders,
+    /** The capability providers exposed to management now. */
+    capabilityProviders,
+    /** What the capability providers offer now, each naming its provider. */
+    offered,
+    readOffers,
+    /** What is on offer, as kept: read when called. */
+    onOffer: () => onOffer,
+    /** The read of what is on offer under way, if one is: read when called. */
+    offersRead: () => readingOffers,
+    unitsOffered,
+    /** How a unit's instance stands, as its provider says: none while its provider isn't here. */
+    statusOf,
+    /** How a connection stands, as its provider says; one exposed by hand, as the Hub says. */
+    connectionStatus,
+    removeConnection,
     mount: (input: Input, by: string) => serial(input.agent, () => mountOne(input, by)),
     mountTemplate: (
       input: { agent: string; template: TheTemplate; arguments: Record<string, Json> },
@@ -530,3 +706,5 @@ export function createMounts(parts: MountParts) {
     },
   };
 }
+
+export type CapabilityEnd = ReturnType<typeof createMounts>;
