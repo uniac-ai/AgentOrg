@@ -796,7 +796,10 @@ async function macStandIn(t: test.TestContext, root: string, switchStatus = 200)
     );
   runAs(process.pid);
   writeFileSync(join(record, "control-token"), "stand-in");
-  /** How many requests it was asked whose method and path start so. */
+  /**
+   * How many requests it was asked whose method and path start so. Management reads the computer
+   * unit's form and capability once as the app starts, each a `GET /v1/setup`, as a try may.
+   */
   const count = (start: string) =>
     [...asked].reduce((sum, [key, times]) => sum + (key.startsWith(start) ? times : 0), 0);
   return { record, runAs, count };
@@ -872,6 +875,8 @@ test("a first Assistant whose computer the check refuses is made once another se
   const app = await start();
   t.after(() => app.close());
   await until(() => checks === 1, "the first try");
+  // Management's two setup reads, and the first try's.
+  await until(() => mac.count("GET /v1/setup") >= 3, "the setup reads so far");
   const [info, setup] = [mac.count("GET /v1/info"), mac.count("GET /v1/setup")];
   await until(() => mac.count("GET /v1/info") > info, "a try again");
   await delay(100);
@@ -946,7 +951,8 @@ test("a first Assistant's computer whose switch fails isn't switched again while
   );
   assert.equal(mac.count("PUT /v1/setup/"), 3);
   // The one a second later asks only whether a service answers: the same one does, so it asks
-  // nothing more.
+  // nothing more. Management's two setup reads come first.
+  await until(() => mac.count("GET /v1/setup") >= 2, "management's setup reads");
   const [info, setup] = [mac.count("GET /v1/info"), mac.count("GET /v1/setup")];
   await until(() => mac.count("GET /v1/info") > info, "a try again");
   await delay(100);
