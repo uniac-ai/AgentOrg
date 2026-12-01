@@ -100,6 +100,8 @@ const VERSION = (
     version: string;
   }
 ).version;
+/** What each request of `update`, `update --back` and `status` says of who asks: this core. */
+const client = `agentorg/${VERSION}`;
 // With any command, --version and --help answer, and the command doesn't run.
 if (values.version) {
   write(process.stdout, VERSION);
@@ -265,8 +267,8 @@ async function confirmed(question: string): Promise<boolean> {
 
 /** The service commands' view of this machine: the real `launchctl`, on this account. */
 async function serviceCommand(name: "start" | "stop" | "status" | "update" | "uninstall") {
-  const service = await import("./service.js");
-  const system: import("./service.js").ServiceSystem = {
+  const mac = await import("@agentorg/mac-install");
+  const system: import("@agentorg/mac-install").ServiceSystem = {
     platform: process.platform,
     uid: process.getuid?.() ?? 0,
     userHome: homedir(),
@@ -297,45 +299,37 @@ async function serviceCommand(name: "start" | "stop" | "status" | "update" | "un
   };
   try {
     if (name === "update" || name === "uninstall") {
-      const [installed, { updatable }] = await Promise.all([
-        import("./installed.js"),
-        import("./updates.js"),
-      ]);
       if (name === "uninstall")
-        await installed.uninstall(system, home, {
+        await mac.uninstall(system, home, {
           deleteHome: values["delete-home"] === true,
           say: (line) => write(process.stdout, line),
         });
-      else if (!updatable(system)) throw new service.ServiceError(installed.ELSEWHERE);
+      else if (!mac.updatable(system)) throw new mac.ServiceError(mac.ELSEWHERE);
       else if (values.back) {
-        const step = installed.backStep(homedir());
-        if (!step) throw new service.ServiceError(installed.NO_STEP_BACK);
-        write(process.stdout, installed.backWarning(step));
+        const step = mac.backStep(homedir());
+        if (!step) throw new mac.ServiceError(mac.NO_STEP_BACK);
+        write(process.stdout, mac.backWarning(step));
         if (!values.yes && !(await confirmed("Go back? [y/N] ")))
-          throw new service.ServiceError(
+          throw new mac.ServiceError(
             process.stdin.isTTY
               ? "Nothing was changed."
               : "Nothing was changed: run agentorg update --back --yes to go back without being asked.",
           );
-        process.exitCode = await installed.back(installed.RELEASE, home, step);
+        process.exitCode = await mac.back({ ...mac.RELEASE, client }, home, step);
       } else {
-        const channel = installed.recordedChannel(homedir());
+        const channel = mac.recordedChannel(homedir());
         write(process.stdout, `Checking for updates on AgentOrg's ${channel} channel...`);
-        process.exitCode = await installed.update(installed.RELEASE, home, channel);
+        process.exitCode = await mac.update({ ...mac.RELEASE, client }, home, channel);
       }
     } else if (name === "status") {
-      const { lines, running: answers } = await service.status(system, home);
+      const { lines, running: answers } = await mac.status(system, home);
       // Whether a newer release is out on the line's channel: asked at most once a day, here only.
-      const [{ checkForUpdate, updateLine }, { RELEASE }] = await Promise.all([
-        import("./updates.js"),
-        import("./installed.js"),
-      ]);
-      await checkForUpdate(homedir(), RELEASE);
-      const update = updateLine(homedir(), VERSION);
+      await mac.checkForUpdate(homedir(), { ...mac.RELEASE, client });
+      const update = mac.updateLine(homedir(), VERSION);
       for (const line of update ? [...lines, update] : lines) write(process.stdout, line);
       process.exitCode = answers ? 0 : 3;
     } else if (name === "stop") {
-      const { was, on } = await service.stop(system, home);
+      const { was, on } = await mac.stop(system, home);
       const other = on !== undefined && on !== home ? ` It ran on ${on}.` : "";
       write(
         process.stdout,
@@ -353,7 +347,7 @@ async function serviceCommand(name: "start" | "stop" | "status" | "update" | "un
         .filter((folder, at, all) => folder !== "" && all.indexOf(folder) === at)
         .join(delimiter);
       const data = process.env.AGENTCOMPUTER_DATA;
-      const { url, note } = await service.start(system, {
+      const { url, note } = await mac.start(system, {
         program,
         cli: fileURLToPath(import.meta.url),
         version: VERSION,
@@ -369,7 +363,7 @@ async function serviceCommand(name: "start" | "stop" | "status" | "update" | "un
         write(process.stdout, "No browser opened here. Run agentorg open where you have one.");
     }
   } catch (error) {
-    if (!(error instanceof service.ServiceError)) throw error;
+    if (!(error instanceof mac.ServiceError)) throw error;
     write(process.stderr, error.message);
     process.exit(1);
   }

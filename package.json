@@ -21,6 +21,7 @@
     "packages/agent-provider/assistant",
     "packages/agent-provider/memory",
     "packages/person/cli",
+    "packages/mac-install",
     "packages/shell",
     "packages/app"
   ],

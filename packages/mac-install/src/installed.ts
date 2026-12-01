@@ -31,6 +31,12 @@ export const RELEASE = {
   releases: "https://github.com/uniac-ai/AgentOrg/releases/download",
   /** A release's notes, at `<notes>/v<version>`. */
   notes: "https://github.com/uniac-ai/AgentOrg/releases/tag",
+  /**
+   * What every request of AgentOrg's own says of who asks: a plain client name, with the cli's
+   * version once the cli hands it in as `agentorg/<version>`, and nothing of the person, the home
+   * or the install. This package's own version isn't the cli's.
+   */
+  client: "agentorg",
 };
 /** The line its launcher carries, so only a launcher the script wrote is removed. */
 export const LAUNCHER_MARK = "# AgentOrg's launcher, written by its install script.";
@@ -83,30 +89,18 @@ export function recordedChannel(userHome: string): Channel {
 }
 
 /**
- * What every request of AgentOrg's own says of who asks: a plain client name and this core's
- * version, and nothing of the person, the home or the install.
- */
-export const CLIENT = `agentorg/${
-  (
-    JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
-      version: string;
-    }
-  ).version
-}`;
-
-/**
  * The body at `url`, or its status when that isn't 2xx, within `ms`. A redirect is followed only
  * to the address's own protocol, https for AgentOrg's, and five at most. It sends no header but
- * `CLIENT`, beside what fetch itself sends.
+ * `client`, beside what fetch itself sends.
  */
-async function body(url: string, ms = 30_000): Promise<Buffer | number> {
+async function body(url: string, client: string, ms = 30_000): Promise<Buffer | number> {
   let at = new URL(url);
   const signal = AbortSignal.timeout(ms);
   for (let hop = 0; hop <= 5; hop++) {
     const answer = await fetch(at, {
       redirect: "manual",
       signal,
-      headers: { "user-agent": CLIENT },
+      headers: { "user-agent": client },
     });
     const to = answer.headers.get("location");
     if (answer.status >= 300 && answer.status < 400 && to !== null) {
@@ -134,8 +128,8 @@ export interface ChannelRelease {
 /**
  * The release npm's `channel` names, read from `from` within `ms`: what `agentorg update` moves to
  * and what `agentorg status` tells of, so the two never disagree. It is one GET of npm's dist-tags,
- * which says nothing of the person but `CLIENT`. Its source moves to the install page's channel
- * files once the page serves them for releases that passed their check.
+ * which says nothing of the person but `from.client`. Its source moves to the install page's
+ * channel files once the page serves them for releases that passed their check.
  */
 export async function channelRelease(
   from: typeof RELEASE,
@@ -144,7 +138,7 @@ export async function channelRelease(
 ): Promise<ChannelRelease> {
   let tags: Buffer | number;
   try {
-    tags = await body(from.tags, ms);
+    tags = await body(from.tags, from.client, ms);
   } catch (error) {
     throw new ServiceError(
       `Couldn't fetch npm's dist-tags from ${from.tags}: ${error instanceof Error ? error.message : String(error)}.`,
@@ -205,7 +199,7 @@ async function runRelease(
   const fetched = async (what: string, url: string) => {
     let got: Buffer | number;
     try {
-      got = await body(url);
+      got = await body(url, from.client);
     } catch (error) {
       throw new ServiceError(
         nothingRun(

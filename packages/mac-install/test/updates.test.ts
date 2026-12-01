@@ -5,7 +5,7 @@ import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { CLIENT, layout, recordedChannel, update } from "../src/installed.ts";
+import { layout, recordedChannel, update } from "../src/installed.ts";
 import { checkForUpdate, DAY_MS, factPath, newer, updatable, updateLine } from "../src/updates.ts";
 import { folder } from "./machine.ts";
 
@@ -26,7 +26,12 @@ async function releases(t: test.TestContext, files: Record<string, string>) {
   return {
     at,
     asked,
-    from: { tags: `${at}/dist-tags`, releases: `${at}/releases`, notes: `${at}/notes` },
+    from: {
+      tags: `${at}/dist-tags`,
+      releases: `${at}/releases`,
+      notes: `${at}/notes`,
+      client: "agentorg/0.0.40",
+    },
   };
 }
 
@@ -76,12 +81,11 @@ test("the check reads at most once a day, sends nothing about the person, and ke
   const clock = () => now;
   assert.equal((await checkForUpdate(userHome, from, clock))?.version, "0.0.41");
   assert.equal(asked.length, 1);
-  // A plain GET of npm's dist-tags: no query, and of who asks only a client name and version.
+  // A plain GET of npm's dist-tags: no query, and of who asks only the client the cli hands in.
   const [read] = asked;
   assert.equal(read?.method, "GET");
   assert.equal(read?.url, "/dist-tags");
-  assert.equal(read?.headers["user-agent"], CLIENT);
-  assert.match(CLIENT, /^agentorg\/\d+\.\d+\.\d+(-[\w.]+)?$/);
+  assert.equal(read?.headers["user-agent"], from.client);
   // What fetch sends of itself, and nothing else.
   assert.deepEqual(Object.keys(read?.headers ?? {}).sort(), [
     "accept",

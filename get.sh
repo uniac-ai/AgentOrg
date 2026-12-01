@@ -11,8 +11,8 @@
 # the one install.sh recorded in ~/.agentorg/channel; else next. install.sh is given it in
 # AGENTORG_CHANNEL, which a release's install.sh from before it recorded channels ignores, and records
 # it. Every other argument goes to install.sh. The last line is in braces, so a download cut off
-# anywhere is a syntax error or calls nothing. agentorg update (packages/app/src/installed.ts) reads
-# the same addresses: they change together.
+# anywhere is a syntax error or calls nothing. agentorg update
+# (packages/mac-install/src/installed.ts) reads the same addresses: they change together.
 set -euo pipefail
 
 TAGS="https://registry.npmjs.org/-/package/@agentorg/cli/dist-tags"

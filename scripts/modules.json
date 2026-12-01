@@ -16,15 +16,13 @@
       "packages/agent-provider/memory",
       "packages/agent-provider/summary"
     ],
+    "mac-install": ["packages/mac-install"],
     "all-in-one": [
       "packages/app/package.json",
       "packages/app/src/app.ts",
       "packages/app/src/cli.ts",
       "packages/app/src/programs.ts",
       "packages/app/src/index.ts",
-      "packages/app/src/installed.ts",
-      "packages/app/src/service.ts",
-      "packages/app/src/updates.ts",
       "packages/app/scripts/pack.js",
       "packages/app/test"
     ]
@@ -46,6 +44,9 @@
     },
     "packages/agent-provider/chatgpt/test/session-version.test.ts": {
       "coordinator": "stands up a real Hub to test against"
+    },
+    "packages/mac-install/test/install.test.ts": {
+      "capability": "reads the cli's package.json for the AgentComputer version its SDK and its program are pinned at, to check that mac-app.json names the same"
     },
     "packages/shell/scripts/build.js": {
       "all-in-one": "reads the cli's package.json for its version, which it writes into dist/frontend.json as the release the frontend comes with"

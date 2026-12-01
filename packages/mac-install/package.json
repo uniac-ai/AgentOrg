@@ -1,0 +1,24 @@
+{
+  "name": "@agentorg/mac-install",
+  "version": "0.0.0",
+  "private": true,
+  "description": "What the Mac line installed, as the cli runs it: the service on launchd, update and going back, uninstall, and whether a newer release is out.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "test": "node --import ./dist/test/own-home.js --test --test-timeout=120000 \"dist/test/**/*.test.js\""
+  }
+}
