@@ -10,6 +10,10 @@
       "types": "./dist/src/provider.d.ts",
       "default": "./dist/src/provider.js"
     },
+    "./engine": {
+      "types": "./dist/src/engine.d.ts",
+      "default": "./dist/src/engine.js"
+    },
     "./plugins": {
       "types": "./dist/src/plugins.d.ts",
       "default": "./dist/src/plugins.js"

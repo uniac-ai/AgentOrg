@@ -4,6 +4,7 @@
 import { memory } from "@agentorg/memory";
 import type { Log } from "@agentorg/sdk";
 import { summary } from "@agentorg/summary";
+import { startEngine } from "assistant/engine";
 import type { AgentPlugin } from "assistant/plugins";
 import { type AgentProviderOptions, startAgentProvider } from "assistant/provider";
 import { type ChatGPTOptions, startChatGPT } from "chatgpt";
@@ -112,6 +113,8 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
         // What every agent it opens mounts: its summary, which writes a work's summary once its
         // earlier steps are past the budget.
         mounted: [summary()],
+        // The engine each agent runs: the assistant's own.
+        engine: startEngine,
         log: programLog,
       });
       closers.unshift(() => running.close());

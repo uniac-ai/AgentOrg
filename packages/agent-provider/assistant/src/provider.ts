@@ -23,11 +23,12 @@ import {
   chat,
   HELD_MAX,
   hubActors,
+  type kv,
   llmSession,
   type SettingsRoot,
   tools,
 } from "@agentorg/interfaces";
-import { type Log, NotConnected, Refused } from "@agentorg/sdk";
+import { type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { z } from "zod";
 import { connections } from "./capabilities/connections.js";
@@ -36,7 +37,6 @@ import { instructions } from "./capabilities/instructions.js";
 import { offered } from "./capabilities/offered.js";
 import { skills } from "./capabilities/skills.js";
 import { type AgentHub, type Channel, connector, model } from "./connector.js";
-import { startEngine } from "./engine.js";
 import { createLocalStore } from "./local-store.js";
 import {
   type AgentContext,
@@ -76,6 +76,42 @@ const ASSISTANT = {
   },
 };
 
+/**
+ * Start an agent's engine, with what the agent reaches of the Hub through its channel: the
+ * provider starts one for each agent it opens, as the agent's channel opens.
+ */
+export type StartAgent = (
+  hub: AgentHub,
+  options: {
+    store: Slot<typeof kv>["call"];
+    instructions(): string;
+    mounted?(): z.infer<typeof SettingsRoot>[] | undefined;
+    self?: string;
+    ready?: Promise<unknown>;
+    stopped?: boolean;
+    plugins?: AgentPlugins;
+  },
+) => Engine;
+
+/** What an agent's engine gives back, which the provider holds while the agent is on its channel. */
+export interface Engine {
+  /** Hold the plugins the tree it was last given names, and settle once it does. */
+  hold: () => Promise<void>;
+  /** The model chosen for it, if one is: the provider's default if none. */
+  chosen: () => Promise<string | undefined>;
+  /** The models the agent can use, and the one chosen for it. */
+  models(): Promise<{ models: { id: string; name: string }[]; current?: string | undefined }>;
+  /** Choose the model for its next requests; with none, the provider's default. */
+  setModel(model: string | undefined): Promise<void>;
+  /** Stop the agent: its turns are cut and none starts until `start`. */
+  stop(): Promise<void>;
+  start: () => void;
+  /** Close for good: its turns are cut, and none starts after. */
+  close(): Promise<void>;
+  /** Settles when every piece of work's latest turn has written all it will. */
+  settled(): Promise<void>;
+}
+
 /** What is kept of an agent between runs, in the provider's private file. */
 const Stored = z.object({ credential: z.string(), stopped: z.boolean() });
 const FILE = "agents.json";
@@ -104,6 +140,11 @@ export interface AgentProviderOptions {
    * mounted after its model and its connections, in this order. None unless given.
    */
   mounted?: Capability[];
+  /**
+   * The engine every agent it opens runs, started as the agent's channel opens: the module's start
+   * hands in the assistant's own.
+   */
+  engine: StartAgent;
   log?: Log;
 }
 
@@ -120,7 +161,7 @@ interface Held {
   /** While it runs: the plugins its settings name that it runs without, and why, as its status says. */
   without?: string;
   channel?: { close(): void; readonly closed: Promise<void> };
-  engine?: ReturnType<typeof startEngine>;
+  engine?: Engine;
   /** The plugins it holds, loaded in its own context while it is open. */
   plugins?: AgentContext;
   /** What is mounted on it, as management last gave it: none until it does. */
@@ -294,7 +335,7 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
           log,
           start(ctx) {
             started(ctx);
-            engine = startEngine(ctx, {
+            engine = options.engine(ctx, {
               store,
               instructions: () => ASSISTANT_INSTRUCTIONS,
               mounted: () => one.mounted,

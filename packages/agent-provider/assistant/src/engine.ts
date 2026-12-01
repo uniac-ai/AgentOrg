@@ -5,13 +5,13 @@
  * agent has, and those the tree of what is mounted on it names, as its host was last given it. Its
  * host says where the records are kept and what the agent is told when it gives no tree.
  */
-import type { capability, chat, kv, llmSession, SettingsRoot, tools } from "@agentorg/interfaces";
+import type { kv, SettingsRoot } from "@agentorg/interfaces";
 import { type Conversed, type Model, type Part, Refusal, type Summarizer } from "@agentorg/looper";
-import { type Context, Refused, type Slot } from "@agentorg/sdk";
+import { Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
 import { WORDS } from "./capabilities/instructions.js";
 import { createChats } from "./chats.js";
-import type { Model as AgentModel } from "./connector.js";
+import type { AgentHub, Model as AgentModel } from "./connector.js";
 import { type AgentPlugins, NO_PLUGINS } from "./plugins.js";
 import { MAX_INSTRUCTIONS } from "./settings.js";
 import { type LeftOut, listsTools, offered, offeredName, relayed } from "./tools.js";
@@ -22,16 +22,8 @@ const MODEL_KEY = "settings/model";
 /** How a section a capability adds through `prompt` is owned. */
 const SECTION = "plugin:";
 
-type Host = Pick<
-  Context<
-    { model: typeof llmSession },
-    { chat: typeof chat; capability: typeof capability; tools: typeof tools }
-  >,
-  "slots" | "exports" | "exposed" | "onExposed" | "log"
->;
-
 export function startEngine(
-  ctx: Host,
+  ctx: AgentHub,
   options: {
     store: Slot<typeof kv>["call"];
     /** What the agent is told when its host gives no tree. */
