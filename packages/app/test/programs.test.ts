@@ -2,7 +2,7 @@
 // upgrade left, and a message sent as early as an agent's chat takes it.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -765,4 +765,98 @@ test("a home an earlier release ran starts as a fresh one: its package Actors cl
   assert.deepEqual((await person.call<{ agents: unknown[] }>("agents", "list")).agents, []);
   assert.ok(await createAssistant(person, "New agent"));
   assert.equal(sha(), stored);
+});
+
+test("a first Assistant whose computer the check refuses is made once it passes, tried again while the app runs, and a try waiting ends at close", async (t) => {
+  const root = newFolder("agentorg-again-");
+  const home = newFolder("agentorg-programs-");
+  // AgentOrg Mac's service, stood in for: its record in the test's folder, naming a server here
+  // that answers each look and counts the parts it is asked to switch on.
+  let switchedOn = 0;
+  const mac = createServer((request, response) => {
+    if (request.method === "PUT") switchedOn++;
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify(request.url === "/v1/info" ? { made: [], version: "9.9.9" } : {}));
+  });
+  await new Promise<void>((done) => mac.listen(0, "127.0.0.1", done));
+  t.after(() => {
+    mac.close();
+    mac.closeAllConnections();
+  });
+  const record = join(root, "mac");
+  mkdirSync(record);
+  const { port } = mac.address() as AddressInfo;
+  writeFileSync(
+    join(record, "server.json"),
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid }),
+  );
+  writeFileSync(join(record, "control-token"), "stand-in");
+  // Management's check and create, stood in for: the check refuses the computer `refusing` times.
+  const NOT_OPEN = "The AgentOrg app isn't open on this Mac. Open it to use this computer.";
+  let refusing = Number.POSITIVE_INFINITY;
+  let checks = 0;
+  const created: unknown[] = [];
+  const said: string[] = [];
+  const start = async () =>
+    startGateway({
+      home,
+      ...(await openHub({ home })),
+      defaultPort: 0,
+      version: "0.0.0-test",
+      startPrograms: (side, given) =>
+        startPrograms(
+          {
+            async call(slot, method, input) {
+              if (slot === "agents" && method === "check")
+                return { problems: ++checks <= refusing ? [{ unit: 0, message: NOT_OPEN }] : [] };
+              if (slot === "agents" && method === "create") {
+                created.push(input);
+                return { agent: "act_stand_in" };
+              }
+              return side.call(slot, method, input);
+            },
+          },
+          {
+            ...given,
+            log: (line) => said.push(line),
+            computer: {
+              path: "",
+              dataFolder: join(root, "unused"),
+              webUrl: "http://127.0.0.1:9/mcp",
+              agentsFolder: join(root, "Agents"),
+              macRecord: record,
+            },
+            assistant: true,
+          },
+        ),
+    });
+  const notYet = () =>
+    said.filter((line) => line === `First run: the Assistant isn't made yet: ${NOT_OPEN}`).length;
+
+  // Refused at the first try and at the one a second later, which says nothing new.
+  const app = await start();
+  t.after(() => app.close());
+  await until(() => checks === 2, "the first Assistant to be tried again");
+  await delay(100);
+  assert.equal(notYet(), 1);
+  // Closed while the next try waits: at once, with nothing more tried or said.
+  const lines = said.length;
+  const closing = Date.now();
+  await app.close();
+  assert.ok(Date.now() - closing < 1_500, `closed in ${Date.now() - closing} ms`);
+  assert.equal(checks, 2);
+  assert.equal(said.length, lines);
+
+  // The next start: refused once, then made by the try after it, its parts not switched on again.
+  refusing = 3;
+  const again = await start();
+  t.after(() => again.close());
+  await until(() => created.length === 1, "the first Assistant to be made");
+  assert.equal(checks, 4);
+  assert.equal(notYet(), 2);
+  assert.equal(switchedOn, 3);
+  const { at: _, ...kept } = JSON.parse(
+    readFileSync(join(home, "programs", "assistant.json"), "utf8"),
+  );
+  assert.deepEqual(kept, { switched: true, made: true, agent: "act_stand_in" });
 });

@@ -90,6 +90,9 @@ interface FirstMade {
 }
 /** How long a fresh home's first start gives AgentOrg Mac's service before it makes the Assistant without it. */
 const MAC_ANSWERS_MS = 3000;
+/** How long the first Assistant's step waits to be tried again: MCP's, 1 s doubling to 60 s. */
+const AGAIN_FIRST_MS = 1_000;
+const AGAIN_MOST_MS = 60_000;
 /** The parts of this machine the first Assistant uses, switched on in AgentOrg Mac once. */
 const FIRST_PARTS = ["terminal", "files", "screen"];
 /**
@@ -176,19 +179,21 @@ export async function startPrograms(
    * the agent is made at once with all of that but the computer, and its agents can have no
    * computer access, since they can do no more than its own computer. On a Mac, the app goes on
    * waiting, at this start and the next ones, and once AgentOrg Mac answers, its parts are switched
-   * on and the computer is added to that agent, unless it is gone or has a computer already. A
-   * service the person runs is never one it is given. The file under `programs` says how far it
-   * got, so a start that didn't finish goes on from there without switching anything again. A home
-   * that has agents gets none.
+   * on and the computer is added to that agent, unless it is gone or has a computer already. When
+   * AgentOrg Mac answers but its computer can't be had or added then, the step is tried again while
+   * the app runs, each try waiting for AgentOrg Mac to answer again. A service the person runs is
+   * never one it is given. The file under `programs` says how far it got, so a try or a start that
+   * didn't finish goes on from there without switching anything again. A home that has agents gets
+   * none.
    */
   const made = join(root, MADE_FILE);
-  const kept = (() => {
+  const keptNow = (): FirstMade => {
     try {
       return JSON.parse(readFileSync(made, "utf8")) as FirstMade;
     } catch {
       return {};
     }
-  })();
+  };
   const mark = (what: FirstMade) => {
     writeFileSync(`${made}.tmp`, JSON.stringify({ ...what, at: new Date().toISOString() }), {
       mode: 0o600,
@@ -197,11 +202,16 @@ export async function startPrograms(
     renameSync(`${made}.tmp`, made);
   };
   const stopAssisting = new AbortController();
-  /** A first run's line, said unless the app is closing. */
+  let said: string | undefined;
+  /** A first run's line, said unless the app is closing, or it was the last one said. */
   const say = (line: string) => {
-    if (!stopAssisting.signal.aborted) log(line);
+    if (stopAssisting.signal.aborted || line === said) return;
+    said = line;
+    log(line);
   };
-  const firstAssistant = async () => {
+  /** One try: true when it is to be tried again. The first gives AgentOrg Mac a few seconds. */
+  const firstAssistant = async (first: boolean) => {
+    const kept = keptNow();
     if (!options.assistant) return;
     if (!agents || !computer || !management || !computerProvider) return;
     const provider = computerProvider;
@@ -262,7 +272,8 @@ export async function startPrograms(
     /**
      * Once AgentOrg Mac answers, its parts are switched on, if they weren't, and the computer is
      * added to `agent`, made without it, unless it is gone or has one. A turn of its under way goes
-     * on: the add gives it the computer's tools from its next request.
+     * on: the add gives it the computer's tools from its next request. True when it isn't added,
+     * to be tried again.
      */
     const addLater = async (agent: string, switched: boolean, answers: Promise<boolean>) => {
       // The app is closing, or this machine has no AgentOrg Mac now: it is looked for again at the
@@ -308,10 +319,11 @@ export async function startPrograms(
         say(
           `First run: the Assistant's computer couldn't be added: ${error instanceof Error ? error.message : String(error)}`,
         );
+        return true;
       }
     };
 
-    // Made without its computer at a start before: it waits for AgentOrg Mac again.
+    // Made without its computer at a start or a try before: it waits for AgentOrg Mac again.
     if (kept.made === true && kept.computer === "waiting" && kept.agent)
       return addLater(
         kept.agent,
@@ -323,12 +335,15 @@ export async function startPrograms(
       (await call<{ agents: unknown[] }>("agents", "list")).agents.length > 0;
     const none = () => mark({ ...kept, made: false });
     if (await someThere()) return none();
-    // Waited for once: what is made without the computer is given it from the same wait.
+    // Waited for once: what is made without the computer is given it from the same wait. A try
+    // again waits for it to answer.
     const answers = provider.macService(stopAssisting.signal);
     const given = new AbortController();
     const answered = await Promise.race([
       answers,
-      delay(MAC_ANSWERS_MS, undefined, { signal: given.signal }).catch(() => undefined),
+      ...(first
+        ? [delay(MAC_ANSWERS_MS, undefined, { signal: given.signal }).catch(() => undefined)]
+        : []),
     ]);
     given.abort();
     if (stopAssisting.signal.aborted) return;
@@ -372,7 +387,10 @@ export async function startPrograms(
       { stack },
     );
     const notHere = problems.find((one) => one.unit === 0)?.message;
-    if (notHere) return log(`First run: the Assistant isn't made yet: ${notHere}`);
+    if (notHere) {
+      say(`First run: the Assistant isn't made yet: ${notHere}`);
+      return true;
+    }
     const { agent } = await call<{ agent: string }>("agents", "create", {
       stack,
       name: FIRST_ASSISTANT,
@@ -380,12 +398,20 @@ export async function startPrograms(
     mark({ switched: true, made: true, agent });
     if (without) log(`First run: the Assistant was made without the screen: ${without}`);
   };
-  const assisting = firstAssistant().catch((error: unknown) => {
-    if (!stopAssisting.signal.aborted)
-      log(
-        `First run: the Assistant couldn't be made: ${error instanceof Error ? error.message : String(error)}`,
-      );
-  });
+  /** Its step, tried again with MCP's backoff until it is done or the app closes. */
+  const assisting = (async () => {
+    for (let wait = AGAIN_FIRST_MS, first = true; ; wait = Math.min(wait * 2, AGAIN_MOST_MS)) {
+      const again = await firstAssistant(first).catch((error: unknown) => {
+        say(
+          `First run: the Assistant couldn't be made: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+      if (again !== true) return;
+      first = false;
+      await delay(wait, undefined, { signal: stopAssisting.signal }).catch(() => undefined);
+      if (stopAssisting.signal.aborted) return;
+    }
+  })();
 
   return {
     ...(chatgpt ? { chatgpt } : {}),
