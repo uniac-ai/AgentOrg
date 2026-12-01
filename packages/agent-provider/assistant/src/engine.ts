@@ -4,21 +4,66 @@
  * offers, and what a request says and offers is what the agent's capabilities give: those every
  * agent has, and those the tree of what is mounted on it names, as its host was last given it. Its
  * host says where the records are kept and what the agent is told when it gives no tree. It brings
- * the agent's model capability and its connections, which its host mounts.
+ * the agent's model capability and its connections, which its host mounts. The Assistant's own is
+ * here too: its creatable, its words and the plugins it carries of its own, which the start hands
+ * its host.
  */
 import type { kv, SettingsRoot } from "@agentorg/interfaces";
 import { type Conversed, type Model, type Part, Refusal, type Summarizer } from "@agentorg/looper";
 import { Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
 import { connections } from "./capabilities/connections.js";
-import { WORDS } from "./capabilities/instructions.js";
+import { control } from "./capabilities/control.js";
+import { instructions as instructionsCapability, WORDS } from "./capabilities/instructions.js";
+import { offered as offeredCapability } from "./capabilities/offered.js";
+import { skills } from "./capabilities/skills.js";
 import { createChats } from "./chats.js";
 import type { AgentHub } from "./connector.js";
 import { type Model as AgentModel, model as modelCapability } from "./model.js";
 import { type AgentPlugins, NO_PLUGINS } from "./plugins.js";
 import { MAX_INSTRUCTIONS } from "./settings.js";
 import { type LeftOut, listsTools, offered, offeredName, relayed } from "./tools.js";
-import { ACTIVITY, serveWork } from "./work.js";
+import { ACTIVITY, serveWork, WORK_TOOL } from "./work.js";
+
+/** Who an agent made from the template is. How it works and speaks is the looper's frame. */
+export const ASSISTANT_INSTRUCTIONS = "You are an assistant in AgentOrg.";
+/**
+ * What the template said before the frame said it for every agent. An agent made then keeps these
+ * words in its settings, and is told the template's words now in their place.
+ */
+export const EARLIER_INSTRUCTIONS = `You are an assistant in AgentOrg, working for the person who created you.
+You act only through your tools, and your tools are exactly the connections the person gave you. If something needs a connection you don't have, say which.
+Before you promise to do something, check that one of your tools does it. A connection you are given later shows up as new tools at your next turn; until then, don't say you can use it.
+Keep replies short and plain.`;
+
+/** The Assistant, the creatable its provider offers. */
+export const ASSISTANT = {
+  id: "assistant",
+  title: "Assistant",
+  description: "An agent that chats, and acts through the connections you give it.",
+  instructions: ASSISTANT_INSTRUCTIONS,
+  asks: [],
+  // What each of its pieces of work did: its Activity, which the engine serves itself.
+  capability: {
+    id: "work",
+    title: "Activity",
+    views: [
+      { id: ACTIVITY, place: "column", kind: "activity", operation: WORK_TOOL.name, slot: "work" },
+    ],
+  },
+};
+
+/**
+ * The plugins the Assistant carries of its own, which head those its provider carries, in this
+ * order: its words, with the template's earlier words read as its words now; its skills; what it
+ * can mount; and its control.
+ */
+export const ASSISTANT_PLUGINS = [
+  instructionsCapability({ now: () => ASSISTANT_INSTRUCTIONS, earlier: EARLIER_INSTRUCTIONS }),
+  skills(),
+  offeredCapability(),
+  control(),
+];
 
 /** Where the agent keeps the model chosen for it, beside its conversations in the store. */
 const MODEL_KEY = "settings/model";

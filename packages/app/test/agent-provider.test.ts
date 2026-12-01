@@ -29,7 +29,7 @@ import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { summary } from "@agentorg/summary";
 import { asAsked, followsSend, named, sendOf } from "assistant/as-asked";
-import { startEngine } from "assistant/engine";
+import { ASSISTANT, ASSISTANT_PLUGINS, startEngine } from "assistant/engine";
 import type { AgentPlugin } from "assistant/plugins";
 import { startAgentProvider } from "assistant/provider";
 import { saying } from "assistant/saying";
@@ -157,11 +157,12 @@ async function setup(
       credential: made.credential as string,
       model: { actor: modelActor.actorId, export: "session" },
       dir,
-      plugins,
+      plugins: [...ASSISTANT_PLUGINS, ...plugins],
       offers,
       // What the agent provider module's start gives every agent to mount.
       mounted: [summary()],
       engine: startEngine,
+      creatable: ASSISTANT,
     });
   const running = { current: await start() };
   leaving.push(() => running.current.close());
