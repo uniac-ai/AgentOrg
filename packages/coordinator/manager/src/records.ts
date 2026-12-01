@@ -191,6 +191,32 @@ export interface Offer {
 }
 
 export const AGENTS_UNIT = "control";
+export const AGENTS_SLOT = "control";
+/**
+ * Where a release before exposed management's `agents@1` to an agent holding control, beside its
+ * `control` tools. None is now: management takes it off as it starts.
+ */
+export const AGENTS_REACH = "agents";
+/** Management's `agents@1` export. */
+export const AGENTS_EXPORT = "agents";
+/** The root an AgentOrg control unit gives its agent, or that is mounted on it as `control`. */
+export const CONTROL_ROOT = "control";
+
+/**
+ * Where management's `skillTools` is exposed to each agent, so its model is offered the one tool as
+ * `settings__skill`, the name it was offered when the agent read skills through its settings.
+ */
+export const SKILLS_SLOT = "settings";
+/** Management's `tools@1` whose one tool reads a skill's files. */
+export const SKILL_TOOLS_EXPORT = "skillTools";
+
+type TheAgent = z.infer<typeof AgentRecord>;
+/** Whether its AgentOrg control unit gives the agent its control. */
+export const unitControls = (record: TheAgent, self: string) =>
+  record.units.some((unit) => unit.provider === self && unit.unit === AGENTS_UNIT);
+/** Whether the agent holds control: from its unit, or mounted on it. */
+export const holdsControl = (record: TheAgent, self: string) =>
+  unitControls(record, self) || record.mounted.some((one) => one.capability === CONTROL_ROOT);
 
 /**
  * One line of the control log: a control call or a change of the person's that changed something,

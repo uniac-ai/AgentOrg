@@ -23,12 +23,9 @@ import {
   type Unit,
   type unitProvider,
 } from "@agentorg/interfaces";
-import { type Log, NotConnected, OutcomeUnknown, Refused, type Slot } from "@agentorg/sdk";
+import { type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
 import {
-  AGENTS_EXPORT,
-  AGENTS_REACH,
-  AGENTS_SLOT,
   agentsUnit,
   SKILL as CONTROL_SKILL,
   SKILL_FILE as CONTROL_SKILL_FILE,
@@ -50,7 +47,9 @@ import {
   type Worked,
   workedOut,
 } from "./form.js";
+import { CAPABILITY_EXPORT, chatSlot, type HubEnd, TOOLS_EXPORT, workSlot } from "./hub.js";
 import {
+  AGENTS_SLOT,
   AGENTS_UNIT,
   type AgentCalls,
   type AgentRecord,
@@ -61,7 +60,6 @@ import {
   type StackInput,
   type UnitRecord,
 } from "./records.js";
-import { holdsControl, SKILL_TOOLS_EXPORT, SKILLS_SLOT } from "./settings.js";
 import type { SkillFiles, Skills } from "./skills.js";
 
 type Rows = Record<string, z.infer<typeof FactRow>[]>;
@@ -123,7 +121,6 @@ const MAX_PROBLEMS = 256;
 const MAX_NAME = 128;
 /** How many plugins one agent holds at most: as many as its settings answer. */
 const AGENT_PLUGINS = 64;
-const TOOLS = "tools@1";
 
 /** What makes an agent an agent's: who made it, and what of its parent's it shares. */
 interface Child {
@@ -172,39 +169,7 @@ interface Work {
 
 export interface StackParts {
   self: string;
-  hub: {
-    actors: {
-      close(input: { actorId: string }): Promise<unknown>;
-      get(input: { actorId: string }): Promise<{ connected: boolean }>;
-    };
-    grants: {
-      bind(input: {
-        consumer: string;
-        slot: string;
-        provider: string;
-        export: string;
-      }): Promise<unknown>;
-      expose(input: {
-        provider: string;
-        export: string;
-        to: string;
-        as?: string;
-      }): Promise<unknown>;
-      unexpose(input: { to: string; slot: string }): Promise<unknown>;
-    };
-    bindings: {
-      list(input: { actor: string }): Promise<{
-        bindings: {
-          consumer: string;
-          interface: string;
-          slot: string;
-          provider: string;
-          export: string;
-          exposed?: true | undefined;
-        }[];
-      }>;
-    };
-  };
+  hub: HubEnd;
   records: TheRecords;
   save(): void;
   library: Skills;
@@ -215,8 +180,6 @@ export interface StackParts {
   agentProviders(): Provided<Agents>[];
   unitProviders(): Provided<Units>[];
   recordOf(agent: string): TheAgent;
-  openActors(): Promise<Map<string, { name: string }>>;
-  nameOf(actor: string): Promise<string>;
   /** What is mounted on the agent changed: give its provider its list. */
   changed(agent: string): Promise<void>;
   /** Give the agent's provider what is mounted on the agent now; it never fails. */
@@ -224,27 +187,8 @@ export interface StackParts {
   /** What is mounted on the agent now: one being made, too. */
   listOf(agent: string): z.infer<typeof SettingsRoot>[];
   fromEach<T, R>(list: T[], read: (one: T) => Promise<R>): Promise<R[]>;
-  exposeConnection(agent: string, connection: string, as?: string): Promise<string>;
-  /** Connect the person to an export of an Actor made for an agent; it gives the person's slot. */
-  reachPerson(provider: string, exported: string): Promise<string>;
-  /**
-   * Take one of those slots off the person, if it is still bound to `provider`. One that has
-   * gone, or whose name another Actor's export has since been given, is left alone.
-   */
-  unreachPerson(slot: string, provider: string): Promise<void>;
-  closing(what: string, remove: () => Promise<void>): Promise<void>;
   removeAgent(agent: string, provider: string): Promise<void>;
 }
-
-/** What a capability's Actor exports as itself, and what each of its connections exports. */
-const CAPABILITY_EXPORT = "capability";
-const TOOLS_EXPORT = "tools";
-/** The slot an agent's Work is reached at by the agent that made it: named by its id. */
-const workSlot = (agent: string) => `work_${agent}`;
-/** The slot an agent's conversations are reached at by another agent: named by its id. */
-const chatSlot = (agent: string) => `chat_${agent}`;
-/** What tells a binding that reaches one agent from another. */
-type AgentBinding = { slot: string; provider: string; export: string };
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 /**
@@ -331,7 +275,7 @@ export function createStacks(parts: StackParts) {
     offer.provider === self && offer.unit.id === MEMORY_UNIT ? [{ name: "memory" }] : [];
   /** The connections the person made, which an agents unit can list as places. */
   const places = async () => {
-    const actors = await parts.openActors();
+    const actors = await hub.openActors();
     return Object.entries(records.connections).flatMap(([connection, origin]) => {
       const actor = actors.get(connection);
       return actor && !origin.madeFor ? [{ value: connection, title: actor.name }] : [];
@@ -463,9 +407,9 @@ export function createStacks(parts: StackParts) {
   /** Every unit on offer now; a provider that doesn't answer offers none. */
   const catalog = async (): Promise<Offer[]> => {
     const [providerName, others] = await Promise.all([
-      parts.nameOf(self),
+      hub.nameOf(self),
       parts.fromEach(parts.unitProviders(), async ({ actor, call }) => {
-        const name = await parts.nameOf(actor);
+        const name = await hub.nameOf(actor);
         return (await call.units({})).units.map(
           (unit): Offer => ({ unit, provider: actor, providerName: name, call }),
         );
@@ -497,7 +441,7 @@ export function createStacks(parts: StackParts) {
   ): Promise<TheProblem[]> => {
     if (!offer.call) {
       if (offer.unit.id !== CONNECTION_UNIT) return [];
-      return (await parts.openActors()).has(String(values.connection))
+      return (await hub.openActors()).has(String(values.connection))
         ? []
         : [{ field: "connection", message: "That connection doesn't exist." }];
     }
@@ -689,33 +633,11 @@ export function createStacks(parts: StackParts) {
     return { placed, problems };
   };
 
-  /**
-   * The connections a living agent has now; what is exposed to it is the Hub's to say. Management's
-   * skill tools, which every agent has, are none.
-   */
-  const toolsOf = async (agent: string) =>
-    (await hub.bindings.list({ actor: agent })).bindings.filter(
-      (binding) =>
-        binding.consumer === agent &&
-        binding.interface === TOOLS &&
-        !madeWork(agent, binding) &&
-        !(binding.provider === self && binding.export === SKILL_TOOLS_EXPORT),
-    );
-  /** Whether a binding of `maker`'s is the Work of an agent it made, which no page shows. */
-  const madeWork = (maker: string, binding: AgentBinding) =>
-    records.agents[binding.provider]?.parent?.agent === maker &&
-    binding.slot === workSlot(binding.provider);
-  /** Whether a binding of `holder`'s is one of its reach to another agent, as management made it. */
-  const agentReach = (holder: string, binding: AgentBinding) =>
-    madeWork(holder, binding) ||
-    (binding.slot === chatSlot(binding.provider) &&
-      binding.export === records.agents[binding.provider]?.chat);
-
   const placeOnAgent = async (input: AddInput) => {
     const record = recordOf(input.agent);
     const taken: Taken = {
       slots: new Set(
-        (await hub.bindings.list({ actor: input.agent })).bindings
+        (await hub.slotsOf({ actor: input.agent })).bindings
           .filter((binding) => binding.consumer === input.agent)
           .map((binding) => binding.slot),
       ),
@@ -753,10 +675,6 @@ export function createStacks(parts: StackParts) {
         .catch((failed) => log.error(`Undoing a creation: ${messageOf(failed)}`));
   };
 
-  const closeAll = async (connections: { connection: string }[]) => {
-    for (const { connection } of connections) await hub.actors.close({ actorId: connection });
-  };
-
   /**
    * Have the agent hold what its creatable gives it of itself: the person is connected to the
    * agent's own `capability` and `tools`, as to a unit's capability's Actor and connections.
@@ -768,8 +686,8 @@ export function createStacks(parts: StackParts) {
     undo?: Work["undo"],
   ) => {
     const reach = async (exported: string) => {
-      const slot = await parts.reachPerson(agent, exported);
-      undo?.push(() => parts.unreachPerson(slot, agent));
+      const slot = await hub.reachPerson(agent, exported);
+      undo?.push(() => hub.unreachPerson(slot, agent));
       return slot;
     };
     const capability = await reach(CAPABILITY_EXPORT);
@@ -819,17 +737,17 @@ export function createStacks(parts: StackParts) {
           // Each apart, so one that fails leaves the other as it should be.
           const work = async () => {
             if (reached.parent?.agent !== holder || !givesWork(id)) return;
-            if ((await hub.actors.get({ actorId: id })).connected)
-              await hub.grants.expose({
+            if ((await hub.actorOf({ actorId: id })).connected)
+              await hub.expose({
                 provider: id,
                 export: TOOLS_EXPORT,
                 to: holder,
                 as: workSlot(id),
               });
-            else await unreach(holder, id, (binding) => madeWork(holder, binding));
+            else await hub.unreach(holder, id, (binding) => hub.madeWork(holder, binding));
           };
           await work().catch(warned);
-          await hub.grants
+          await hub
             .expose({ provider: id, export: reached.chat, to: holder, as: chatSlot(id) })
             .catch(warned);
         }
@@ -1015,8 +933,8 @@ export function createStacks(parts: StackParts) {
     const wrong = rowsProblem(unit.title, worked, rows);
     if (wrong) throw new Refused("failed", wrong);
     const reach = async (provider: string, exported: string) => {
-      const slot = await parts.reachPerson(provider, exported);
-      undo.push(() => parts.unreachPerson(slot, provider));
+      const slot = await hub.reachPerson(provider, exported);
+      undo.push(() => hub.unreachPerson(slot, provider));
       return slot;
     };
     const person = {
@@ -1101,7 +1019,7 @@ export function createStacks(parts: StackParts) {
           await call.remove({ instance: applied.instance });
         } catch (error) {
           log.warn(`Removing a unit: ${messageOf(error)}`);
-          await closeAll([
+          await hub.closeAll([
             ...applied.connections,
             ...(applied.capability?.actor ? [{ connection: applied.capability.actor }] : []),
           ]);
@@ -1120,7 +1038,7 @@ export function createStacks(parts: StackParts) {
           `${offer.unit.title} didn't give the results it said it would.`,
         );
       for (const { slot, connection, target } of applied.connections) {
-        await parts.exposeConnection(agent, connection, slot);
+        await hub.exposeConnection(agent, connection, slot);
         work.origins[connection] = {
           provider: offer.provider,
           kind: offer.unit.id,
@@ -1156,11 +1074,11 @@ export function createStacks(parts: StackParts) {
       };
     } else if (offer.unit.id === CONNECTION_UNIT) {
       const slot = values.slot as string;
-      await parts.exposeConnection(agent, values.connection as string, slot);
-      undo.push(() => hub.grants.unexpose({ to: agent, slot }));
+      await hub.exposeConnection(agent, values.connection as string, slot);
+      undo.push(() => hub.unexpose({ to: agent, slot }));
     } else if (isAgentsUnit(offer)) {
-      await parts.exposeConnection(agent, self, AGENTS_SLOT);
-      undo.push(() => hub.grants.unexpose({ to: agent, slot: AGENTS_SLOT }));
+      await hub.exposeConnection(agent, self, AGENTS_SLOT);
+      undo.push(() => hub.unexpose({ to: agent, slot: AGENTS_SLOT }));
       made = ownRecord(offer, values, worked, [{ slot: AGENTS_SLOT, connection: self }]);
     } else if (offer.unit.capability) {
       // Its own unit that builds a capability, of plugins: no Actor is made and the person is
@@ -1322,7 +1240,7 @@ export function createStacks(parts: StackParts) {
 
   const baseProviderNamed = async (name: string) => {
     for (const { actor } of parts.agentProviders())
-      if ((await parts.nameOf(actor)) === name) return actor;
+      if ((await hub.nameOf(actor)) === name) return actor;
     throw new Refused("unknown", `No connected agent provider is called ${name}.`);
   };
   const offerNamed = (offers: Offer[], providerName: string, unit: string) => {
@@ -1336,35 +1254,16 @@ export function createStacks(parts: StackParts) {
       ...records.templates,
     });
 
-  /**
-   * Take back from `holder` its reach to other agents, or to `agent` alone: what `which` says, by
-   * default their Work and their conversations.
-   */
-  const unreach = async (
-    holder: string,
-    agent?: string,
-    which: (binding: AgentBinding) => boolean = (binding) => agentReach(holder, binding),
-  ) => {
-    for (const binding of (await hub.bindings.list({ actor: holder })).bindings)
-      if (
-        binding.consumer === holder &&
-        which(binding) &&
-        (agent === undefined || binding.provider === agent)
-      )
-        await hub.grants.unexpose({ to: holder, slot: binding.slot }).catch((error) => {
-          if (!alreadyGone(error)) throw error;
-        });
-  };
   /** Remove a unit and what it made; a provider that has lost it leaves only the connections. */
   const dropUnit = async (agent: string, record: TheAgent, unit: TheUnitRecord) => {
     weighed.delete(unit.instance);
     if (unit.provider === self) {
       // Only the agents unit has a slot, and a reach to other agents, to take with it.
       if (unit.unit === AGENTS_UNIT) {
-        await hub.grants.unexpose({ to: agent, slot: AGENTS_SLOT }).catch((error) => {
+        await hub.unexpose({ to: agent, slot: AGENTS_SLOT }).catch((error) => {
           if (!alreadyGone(error)) throw error;
         });
-        await unreach(agent);
+        await hub.unreach(agent);
       }
       record.skills = record.skills.filter((skill) => !unit.skills.includes(skill));
       record.units = record.units.filter((one) => one.instance !== unit.instance);
@@ -1386,7 +1285,7 @@ export function createStacks(parts: StackParts) {
     }
     // A provider that has lost it leaves the Actors: its connections, and what it built.
     if (!removed)
-      await closeAll([
+      await hub.closeAll([
         ...unit.connections,
         ...built.flatMap(({ actor }) => (actor ? [{ connection: actor }] : [])),
       ]);
@@ -1394,10 +1293,10 @@ export function createStacks(parts: StackParts) {
     // and only while it is still bound to what the unit made: a name the Hub has freed can be
     // another export's by now.
     for (const { actor, person } of built) {
-      if (actor && person) await parts.unreachPerson(person.capability, actor);
+      if (actor && person) await hub.unreachPerson(person.capability, actor);
       for (const { slot, connection } of unit.connections) {
         const reached = person?.operations[slot];
-        if (reached) await parts.unreachPerson(reached, connection);
+        if (reached) await hub.unreachPerson(reached, connection);
       }
     }
     for (const { connection } of unit.connections) delete records.connections[connection];
@@ -1427,8 +1326,8 @@ export function createStacks(parts: StackParts) {
     };
     try {
       for (const { slot, connection, target } of made.connections ?? []) {
-        await parts.exposeConnection(agent, connection, slot);
-        undo.push(() => hub.grants.unexpose({ to: agent, slot }).catch(() => {}));
+        await hub.exposeConnection(agent, connection, slot);
+        undo.push(() => hub.unexpose({ to: agent, slot }).catch(() => {}));
         records.connections[connection] = {
           provider: mount.provider,
           kind: mount.capability,
@@ -1475,8 +1374,8 @@ export function createStacks(parts: StackParts) {
         const wrong = rowsProblem(built.title, worked, rows);
         if (wrong) throw new Refused("failed", wrong);
         const reach = async (provider: string, exported: string) => {
-          const slot = await parts.reachPerson(provider, exported);
-          undo.push(() => parts.unreachPerson(slot, provider));
+          const slot = await hub.reachPerson(provider, exported);
+          undo.push(() => hub.unreachPerson(slot, provider));
           return slot;
         };
         const person = {
@@ -1515,15 +1414,15 @@ export function createStacks(parts: StackParts) {
     const { made } = mount;
     for (const held of record.capabilities.filter((one) => one.from === mount.mounted)) {
       const { actor, person } = held;
-      if (actor && person) await parts.unreachPerson(person.capability, actor).catch(() => {});
+      if (actor && person) await hub.unreachPerson(person.capability, actor).catch(() => {});
       for (const { slot, connection } of made?.connections ?? []) {
         const reached = person?.operations[slot];
-        if (reached) await parts.unreachPerson(reached, connection).catch(() => {});
+        if (reached) await hub.unreachPerson(reached, connection).catch(() => {});
       }
     }
     record.capabilities = record.capabilities.filter((one) => one.from !== mount.mounted);
     for (const { slot, connection } of made?.connections ?? []) {
-      await hub.grants.unexpose({ to: agent, slot }).catch((error) => {
+      await hub.unexpose({ to: agent, slot }).catch((error) => {
         if (!alreadyGone(error)) throw error;
       });
       delete records.connections[connection];
@@ -1558,8 +1457,8 @@ export function createStacks(parts: StackParts) {
   const wireControl = async (agent: string, record: TheAgent) => {
     const undo: (() => unknown)[] = [];
     try {
-      await parts.exposeConnection(agent, self, AGENTS_SLOT);
-      undo.push(() => hub.grants.unexpose({ to: agent, slot: AGENTS_SLOT }).catch(() => {}));
+      await hub.exposeConnection(agent, self, AGENTS_SLOT);
+      undo.push(() => hub.unexpose({ to: agent, slot: AGENTS_SLOT }).catch(() => {}));
       if (!library.has(CONTROL_SKILL)) {
         const copied: SkillFiles = {
           [CONTROL_SKILL_FILE]: skillFile(CONTROL_SKILL_FILE) as string,
@@ -1579,169 +1478,6 @@ export function createStacks(parts: StackParts) {
       for (const one of undo.reverse()) await one();
       throw error;
     }
-  };
-
-  /**
-   * Have every agent holding control, or only `actor` if it is one, reach management's tools at
-   * `control`, which answer its control: one whose control was mounted before mounting gave it
-   * them, too. Nothing changes where they are there.
-   */
-  const reachControl = async (actor?: string) => {
-    for (const [agent, record] of Object.entries(records.agents)) {
-      if (actor !== undefined && agent !== actor) continue;
-      if (!holdsControl(record, self)) continue;
-      await parts.exposeConnection(agent, self, AGENTS_SLOT).catch((error) => {
-        if (!alreadyGone(error)) log.warn(`Reaching management for control: ${messageOf(error)}`);
-      });
-    }
-  };
-  /** Take management's tools at `control` off an agent that holds control no more. */
-  const unreachControl = (agent: string) =>
-    hub.grants.unexpose({ to: agent, slot: AGENTS_SLOT }).catch((error) => {
-      if (!alreadyGone(error)) throw error;
-    });
-  /**
-   * Take management's `agents@1` off every agent it is exposed to at `AGENTS_REACH`, as a release
-   * before exposed it to one holding control: an agent's control is management's tools now. One
-   * already gone is gone, and nothing changes where none is.
-   */
-  const unreachManagement = async () => {
-    for (const binding of (await hub.bindings.list({ actor: self })).bindings)
-      if (
-        binding.provider === self &&
-        binding.export === AGENTS_EXPORT &&
-        binding.slot === AGENTS_REACH &&
-        records.agents[binding.consumer]
-      )
-        await hub.grants.unexpose({ to: binding.consumer, slot: AGENTS_REACH }).catch((error) => {
-          if (!alreadyGone(error)) throw error;
-        });
-  };
-  /**
-   * Expose management's skill tools to an agent at `SKILLS_SLOT`: it is there already, or made. As
-   * an agent is made, one that can't be is its creation's failure; else it is logged.
-   */
-  const reachSkills = async (agent: string, making = false) => {
-    try {
-      await hub.grants.expose({
-        provider: self,
-        export: SKILL_TOOLS_EXPORT,
-        to: agent,
-        as: SKILLS_SLOT,
-      });
-    } catch (error) {
-      if (making) throw error;
-      // An agent of a release before declares its own slot there until it is back without it,
-      // when this is done again.
-      if (alreadyGone(error) || (error instanceof Refused && error.code === "conflict")) return;
-      log.warn(`Reaching management for skills: ${messageOf(error)}`, { agent });
-    }
-  };
-  /**
-   * Before an agent is given its list: management's tools exposed to it where it reads them, so
-   * the turn its list lets run lists them. Its skill tools at `settings`, and its tools at
-   * `control` while it holds control. `false` while it can't have them yet, and its list is owed:
-   * an agent of a release before declares its own `settings` slot until it is back without it,
-   * and management may not reach the Hub yet. A slot it can't have for another reason, such as
-   * another connection there, is logged, and its list given without it.
-   */
-  const reachTools = async (agent: string, record: TheAgent): Promise<boolean> => {
-    const later = (error: unknown) =>
-      error instanceof NotConnected ||
-      error instanceof OutcomeUnknown ||
-      (error instanceof Refused && error.code === "not_connected");
-    try {
-      await hub.grants.expose({
-        provider: self,
-        export: SKILL_TOOLS_EXPORT,
-        to: agent,
-        as: SKILLS_SLOT,
-      });
-    } catch (error) {
-      if (later(error)) return false;
-      // Its own slot, of a release before, is there unbound once management starts without the
-      // export it was bound to: it goes when the agent is back. Anything else exposed there stays.
-      if (error instanceof Refused && error.code === "conflict")
-        try {
-          const { bindings } = await hub.bindings.list({ actor: agent });
-          if (
-            !bindings.some(
-              (one) => one.consumer === agent && one.slot === SKILLS_SLOT && one.exposed,
-            )
-          )
-            return false;
-        } catch (asking) {
-          if (later(asking)) return false;
-        }
-      if (!alreadyGone(error))
-        log.warn(`Giving an agent its list without management's skill tools: ${messageOf(error)}`, {
-          agent,
-        });
-    }
-    if (holdsControl(record, self))
-      try {
-        await parts.exposeConnection(agent, self, AGENTS_SLOT);
-      } catch (error) {
-        if (later(error)) return false;
-        if (!alreadyGone(error))
-          log.warn(
-            `Giving an agent its list without management's tools at control: ${messageOf(error)}`,
-            { agent },
-          );
-      }
-    return true;
-  };
-  /**
-   * Make the person's slots to what agents hold again, where the Hub has dropped one, as it
-   * does when an Actor stops offering its export or offers it as another interface. Nothing
-   * changes where they are there. `actor` is the one that came back; with none, every one is
-   * looked at.
-   */
-  const reachHeld = async (actor?: string) => {
-    let changed = false;
-    for (const [agent, record] of Object.entries(records.agents))
-      for (const held of record.capabilities) {
-        // One with no Actor has nothing to reach.
-        const { actor: its, person } = held;
-        if (!its || !person) continue;
-        const unit = record.units.find((one) => one.instance === held.from);
-        // One the agent holds of itself has its operations in the agent's own `tools`.
-        const operations =
-          held.from === agent
-            ? Object.keys(person.operations).map((slot) => ({ slot, connection: its }))
-            : (unit?.connections ?? []);
-        const ends = [
-          {
-            provider: its,
-            exported: CAPABILITY_EXPORT,
-            was: person.capability,
-            set(slot: string) {
-              person.capability = slot;
-            },
-          },
-          ...operations.map(({ slot, connection }) => ({
-            provider: connection,
-            exported: TOOLS_EXPORT,
-            was: person.operations[slot],
-            set(to: string) {
-              person.operations[slot] = to;
-            },
-          })),
-        ];
-        for (const end of ends) {
-          if (actor !== undefined && end.provider !== actor) continue;
-          try {
-            const slot = await parts.reachPerson(end.provider, end.exported);
-            if (slot === end.was) continue;
-            end.set(slot);
-            changed = true;
-          } catch (error) {
-            // Not there to be reached now: it is made when it comes back.
-            log.warn(`Reaching what an agent holds: ${messageOf(error)}`);
-          }
-        }
-      }
-    if (changed) save();
   };
 
   /** Which unit made a connection, if one did. */
@@ -1867,27 +1603,12 @@ export function createStacks(parts: StackParts) {
     },
     serial,
     fromUnit,
-    reachHeld,
-    reachControl,
-    unreachControl,
-    reachTools,
-    /**
-     * Have every agent, or only `actor` if it is one, reach management's skill tools: one kept
-     * before they were exposed, too. Nothing changes where they are there.
-     */
-    reachSkills: async (actor?: string) => {
-      for (const agent of Object.keys(records.agents))
-        if (actor === undefined || agent === actor) await reachSkills(agent);
-    },
     wireMade,
     unwireMade,
     settleControl,
     wireControl,
     /** Control's arguments: the JSON Schema of its AgentOrg control unit's form. */
     controlSchema: async () => schemaOf(await controlForm()),
-    /** Take off what an agent reaches of other agents through its control. */
-    unreachAgents: (agent: string) => unreach(agent),
-    unreachManagement,
     holdOwns,
     reachAgents,
     refreshSkills,
@@ -1920,7 +1641,7 @@ export function createStacks(parts: StackParts) {
      * slot: none for one the person exposed.
      */
     async read(agent: string, record: TheAgent) {
-      const tools = await toolsOf(agent);
+      const tools = await hub.toolsOf(agent);
       const instanceOfSkill = (name: string) =>
         record.units.find((unit) => unit.skills.includes(name))?.instance;
       const instanceOfSlot = (slot: string) =>
@@ -1984,7 +1705,7 @@ export function createStacks(parts: StackParts) {
     async units() {
       const [bases, offers] = await Promise.all([
         parts.fromEach(parts.agentProviders(), async ({ actor, call }) => {
-          const providerName = await parts.nameOf(actor);
+          const providerName = await hub.nameOf(actor);
           return (await call.creatable({})).creatables.map((one) => ({
             ...one,
             provider: actor,
@@ -2103,7 +1824,7 @@ export function createStacks(parts: StackParts) {
             answers: stack.base.answers ?? {},
           });
           const { agent } = made;
-          undo.push(() => parts.closing(agent, () => parts.removeAgent(agent, provider.actor)));
+          undo.push(() => hub.closing(agent, () => parts.removeAgent(agent, provider.actor)));
           const record: TheAgent = {
             provider: provider.actor,
             creatable: creatable.id,
@@ -2121,7 +1842,7 @@ export function createStacks(parts: StackParts) {
           };
           creating.set(agent, record);
           undo.push(() => creating.delete(agent));
-          await reachSkills(agent, true);
+          await hub.reachSkillsOf(agent, true);
           // Its provider holds what is mounted on it from its first word: the record being made.
           await provider.call.mounted({ agent, mounted: parts.listOf(agent) });
 
@@ -2134,11 +1855,11 @@ export function createStacks(parts: StackParts) {
 
           if (child) {
             for (const { slot, connection } of child.shares)
-              await parts.exposeConnection(agent, connection, slot);
+              await hub.exposeConnection(agent, connection, slot);
             for (const name of child.skills)
               if (library.has(name) && !record.skills.includes(name)) record.skills.push(name);
           }
-          await hub.grants.expose({ provider: agent, export: made.chat, to: "person" });
+          await hub.expose({ provider: agent, export: made.chat, to: "person" });
           if (creatable.capability) await holdOwn(record, agent, creatable.capability, undo);
           records.agents[agent] = record;
           undo.push(() => delete records.agents[agent]);
@@ -2173,7 +1894,7 @@ export function createStacks(parts: StackParts) {
       const undo: Work["undo"] = [];
       const work: Work = {
         agent,
-        name: await parts.nameOf(agent),
+        name: await hub.nameOf(agent),
         caller,
         record,
         undo,
@@ -2220,11 +1941,11 @@ export function createStacks(parts: StackParts) {
         await changed(agent);
         return {};
       }
-      const tool = (await toolsOf(agent)).find(
+      const tool = (await hub.toolsOf(agent)).find(
         ({ slot }) => slotInstance(slot) === instance && !fromUnit(record, { slot }),
       );
       if (!tool) throw new Refused("unknown", `${agent} has no unit ${instance}.`);
-      await hub.grants.unexpose({ to: agent, slot: tool.slot });
+      await hub.unexpose({ to: agent, slot: tool.slot });
       return {};
     },
 

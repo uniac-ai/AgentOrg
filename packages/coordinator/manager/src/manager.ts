@@ -35,19 +35,18 @@ import type { z } from "zod";
 import { createActivity } from "./activity.js";
 import { createControl } from "./control.js";
 import { schemaOf, secretsSchemaOf, settle } from "./form.js";
+import { createHubEnd } from "./hub.js";
 import { createMounts, keysOf } from "./mounts.js";
 import { createOffers, type Offered, offeredOf } from "./offers.js";
-import { type Activity, AGENTS_UNIT, type AgentRecord, createRecords } from "./records.js";
 import {
-  ALWAYS,
-  alwaysOf,
+  type Activity,
+  AGENTS_UNIT,
+  type AgentRecord,
   CONTROL_ROOT,
-  fitted,
+  createRecords,
   holdsControl,
-  SKILL_TOOL,
-  skillAsked,
-  treeOf,
-} from "./settings.js";
+} from "./records.js";
+import { ALWAYS, alwaysOf, fitted, SKILL_TOOL, skillAsked, treeOf } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
 import { createStacks, slotFieldOf } from "./stack.js";
 
@@ -65,7 +64,6 @@ type Handler = (input: unknown, context: { caller: string }) => unknown;
 const AGENT_CONNECTIONS = 16;
 const AGENT_SKILLS = 32;
 const AGENT_SKILL_BYTES = 1024 * 1024;
-const TOOLS_EXPORT = "tools";
 /**
  * How long `agents list` waits, at most, for the creations under way when it is asked, so that a
  * read caused by a new agent's Actor being made or connected lists the agent. 5 s is the page's own
@@ -203,6 +201,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         grants: ctx.slots.grants.call,
         bindings: ctx.slots.bindings.call,
       };
+      const hubEnd = createHubEnd({ self: options.actorId, hub, records, save, log });
       /** The providers of an interface exposed to this Actor now. */
       const exposed = <T>(iface: Interface) => {
         const { id, hash } = describeInterface(iface);
@@ -219,13 +218,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         if (!found) throw new Refused("unknown", `${actor} isn't a connected ${what}.`);
         return found;
       };
-      const open = async () =>
-        new Map(
-          (await hub.actors.list({})).actors
-            .filter((actor) => actor.state !== "closed")
-            .map((actor) => [actor.actorId, actor]),
-        );
-      const nameOf = async (actor: string) => (await hub.actors.get({ actorId: actor })).name;
       /** What every one of these answers; one that doesn't is logged and left out. */
       const fromEach = async <T, R>(list: T[], read: (one: T) => Promise<R>) =>
         (await Promise.allSettled(list.map(read))).flatMap((result) => {
@@ -302,7 +294,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           if (!provider) return void owed.add(agent);
           // Its tools first, so the turn its list lets run lists them: one that can't have them
           // yet is owed its list.
-          if (!(await stacks.reachTools(agent, record))) return void owed.add(agent);
+          if (!(await hubEnd.reachTools(agent, record))) return void owed.add(agent);
           try {
             await provider.call.mounted({ agent, mounted: listOf(agent) });
           } catch (error) {
@@ -370,15 +362,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           connection,
         );
       };
-      const exposeConnection = async (agent: string, connection: string, as?: string) => {
-        const { slot } = await hub.grants.expose({
-          provider: connection,
-          export: TOOLS_EXPORT,
-          to: agent,
-          ...(as ? { as } : {}),
-        });
-        return slot;
-      };
       /** Remove a connection through its provider; one that has lost it leaves only the Actor. */
       const removeConnection = async (connection: string, provider: string) => {
         const maker = unitProviders().find((one) => one.actor === provider);
@@ -399,12 +382,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         }
         await hub.actors.close({ actorId: agent });
       };
-      /** For undoing: whatever the provider says, the thing goes. */
-      const closing = (what: string, remove: () => Promise<void>) =>
-        remove().catch(async (error) => {
-          log.warn(`Removing ${what}: ${messageOf(error)}`);
-          await hub.actors.close({ actorId: what });
-        });
       /** Delete a skill, and settle once each agent it was exposed to has been given that. */
       const dropSkill = (name: string) => {
         library.remove(name);
@@ -423,7 +400,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
 
       const stacks = createStacks({
         self: options.actorId,
-        hub,
+        hub: hubEnd,
         records,
         save,
         library,
@@ -433,23 +410,10 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         agentProviders,
         unitProviders,
         recordOf,
-        openActors: open,
-        nameOf,
         changed,
         give,
         listOf,
         fromEach,
-        exposeConnection,
-        reachPerson: async (provider, exported) =>
-          (await hub.grants.expose({ provider, export: exported, to: PERSON_CALLER })).slot,
-        unreachPerson: async (slot, provider) => {
-          const { bindings } = await hub.bindings.list({ actor: PERSON_CALLER });
-          if (!bindings.some((one) => one.slot === slot && one.provider === provider)) return;
-          await hub.grants.unexpose({ to: PERSON_CALLER, slot }).catch((error) => {
-            if (!alreadyGone(error)) throw error;
-          });
-        },
-        closing,
         removeAgent,
       });
 
@@ -467,12 +431,12 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           stacks.wireMade(agent, record, root, made, skillOf),
         unwire: (agent, record, root) => stacks.unwireMade(agent, record, root),
         unreachControl: async (agent) => {
-          await stacks.unreachControl(agent);
-          await stacks.unreachAgents(agent);
+          await hubEnd.unreachControl(agent);
+          await hubEnd.unreachAgents(agent);
         },
         settleControl: (record, given, by) => stacks.settleControl(record, given as never, by),
         wireControl: (agent, record) => stacks.wireControl(agent, record),
-        nameOf,
+        nameOf: hubEnd.nameOf,
       });
       /**
        * Mount through `mount`, and once control is mounted, have the agent reach the agents its
@@ -571,18 +535,10 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           );
           return {};
         });
-      /**
-       * An agent's conversations reach the person. The Hub keeps that across an update of either
-       * end, and drops it when the agent stops offering them, so it is made again each time it
-       * connects: nothing changes when it is there.
-       */
-      const reachChats = async (agent: string) => {
-        const record = records.agents[agent];
-        if (!record || !(await hub.actors.get({ actorId: agent })).connected) return;
-        await hub.grants.expose({ provider: agent, export: record.chat, to: PERSON_CALLER });
-      };
       const reaching = (agent: string) =>
-        void reachChats(agent).catch((error) => log.warn(`Reaching a chat: ${messageOf(error)}`));
+        void hubEnd
+          .reachChats(agent)
+          .catch((error) => log.warn(`Reaching a chat: ${messageOf(error)}`));
       ctx.slots.actors.on("changed", ({ actor }) => reaching(actor));
       // And for those that connected while management was away, once it can ask.
       ctx.slots.actors.onBind(() => {
@@ -654,9 +610,9 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           giveOwed();
           await Promise.all([
             stacks.holdOwns(actor),
-            stacks.reachHeld(actor),
-            stacks.reachControl(actor),
-            stacks.reachSkills(actor),
+            hubEnd.reachHeld(actor),
+            hubEnd.reachControl(actor),
+            hubEnd.reachSkills(actor),
           ]);
           await stacks.reachAgents(
             (reached, holder) => !actor || reached === actor || holder === actor,
@@ -670,7 +626,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       // An agent reaches management's agents@1 no more: what a release before exposed goes as
       // management starts, once it can both read and take off what is exposed.
       const unreaching = () =>
-        void stacks.unreachManagement().catch((error) => {
+        void hubEnd.unreachManagement().catch((error) => {
           if (!(error instanceof NotConnected))
             log.warn(`Taking management's agents@1 off agents: ${messageOf(error)}`);
         });
@@ -701,17 +657,12 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         records,
         creatingCount: () => creating.size,
         catalog: stacks.catalog,
-        boundTo: async (agent) =>
-          new Set(
-            (await hub.bindings.list({ actor: agent })).bindings
-              .filter((binding) => binding.consumer === agent)
-              .map((binding) => `${binding.slot} ${binding.provider}`),
-          ),
+        boundTo: hubEnd.boundTo,
         templates: stacks.allTemplates,
         baseProviderNamed: stacks.baseProviderNamed,
         serial: stacks.serial,
         create: (input, caller, child) => stacks.create(input, caller, child),
-        nameOf,
+        nameOf: hubEnd.nameOf,
         statusOf: agentStatus,
         start: startAgent,
         stop: stopAgent,
@@ -888,7 +839,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           providers: await Promise.all(
             agentProviders().map(async ({ actor }) => ({
               provider: actor,
-              name: await nameOf(actor),
+              name: await hubEnd.nameOf(actor),
             })),
           ),
         }),
@@ -927,7 +878,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         async list() {
           // An agent being made is listed once it is made, or not at all if it is undone.
           await stacks.created(options.listWaitMs ?? LIST_WAIT_MS);
-          const actors = await open();
+          const actors = await hubEnd.openActors();
           return {
             agents: await Promise.all(
               Object.entries(records.agents).flatMap(([agent, record]) => {
@@ -958,7 +909,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
             record,
           );
           const [name, { mounted: held, ...status }, mcp, outside] = await Promise.all([
-            nameOf(agent),
+            hubEnd.nameOf(agent),
             agentStatus(agent, record.provider),
             Promise.all(
               tools.map(async (b) => ({
@@ -1004,7 +955,9 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           stacks.serial(input.agent, async () => {
             const record = recordOf(input.agent);
             if ("connection" in input)
-              return { slot: await exposeConnection(input.agent, input.connection, input.as) };
+              return {
+                slot: await hubEnd.exposeConnection(input.agent, input.connection, input.as),
+              };
             if (!library.has(input.skill) || !seesSkill(caller, input.skill))
               throw new Refused("unknown", `Management has no skill ${input.skill}.`);
             // The person giving an agent's skill to anyone shares it: it's the person's now.
@@ -1071,7 +1024,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         new Map(
           await Promise.all(
             [...new Set(listed.map(({ provider }) => provider))].map(
-              async (actor) => [actor, await nameOf(actor)] as const,
+              async (actor) => [actor, await hubEnd.nameOf(actor)] as const,
             ),
           ),
         );
@@ -1245,7 +1198,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           providers: (
             await fromEach(unitProviders(), async ({ actor, call }) => ({
               provider: actor,
-              name: await nameOf(actor),
+              name: await hubEnd.nameOf(actor),
               kinds: (
                 await call.units({})
               ).units.flatMap((unit) => {
@@ -1327,14 +1280,14 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
             records.instances[connection] = applied.instance;
             save();
           } catch (error) {
-            await closing(connection, () => removeConnection(connection, provider));
+            await hubEnd.closing(connection, () => removeConnection(connection, provider));
             forget(connection);
             throw error;
           }
           return { connection };
         },
         async list() {
-          const actors = await open();
+          const actors = await hubEnd.openActors();
           return {
             connections: await Promise.all(
               Object.entries(records.connections).flatMap(([connection, origin]) => {
@@ -1357,7 +1310,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           const origin = originOf(connection);
           return {
             connection,
-            name: await nameOf(connection),
+            name: await hubEnd.nameOf(connection),
             origin,
             status: await connectionStatus(connection),
           };

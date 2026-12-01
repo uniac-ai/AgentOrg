@@ -20,8 +20,14 @@
 import type { capabilityProvider, HeldCapability, Template2 } from "@agentorg/interfaces";
 import { type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
-import type { AgentRecord, MountRecord } from "./records.js";
-import { CONTROL_ROOT, holdsControl, OWN_ROOTS, unitControls } from "./settings.js";
+import {
+  type AgentRecord,
+  CONTROL_ROOT,
+  holdsControl,
+  type MountRecord,
+  unitControls,
+} from "./records.js";
+import { OWN_ROOTS } from "./settings.js";
 
 type Provider = Slot<typeof capabilityProvider>["call"];
 type Made = Awaited<ReturnType<Provider["mount"]>>;
