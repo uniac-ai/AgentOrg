@@ -43,6 +43,7 @@ import {
   heldProblems,
   schemaOf,
   settle,
+  slotFieldOf,
   type Worked,
   workedOut,
 } from "./form.js";
@@ -226,20 +227,6 @@ const refusal = (problems: TheProblem[]) =>
       .join(" ")
       .slice(0, MAX_MESSAGE),
   );
-
-/** A unit that makes one connection and nothing else, by the field that names it, is a kind. */
-export const slotFieldOf = ({ needs, gives, form }: TheUnit) => {
-  const [slot] = gives.slots;
-  return slot &&
-    "field" in slot &&
-    gives.slots.length === 1 &&
-    !needs.length &&
-    !gives.skills.length &&
-    !gives.results.length &&
-    !form.some((field) => field.adds || field.options?.some((option) => option.adds))
-    ? slot.field
-    : undefined;
-};
 
 export function createStacks(parts: StackParts) {
   const { self, hub, agentEnd, capabilityEnd, records, save, library, creating, log, recordOf } =

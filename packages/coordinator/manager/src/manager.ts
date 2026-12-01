@@ -4,7 +4,6 @@ import {
   agents,
   agents2,
   connections,
-  type FieldValues,
   hubActors,
   hubBindings,
   hubGrants,
@@ -21,20 +20,15 @@ import { createActivity } from "./activity.js";
 import { createAgentEnd } from "./agent.js";
 import { createAnswers } from "./answers.js";
 import { createControl } from "./control.js";
-import { schemaOf, secretsSchemaOf, settle } from "./form.js";
 import { createHubEnd } from "./hub.js";
 import { createMounts } from "./mounts.js";
 import { createOffers } from "./offers.js";
 import { CONTROL_ROOT, createRecords, holdsControl } from "./records.js";
 import { fitted, SKILL_TOOL, skillAsked } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
-import { createStacks, slotFieldOf } from "./stack.js";
+import { createStacks } from "./stack.js";
 
 const ACTIVITY = "activity.jsonl";
-/** What one agent may add of its own, at most. */
-const AGENT_CONNECTIONS = 16;
-const AGENT_SKILLS = 32;
-const AGENT_SKILL_BYTES = 1024 * 1024;
 
 export interface ManagerOptions {
   hubUrl: string;
@@ -60,8 +54,6 @@ export interface Manager {
 const quiet: Log = { info() {}, warn() {}, error() {} };
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-/** The slot a connection is made for by the person: no agent has it yet, so it names nothing. */
-const PERSON_SLOT = "tools";
 const alreadyGone = (error: unknown) => error instanceof Refused && error.code === "unknown";
 
 /**
@@ -157,8 +149,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         wireControl: (agent, record) => stacks.wireControl(agent, record),
         nameOf: hubEnd.nameOf,
       });
-      const { unitProviders, capabilityProviders, readOffers, removeConnection, connectionStatus } =
-        capabilityEnd;
+      const { unitProviders, capabilityProviders, readOffers, removeConnection } = capabilityEnd;
       const agentEnd = createAgentEnd({
         self: options.actorId,
         exposed,
@@ -176,32 +167,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         give,
         giveAll,
         giveOwed,
-        changed,
         status: agentStatus,
         start: startAgent,
         stop: stopAgent,
         removeAgent,
       } = agentEnd;
-      const named = <T extends { actor: string }>(list: T[], actor: string, what: string) => {
-        const found = list.find((one) => one.actor === actor);
-        if (!found) throw new Refused("unknown", `${actor} isn't a connected ${what}.`);
-        return found;
-      };
-      /** Delete a skill, and settle once each agent it was exposed to has been given that. */
-      const dropSkill = (name: string) => {
-        library.remove(name);
-        delete records.copies[name];
-        records.uncopied = records.uncopied.filter((one) => one !== name);
-        const told: Promise<void>[] = [];
-        for (const [agent, record] of Object.entries(records.agents))
-          if (record.skills.includes(name)) {
-            record.skills = record.skills.filter((skill) => skill !== name);
-            for (const unit of record.units)
-              unit.skills = unit.skills.filter((skill) => skill !== name);
-            told.push(changed(agent));
-          }
-        return Promise.all(told);
-      };
 
       const stacks = createStacks({
         self: options.actorId,
@@ -266,7 +236,10 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           );
           return {};
         });
-      /** `agents@1` and `agents@2` as they answer, behind the gate that control and its offers call. */
+      /**
+       * `agents@1`, `agents@2`, `connections@1` and `skills@1` as they answer, behind the gate that
+       * control and its offers call.
+       */
       const answers = createAnswers({
         self: options.actorId,
         listWaitMs: options.listWaitMs,
@@ -277,7 +250,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         recordOf,
         agentOf,
         seesSkill,
+        originOf,
+        forget,
+        unitMaking,
         library,
+        readSkillFolder,
         activity,
         fromEach,
         hubEnd,
@@ -478,211 +455,9 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       ctx.exports.agents.implement(answers.agents);
       ctx.exports.agents2.implement(answers.agents2);
 
-      const connectionsAnswering = answers.gate("connections", {
-        providers: async () => ({
-          providers: (
-            await fromEach(unitProviders(), async ({ actor, call }) => ({
-              provider: actor,
-              name: await hubEnd.nameOf(actor),
-              kinds: (
-                await call.units({})
-              ).units.flatMap((unit) => {
-                const slot = slotFieldOf(unit);
-                // One that builds a capability is for an agent to hold: not a kind to connect.
-                if (!slot || unit.capability) return [];
-                const fields = unit.form.filter((field) => field.id !== slot);
-                return [
-                  {
-                    kind: unit.id,
-                    title: unit.title,
-                    params: JSON.parse(JSON.stringify(schemaOf(fields))),
-                    secrets: JSON.parse(JSON.stringify(secretsSchemaOf(fields))),
-                  },
-                ];
-              }),
-            }))
-          ).filter(({ kinds }) => kinds.length > 0),
-        }),
-        // `secrets` go straight to the provider: nothing here keeps or logs them.
-        async create({ provider, kind, params, secrets = {}, name }, { caller }) {
-          const agent = agentOf(caller);
-          if (
-            agent &&
-            Object.values(records.connections).filter((one) => one.madeBy === agent).length >=
-              AGENT_CONNECTIONS
-          )
-            throw new Refused(
-              "limit",
-              `An agent can add at most ${AGENT_CONNECTIONS} connections.`,
-            );
-          const { call } = named(unitProviders(), provider, "connection provider");
-          const unit = (await call.units({})).units.find((one) => one.id === kind);
-          const slot = unit && slotFieldOf(unit);
-          if (!unit || !slot) throw new Refused("invalid", `${provider} offers no ${kind}.`);
-          // A connection made for no agent has no agent to hold what the unit builds.
-          if (unit.capability)
-            throw new Refused(
-              "invalid",
-              `${unit.title} builds a ${unit.capability.title}, which an agent holds: add it to an agent.`,
-            );
-          const declared = Object.keys(secrets).filter((id) =>
-            unit.form.some((field) => field.id === id && field.value === "secret"),
-          );
-          const settled = settle(
-            unit.form,
-            { ...params, [slot]: PERSON_SLOT } as z.infer<typeof FieldValues>,
-            declared,
-          );
-          if (settled.problems.length)
-            throw new Refused("invalid", settled.problems.map((one) => one.message).join(" "));
-          const applied = await call.apply({
-            unit: kind,
-            values: settled.values,
-            secrets,
-            needs: {},
-            agent: "person",
-            name,
-          });
-          const [made] = applied.connections;
-          if (!made || applied.connections.length !== 1) {
-            await call.remove({ instance: applied.instance }).catch(async () => {
-              for (const one of applied.connections)
-                await hubEnd.closeActor({ actorId: one.connection });
-            });
-            throw new Refused("failed", `${kind} didn't make one connection.`);
-          }
-          const { connection, target } = made;
-          try {
-            records.connections[connection] = {
-              provider,
-              kind,
-              target,
-              madeBy: caller,
-              // One an agent made goes with it.
-              ...(agent ? { madeFor: agent } : {}),
-              at: new Date().toISOString(),
-            };
-            records.instances[connection] = applied.instance;
-            save();
-          } catch (error) {
-            await hubEnd.closing(connection, () => removeConnection(connection, provider));
-            forget(connection);
-            throw error;
-          }
-          return { connection };
-        },
-        async list() {
-          const actors = await hubEnd.openActors();
-          return {
-            connections: await Promise.all(
-              Object.entries(records.connections).flatMap(([connection, origin]) => {
-                const actor = actors.get(connection);
-                return actor
-                  ? [
-                      connectionStatus(connection).then(({ state }) => ({
-                        connection,
-                        name: actor.name,
-                        state,
-                        origin,
-                      })),
-                    ]
-                  : [];
-              }),
-            ),
-          };
-        },
-        async get({ connection }) {
-          const origin = originOf(connection);
-          return {
-            connection,
-            name: await hubEnd.nameOf(connection),
-            origin,
-            status: await connectionStatus(connection),
-          };
-        },
-        async remove({ connection }, { caller }) {
-          const origin = originOf(connection);
-          if (agentOf(caller) && origin.madeBy !== caller)
-            throw new Refused("unknown", `You have no connection ${connection}.`);
-          if (unitMaking(connection))
-            throw new Refused("state", "This connection came with a unit: remove the unit.");
-          await removeConnection(connection, origin.provider);
-          forget(connection);
-          save();
-          return {};
-        },
-      });
-      ctx.exports.connections.implement(connectionsAnswering);
+      ctx.exports.connections.implement(answers.connections);
 
-      const skillsAnswering = answers.gate("skills", {
-        add: async (input, { caller }) => {
-          const agent = agentOf(caller);
-          if (agent) {
-            // An agent writes a skill of its own: it can't read a folder, or replace one there is.
-            if ("path" in input) throw new Refused("forbidden", "An agent gives a skill as files.");
-            const named = library.nameOf(input.files);
-            if (library.has(named))
-              throw new Refused("state", `There is a skill ${named} already.`);
-            if (
-              Object.values(records.authors.skills).filter((one) => one === agent).length >=
-              AGENT_SKILLS
-            )
-              throw new Refused("limit", `An agent can write at most ${AGENT_SKILLS} skills.`);
-            const bytes = Object.values(input.files).reduce(
-              (sum, text) => sum + Buffer.byteLength(text),
-              0,
-            );
-            if (bytes > AGENT_SKILL_BYTES)
-              throw new Refused("limit", "An agent's skill can be at most 1 MB.");
-            const added = library.add(input.files, named);
-            // An agent's own: no unit's copy any more.
-            delete records.copies[added.name];
-            records.uncopied = records.uncopied.filter((one) => one !== added.name);
-            records.authors.skills[added.name] = agent;
-            save();
-            return added;
-          }
-          const added = library.add("path" in input ? readSkillFolder(input.path) : input.files);
-          // The person's own: no unit's copy any more, and never brought up to date.
-          delete records.copies[added.name];
-          records.uncopied = records.uncopied.filter((one) => one !== added.name);
-          // Replaced by the person, it's the person's.
-          delete records.authors.skills[added.name];
-          save();
-          await Promise.all(
-            Object.entries(records.agents).flatMap(([agent, record]) =>
-              record.skills.includes(added.name) ? [changed(agent)] : [],
-            ),
-          );
-          return added;
-        },
-        list: (_, { caller }) => ({
-          skills: library.list().filter((one) => seesSkill(caller, one.name)),
-        }),
-        get: ({ name }, { caller }) => {
-          const entry = seesSkill(caller, name) ? library.entry(name) : undefined;
-          if (!entry) throw new Refused("unknown", `Management has no skill ${name}.`);
-          return {
-            ...entry,
-            text: library.read(name) as string,
-            files: library.paths(name),
-            agents: Object.entries(records.agents)
-              .filter(([, record]) => record.skills.includes(name))
-              .map(([agent]) => agent),
-          };
-        },
-        remove: async ({ name }, { caller }) => {
-          const agent = agentOf(caller);
-          if (!library.has(name) || (agent && records.authors.skills[name] !== agent))
-            throw new Refused("unknown", `Management has no skill ${name}.`);
-          const told = dropSkill(name);
-          delete records.authors.skills[name];
-          save();
-          await told;
-          return {};
-        },
-      });
-      ctx.exports.skills.implement(skillsAnswering);
+      ctx.exports.skills.implement(answers.skills);
     },
   });
 

@@ -321,3 +321,17 @@ export function secretsSchemaOf(form: TheForm): Record<string, unknown> {
     ),
   };
 }
+
+/** A unit that makes one connection and nothing else, by the field that names it, is a kind. */
+export const slotFieldOf = ({ needs, gives, form }: TheUnit) => {
+  const [slot] = gives.slots;
+  return slot &&
+    "field" in slot &&
+    gives.slots.length === 1 &&
+    !needs.length &&
+    !gives.skills.length &&
+    !gives.results.length &&
+    !form.some((field) => field.adds || field.options?.some((option) => option.adds))
+    ? slot.field
+    : undefined;
+};
