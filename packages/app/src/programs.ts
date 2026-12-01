@@ -188,8 +188,8 @@ export async function startPrograms(
    * on and the computer is added to that agent, unless it is gone or has a computer already. When
    * AgentOrg Mac answers but its computer can't be had or added then, the step is tried again while
    * the app runs, each try waiting for AgentOrg Mac to answer again. A try again asks it nothing
-   * more until another service answers, as when the person opens or updates the app, and switches
-   * no part: its parts are switched on once a start, and a switch that failed waits for the next.
+   * more until another service answers, as when the person opens or updates the app. A switch of
+   * its parts that fails ends the tries: the next start switches them on and adds the computer.
    * A service the person runs is never one it is given. The file under `programs` says how far it
    * got, so a try or a start that didn't finish goes on from there without switching anything
    * again. A home that has agents gets none.
@@ -232,8 +232,6 @@ export async function startPrograms(
   };
   /** The service, by its process, that the last refused try asked, this start. */
   let refusedBy: { pid: unknown } | undefined;
-  /** Whether the parts were switched on this start: a switch that failed waits for the next. */
-  let switchTried = false;
   let said: string | undefined;
   /** A first run's line, said unless the app is closing, or it was the last one said. */
   const say = (line: string) => {
@@ -247,15 +245,11 @@ export async function startPrograms(
     if (!options.assistant) return;
     if (!agents || !computer || !management || !computerProvider) return;
     const provider = computerProvider;
-    /** Its parts switched on, once a start: false where they were tried already. */
     const switchOn = async () => {
-      if (switchTried) return false;
-      switchTried = true;
       for (const part of await provider.switchOn(FIRST_PARTS))
         log(
           `First run: this Mac's ${part} couldn't be switched on in AgentOrg; switch it on there.`,
         );
-      return true;
     };
     /**
      * The service answering now, by its process; none where it is the one the last refused try
@@ -333,7 +327,17 @@ export async function startPrograms(
       try {
         const not = await notToAdd(agent);
         if (not) return await notAdded(not);
-        if (!switched && (await switchOn())) {
+        if (!switched) {
+          try {
+            await switchOn();
+          } catch (error) {
+            // Its tries end, the file left waiting: the next start switches its parts on and adds
+            // it.
+            say(
+              `First run: the Assistant's computer couldn't be added: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return;
+          }
           switched = true;
           mark({ made: true, agent, switched, computer: "waiting" });
         }
@@ -353,7 +357,7 @@ export async function startPrograms(
         const { units } = await call<{
           units: { unit: string; values: Record<string, unknown> }[];
         }>("agents", "get", { agent }).catch(() => ({ units: [] }));
-        mark({ made: true, agent, ...(switched ? { switched } : {}), computer: "added" });
+        mark({ made: true, agent, switched, computer: "added" });
         say("First run: the Assistant's computer is added.");
         if (without)
           say(`First run: the Assistant's computer is added without the screen: ${without}`);
@@ -424,7 +428,11 @@ export async function startPrograms(
       return addLater(agent, kept.switched === true, answers);
     }
 
-    if (!kept.switched && (await switchOn())) mark({ switched: true });
+    // A switch that fails ends the tries, as a creation that fails does.
+    if (!kept.switched) {
+      await switchOn();
+      mark({ switched: true });
+    }
     if (stopAssisting.signal.aborted) return;
     const without = await noScreen();
     const stack = stackOf([computerUnit(!without), ...rest()]);

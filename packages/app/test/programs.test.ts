@@ -769,14 +769,16 @@ test("a home an earlier release ran starts as a fresh one: its package Actors cl
 
 /**
  * AgentOrg Mac's service, stood in for: its record in `root`'s `mac`, naming a server here that
- * counts what it is asked, by method and path. Each switch answers `switchStatus`.
+ * counts what it is asked, by method and path. Each switch answers `switchStatus`, until
+ * `answerSwitches` says otherwise.
  */
 async function macStandIn(t: test.TestContext, root: string, switchStatus = 200) {
   const asked = new Map<string, number>();
+  let switching = switchStatus;
   const mac = createServer((request, response) => {
     const key = `${request.method} ${request.url}`;
     asked.set(key, (asked.get(key) ?? 0) + 1);
-    if (request.method === "PUT") response.statusCode = switchStatus;
+    if (request.method === "PUT") response.statusCode = switching;
     response.setHeader("Content-Type", "application/json");
     response.end(JSON.stringify(request.url === "/v1/info" ? { made: [], version: "9.9.9" } : {}));
   });
@@ -802,7 +804,10 @@ async function macStandIn(t: test.TestContext, root: string, switchStatus = 200)
    */
   const count = (start: string) =>
     [...asked].reduce((sum, [key, times]) => sum + (key.startsWith(start) ? times : 0), 0);
-  return { record, runAs, count };
+  const answerSwitches = (status: number) => {
+    switching = status;
+  };
+  return { record, runAs, count, answerSwitches };
 }
 
 /** A start at `home` that makes the first Assistant, its calls answered by `stand` where it does. */
@@ -906,69 +911,84 @@ test("a first Assistant whose computer the check refuses is made once another se
   assert.deepEqual(kept, { switched: true, made: true, agent: "act_stand_in" });
 });
 
-test("a first Assistant's computer whose switch fails isn't switched again while the app runs, and is added once another service answers, a try again asking only whether one does", async (t) => {
+test("a first Assistant's computer whose switch fails is tried no more at that start, even once another service answers, and the next start switches its parts on and adds it", async (t) => {
   const root = newFolder("agentorg-switch-");
   const home = newFolder("agentorg-programs-");
   // Each switch is refused, which the connector answers as a part not switched on.
   const mac = await macStandIn(t, root, 500);
   // Made without its computer at a start before, waiting for AgentOrg Mac.
   mkdirSync(join(home, "programs"), { recursive: true });
-  writeFileSync(
-    join(home, "programs", "assistant.json"),
-    JSON.stringify({ made: true, agent: "act_stand_in", computer: "waiting" }),
-  );
+  const file = join(home, "programs", "assistant.json");
+  writeFileSync(file, JSON.stringify({ made: true, agent: "act_stand_in", computer: "waiting" }));
+  const kept = () => {
+    const { at: _, ...rest } = JSON.parse(readFileSync(file, "utf8"));
+    return rest;
+  };
   // Management's calls on the agent, stood in for, and the computer unit's form counted.
   let forms = 0;
   const added: unknown[] = [];
   const said: string[] = [];
-  const app = await firstStart(
-    home,
-    root,
-    mac.record,
-    (line) => {
-      // The switch fails: saying a part wasn't switched on throws.
-      if (line.includes("couldn't be switched on")) throw new Error("The switch failed.");
-      said.push(line);
-    },
-    (slot, method, input) => {
-      if (slot !== "agents") return undefined;
-      if (method === "list") return Promise.resolve({ agents: [{ agent: "act_stand_in" }] });
-      if (method === "get") return Promise.resolve({ units: [] });
-      if (method === "units") forms++;
-      if (method === "addUnit") {
-        added.push(input);
-        return Promise.resolve({});
-      }
-      return undefined;
-    },
-  );
-  t.after(() => app.close());
+  const start = () =>
+    firstStart(
+      home,
+      root,
+      mac.record,
+      (line) => {
+        // The switch fails: saying a part wasn't switched on throws.
+        if (line.includes("couldn't be switched on")) throw new Error("The switch failed.");
+        said.push(line);
+      },
+      (slot, method, input) => {
+        if (slot !== "agents") return undefined;
+        if (method === "list") return Promise.resolve({ agents: [{ agent: "act_stand_in" }] });
+        if (method === "get") return Promise.resolve({ units: [] });
+        if (method === "units") forms++;
+        if (method === "addUnit") {
+          added.push(input);
+          return Promise.resolve({});
+        }
+        return undefined;
+      },
+    );
 
   // The first try switches each part once, and fails.
+  const app = await start();
+  t.after(() => app.close());
   await until(
     () => said.some((line) => line.startsWith("First run: the Assistant's computer couldn't")),
     "the first try",
   );
   assert.equal(mac.count("PUT /v1/setup/"), 3);
-  // The one a second later asks only whether a service answers: the same one does, so it asks
-  // nothing more. Management's two setup reads come first.
+  // Its tries end there: past the second the next would come, with another service answering,
+  // nothing more is asked or added, and the file still waits. Management's two setup reads come
+  // first.
   await until(() => mac.count("GET /v1/setup") >= 2, "management's setup reads");
   const [info, setup] = [mac.count("GET /v1/info"), mac.count("GET /v1/setup")];
-  await until(() => mac.count("GET /v1/info") > info, "a try again");
-  await delay(100);
-  assert.deepEqual([mac.count("GET /v1/setup"), mac.count("PUT /v1/setup/"), forms], [setup, 3, 0]);
-  // Another answers: the next try reads the form and adds the computer, switching nothing.
   mac.runAs(process.ppid);
-  await until(
-    () => added.length === 1 || mac.count("PUT /v1/setup/") > 3,
-    "the computer to be added",
+  await delay(1_500);
+  assert.deepEqual(
+    [
+      mac.count("GET /v1/info"),
+      mac.count("GET /v1/setup"),
+      mac.count("PUT /v1/setup/"),
+      forms,
+      added.length,
+    ],
+    [info, setup, 3, 0, 0],
   );
-  assert.equal(mac.count("PUT /v1/setup/"), 3);
-  assert.equal(forms, 1);
-  assert.ok(mac.count("GET /v1/setup") > setup);
-  await until(() => said.includes("First run: the Assistant's computer is added."), "its line");
-  const { at: _, ...kept } = JSON.parse(
-    readFileSync(join(home, "programs", "assistant.json"), "utf8"),
-  );
-  assert.deepEqual(kept, { made: true, agent: "act_stand_in", computer: "added" });
+  assert.deepEqual(kept(), { made: true, agent: "act_stand_in", computer: "waiting" });
+
+  // The next start switches its parts on and adds it.
+  await app.close();
+  mac.answerSwitches(200);
+  const again = await start();
+  t.after(() => again.close());
+  await until(() => said.includes("First run: the Assistant's computer is added."), "its add");
+  assert.deepEqual([mac.count("PUT /v1/setup/"), forms, added.length], [6, 1, 1]);
+  assert.deepEqual(kept(), {
+    switched: true,
+    made: true,
+    agent: "act_stand_in",
+    computer: "added",
+  });
 });
