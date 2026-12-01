@@ -205,9 +205,20 @@ test(
     assert.deepEqual(await motion(settings(page), "enter"), ["enter", "0.22s", 0.96]);
     assert.equal((await motion(overlay, "enter"))[1], "0.22s", "what is behind it fades as long");
     await opened(settings(page));
+    // The closing window is gone after 160 ms, so what it shows is kept as it starts to close.
+    const kept = await page.evaluateHandle(() => [] as unknown[]);
+    await settings(page).evaluate((e, kept) => {
+      e.addEventListener("animationstart", (start) => {
+        const style = getComputedStyle(e);
+        const scale = style.getPropertyValue("--tw-exit-scale").replace(/\s/g, "");
+        const percent = /^calc\((\d+)\*1%\)$/.exec(scale)?.[1];
+        const to = percent ? Number(percent) / 100 : Number(scale);
+        if (start.target === e) kept.push([style.animationName, style.animationDuration, to]);
+      });
+    }, kept);
     await page.keyboard.press("Escape");
-    const closing = page.locator('[data-slot="dialog-content"][data-state="closed"]');
-    assert.deepEqual(await motion(closing, "exit"), ["exit", "0.16s", 0.96]);
+    const closing = await page.waitForFunction((kept) => kept[0], kept);
+    assert.deepEqual(await closing.jsonValue(), ["exit", "0.16s", 0.96]);
     await settings(page).waitFor({ state: "detached" });
     await page.close();
 
