@@ -8,7 +8,6 @@ import {
   type agentProvider,
   type CapabilityPlugin,
   type ConnectionOrigin,
-  type ConnectionStatus,
   type Creatable,
   type FactRow,
   type FieldValues,
@@ -48,6 +47,7 @@ import {
   workedOut,
 } from "./form.js";
 import { CAPABILITY_EXPORT, chatSlot, type HubEnd, TOOLS_EXPORT, workSlot } from "./hub.js";
+import type { CapabilityEnd } from "./mounts.js";
 import {
   AGENTS_SLOT,
   AGENTS_UNIT,
@@ -171,6 +171,8 @@ export interface StackParts {
   hub: HubEnd;
   /** The agent end: the agent providers, and each agent's provider given its list. */
   agentEnd: AgentEnd;
+  /** The capability end: the unit providers, what they offer, and how a unit's instance stands. */
+  capabilityEnd: CapabilityEnd;
   records: TheRecords;
   save(): void;
   library: Skills;
@@ -178,7 +180,6 @@ export interface StackParts {
   log: Log;
   /** Shipped with the app; one the person saves under the same id is the one used. */
   shipped: TheTemplate[];
-  unitProviders(): Provided<Units>[];
   recordOf(agent: string): TheAgent;
   fromEach<T, R>(list: T[], read: (one: T) => Promise<R>): Promise<R[]>;
 }
@@ -241,7 +242,8 @@ export const slotFieldOf = ({ needs, gives, form }: TheUnit) => {
 };
 
 export function createStacks(parts: StackParts) {
-  const { self, hub, agentEnd, records, save, library, creating, log, recordOf } = parts;
+  const { self, hub, agentEnd, capabilityEnd, records, save, library, creating, log, recordOf } =
+    parts;
   const { changed, baseOf, baseProviderNamed } = agentEnd;
 
   const queues = new Map<string, Promise<void>>();
@@ -402,12 +404,7 @@ export function createStacks(parts: StackParts) {
   const catalog = async (): Promise<Offer[]> => {
     const [providerName, others] = await Promise.all([
       hub.nameOf(self),
-      parts.fromEach(parts.unitProviders(), async ({ actor, call }) => {
-        const name = await hub.nameOf(actor);
-        return (await call.units({})).units.map(
-          (unit): Offer => ({ unit, provider: actor, providerName: name, call }),
-        );
-      }),
+      capabilityEnd.unitsOffered(),
     ]);
     const offers = others.flat();
     const kinds = offers.map((offer) => offer.unit).filter((unit) => slotFieldOf(unit));
@@ -1251,7 +1248,7 @@ export function createStacks(parts: StackParts) {
       return;
     }
     const built = record.capabilities.filter((one) => one.from === unit.instance);
-    const provider = parts.unitProviders().find((one) => one.actor === unit.provider);
+    const provider = capabilityEnd.unitProviders().find((one) => one.actor === unit.provider);
     let removed = false;
     try {
       if (provider) {
@@ -1459,20 +1456,6 @@ export function createStacks(parts: StackParts) {
     }
   };
 
-  /** Which unit made a connection, if one did. */
-  const unitMaking = (connection: string) => {
-    for (const record of Object.values(records.agents))
-      for (const unit of record.units)
-        if (unit.connections.some((one) => one.connection === connection)) return unit;
-    return undefined;
-  };
-  const statusOf = async (unit: Pick<TheUnitRecord, "provider" | "providerInstance">) =>
-    unit.provider === self
-      ? { state: "connected" as const, detail: undefined, connections: [] }
-      : parts
-          .unitProviders()
-          .find((one) => one.actor === unit.provider)
-          ?.call.status({ instance: unit.providerInstance });
   const DOWN = { state: "down" as const, detail: "Its provider can't be reached." };
 
   /**
@@ -1489,7 +1472,7 @@ export function createStacks(parts: StackParts) {
   ) => {
     const said = createHash("sha256").update(JSON.stringify(now)).digest("hex");
     if (weighed.get(unit.instance) === said || queues.has(agent)) return;
-    const provider = parts.unitProviders().find((one) => one.actor === unit.provider);
+    const provider = capabilityEnd.unitProviders().find((one) => one.actor === unit.provider);
     const declared =
       provider && (await provider.call.units({})).units.find((one) => one.id === unit.unit);
     if (!declared || queues.has(agent)) return;
@@ -1591,28 +1574,8 @@ export function createStacks(parts: StackParts) {
     holdOwns,
     reachAgents,
     refreshSkills,
-    unitMaking,
     catalog,
     allTemplates: templates,
-    /** How one connection a unit made stands, as its unit says. */
-    async connectionStatus(
-      unit: Pick<TheUnitRecord, "provider" | "providerInstance">,
-      connection: string,
-    ): Promise<z.infer<typeof ConnectionStatus>> {
-      if (unit.provider === self) return { state: "connected", tools: [] };
-      try {
-        const found = (await statusOf(unit))?.connections.find(
-          (one) => one.connection === connection,
-        );
-        if (found) {
-          const { connection: _, ...status } = found;
-          return status;
-        }
-      } catch (error) {
-        log.warn(`A unit's status: ${messageOf(error)}`);
-      }
-      return { ...DOWN, tools: [] };
-    },
 
     /**
      * The agent's stack, top to bottom, as providers made it, and which unit gave each skill and
@@ -1632,7 +1595,7 @@ export function createStacks(parts: StackParts) {
             surfaces?: z.infer<typeof LiveSurface>[];
           } = DOWN;
           try {
-            const answer = await statusOf(unit);
+            const answer = await capabilityEnd.statusOf(unit);
             if (answer && "now" in answer && answer.now)
               await keepNow(agent, unit, answer.now).catch((error) => {
                 weighed.delete(unit.instance);

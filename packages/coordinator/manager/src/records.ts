@@ -358,6 +358,13 @@ export function createRecords(dir: string, log: Log) {
     delete records.connections[connection];
     delete records.instances[connection];
   };
+  /** Which unit made a connection, if one did. */
+  const unitMaking = (connection: string) => {
+    for (const record of Object.values(records.agents))
+      for (const unit of record.units)
+        if (unit.connections.some((one) => one.connection === connection)) return unit;
+    return undefined;
+  };
   return {
     records,
     save,
@@ -369,5 +376,6 @@ export function createRecords(dir: string, log: Log) {
     originOf,
     instanceOf,
     forget,
+    unitMaking,
   };
 }

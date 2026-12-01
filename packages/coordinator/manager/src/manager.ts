@@ -5,8 +5,6 @@ import {
   agents,
   agents2,
   type ConnectionOrigin,
-  type ConnectionStatus,
-  capabilityProvider,
   connections,
   type FieldValues,
   type HeldCapability,
@@ -18,16 +16,8 @@ import {
   type Template2,
   tools,
   type Unit,
-  unitProvider,
 } from "@agentorg/interfaces";
-import {
-  describeInterface,
-  type Interface,
-  type Log,
-  NotConnected,
-  Refused,
-  type Slot,
-} from "@agentorg/sdk";
+import { describeInterface, type Interface, type Log, NotConnected, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import type { z } from "zod";
 import { createActivity } from "./activity.js";
@@ -44,16 +34,12 @@ import {
   CONTROL_ROOT,
   createRecords,
   holdsControl,
-  type Offered,
 } from "./records.js";
 import { fitted, SKILL_TOOL, skillAsked } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
 import { createStacks, slotFieldOf } from "./stack.js";
 
 type Origin = z.infer<typeof ConnectionOrigin>;
-type Units = Slot<typeof unitProvider>["call"];
-type Capabilities = Slot<typeof capabilityProvider>["call"];
-type Status = z.infer<typeof ConnectionStatus>;
 
 const ACTIVITY = "activity.jsonl";
 /** Who a control call is made as, when it isn't on an agent's own behalf. */
@@ -168,6 +154,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
     originOf,
     instanceOf,
     forget,
+    unitMaking,
   } = createRecords(dir, log);
   const library = createSkills(join(dir, "skills"));
   const activity = createActivity(join(dir, ACTIVITY));
@@ -209,6 +196,47 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           .filter(({ described }) => described.id === id && described.hash === hash)
           .map(({ provider, call }) => ({ actor: provider.actor, call: call as unknown as T }));
       };
+      /** What every one of these answers; one that doesn't is logged and left out. */
+      const fromEach = async <T, R>(list: T[], read: (one: T) => Promise<R>) =>
+        (await Promise.allSettled(list.map(read))).flatMap((result) => {
+          if (result.status === "fulfilled") return [result.value];
+          log.warn(`A provider didn't answer: ${messageOf(result.reason)}`);
+          return [];
+        });
+      const capabilityEnd = createMounts({
+        self: options.actorId,
+        exposed,
+        hub: hubEnd,
+        records,
+        save,
+        log,
+        recordOf,
+        instanceOf,
+        unitMaking,
+        fromEach,
+        serial: (agent, work) => stacks.serial(agent, work),
+        // The agent end is made next: read as each is called.
+        changed: (agent) => agentEnd.changed(agent),
+        give: (agent) => agentEnd.give(agent),
+        wire: (agent, record, root, made, skillOf) =>
+          stacks.wireMade(agent, record, root, made, skillOf),
+        unwire: (agent, record, root) => stacks.unwireMade(agent, record, root),
+        unreachControl: async (agent) => {
+          await hubEnd.unreachControl(agent);
+          await hubEnd.unreachAgents(agent);
+        },
+        settleControl: (record, given, by) => stacks.settleControl(record, given as never, by),
+        wireControl: (agent, record) => stacks.wireControl(agent, record),
+        nameOf: hubEnd.nameOf,
+      });
+      const {
+        unitProviders,
+        capabilityProviders,
+        offered,
+        readOffers,
+        removeConnection,
+        connectionStatus,
+      } = capabilityEnd;
       const agentEnd = createAgentEnd({
         self: options.actorId,
         exposed,
@@ -219,9 +247,8 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         recordOf,
         settingsOf,
         log,
-        // Until what is on offer has its own end: read as each is called.
-        onOffer: () => onOffer,
-        offersRead: () => readingOffers,
+        onOffer: capabilityEnd.onOffer,
+        offersRead: capabilityEnd.offersRead,
       });
       const {
         agentProviders,
@@ -235,20 +262,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         stop: stopAgent,
         removeAgent,
       } = agentEnd;
-      const unitProviders = () => exposed<Units>(unitProvider);
-      const capabilityProviders = () => exposed<Capabilities>(capabilityProvider);
       const named = <T extends { actor: string }>(list: T[], actor: string, what: string) => {
         const found = list.find((one) => one.actor === actor);
         if (!found) throw new Refused("unknown", `${actor} isn't a connected ${what}.`);
         return found;
       };
-      /** What every one of these answers; one that doesn't is logged and left out. */
-      const fromEach = async <T, R>(list: T[], read: (one: T) => Promise<R>) =>
-        (await Promise.allSettled(list.map(read))).flatMap((result) => {
-          if (result.status === "fulfilled") return [result.value];
-          log.warn(`A provider didn't answer: ${messageOf(result.reason)}`);
-          return [];
-        });
 
       const parentOf = ({ parent }: z.infer<typeof AgentRecord>) =>
         parent
@@ -259,34 +277,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
               },
             }
           : {};
-      /** What the capability providers offer, as an agent holding control is told it: kept as read. */
-      let onOffer: Offered[] = [];
-      /** The read of it under way, if one is. */
-      let readingOffers: Promise<void> | undefined;
-      const connectionStatus = async (connection: string): Promise<Status> => {
-        const unit = stacks.unitMaking(connection);
-        if (unit) return stacks.connectionStatus(unit, connection);
-        const origin = records.connections[connection];
-        if (!origin) {
-          // Exposed by hand, so no provider is known: the Hub says whether it is there.
-          const { connected } = await hub.actors.get({ actorId: connection });
-          return { state: connected ? "connected" : "down", tools: [] };
-        }
-        return stacks.connectionStatus(
-          { provider: origin.provider, providerInstance: instanceOf(connection) },
-          connection,
-        );
-      };
-      /** Remove a connection through its provider; one that has lost it leaves only the Actor. */
-      const removeConnection = async (connection: string, provider: string) => {
-        const maker = unitProviders().find((one) => one.actor === provider);
-        try {
-          if (maker) return void (await maker.call.remove({ instance: instanceOf(connection) }));
-        } catch (error) {
-          if (!alreadyGone(error)) throw error;
-        }
-        await hub.actors.close({ actorId: connection });
-      };
       /** Delete a skill, and settle once each agent it was exposed to has been given that. */
       const dropSkill = (name: string) => {
         library.remove(name);
@@ -313,32 +303,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         log,
         shipped: options.templates ?? [],
         agentEnd,
-        unitProviders,
+        capabilityEnd,
         recordOf,
         fromEach,
       });
 
-      const mounts = createMounts({
-        self: options.actorId,
-        records,
-        save,
-        log,
-        recordOf,
-        serial: (agent, work) => stacks.serial(agent, work),
-        providers: capabilityProviders,
-        changed,
-        give,
-        wire: (agent, record, root, made, skillOf) =>
-          stacks.wireMade(agent, record, root, made, skillOf),
-        unwire: (agent, record, root) => stacks.unwireMade(agent, record, root),
-        unreachControl: async (agent) => {
-          await hubEnd.unreachControl(agent);
-          await hubEnd.unreachAgents(agent);
-        },
-        settleControl: (record, given, by) => stacks.settleControl(record, given as never, by),
-        wireControl: (agent, record) => stacks.wireControl(agent, record),
-        nameOf: hubEnd.nameOf,
-      });
       /**
        * Mount through `mount`, and once control is mounted, have the agent reach the agents its
        * arguments let it, as an AgentOrg control unit added does.
@@ -359,42 +328,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           await stacks.reachAgents((_, reaching) => reaching === agent);
         return made;
       };
-      /** What capability providers offer, each naming its provider: control's arguments are management's. */
-      const offered = async () =>
-        (
-          await fromEach(capabilityProviders(), async ({ actor, call }) =>
-            (await call.capabilities({})).capabilities.map((one) => ({ ...one, provider: actor })),
-          )
-        ).flat();
-      /**
-       * Read what is on offer again: as a provider comes or goes, and as management starts. When
-       * it changed, each agent holding control is given its list again, which tells it. One read
-       * at a time, and one more after it for whatever asked while it ran.
-       */
-      let readAgain = false;
-      const readOffers = () => {
-        readAgain = true;
-        readingOffers ??= (async () => {
-          while (readAgain) {
-            readAgain = false;
-            const now = (await offered()).map(({ id, title, description }) => ({
-              id,
-              title,
-              description,
-            }));
-            if (JSON.stringify(now) === JSON.stringify(onOffer)) continue;
-            onOffer = now;
-            for (const [agent, record] of Object.entries(records.agents))
-              if (holdsControl(record, options.actorId)) void give(agent);
-          }
-        })()
-          .catch((error) => log.warn(`Reading what is on offer: ${messageOf(error)}`))
-          .finally(() => {
-            readingOffers = undefined;
-            // Asked again as this one ended.
-            if (readAgain) readOffers();
-          });
-      };
       const withControl = async <T extends { id: string; arguments: unknown }>(all: T[]) => {
         const schema = all.some((one) => one.id === CONTROL_ROOT)
           ? await stacks.controlSchema()
@@ -408,7 +341,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       const removeWhole = (agent: string) =>
         stacks.serial(agent, async () => {
           const record = recordOf(agent);
-          await mounts.unmountAll(agent, record);
+          await capabilityEnd.unmountAll(agent, record);
           await stacks.removeAll(agent, record);
           for (const [connection, origin] of Object.entries(records.connections)) {
             if (origin.madeFor !== agent) continue;
@@ -812,7 +745,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
                 ...withInstance(instanceOfSlot(b.slot)),
               })),
             ),
-            mounts.outside(agent, record),
+            capabilityEnd.outside(agent, record),
           ]);
           return {
             agent,
@@ -832,7 +765,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
             mcp,
             units,
             capabilities,
-            mounted: mounts.tree(record, held, outside),
+            mounted: capabilityEnd.tree(record, held, outside),
             // Everything it is made of, as the agent says it, while it can be asked.
             ...(held ? { composition: held } : {}),
           };
@@ -878,8 +811,8 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         /** Units and connections go first: if one can't, the agent is still here to be tried again. */
         remove: ({ agent }) => removeWhole(agent),
         mount: (input, { caller }) =>
-          mountReaching(input.agent, input.capability, () => mounts.mount(input, caller)),
-        unmount: (input) => mounts.unmount(input),
+          mountReaching(input.agent, input.capability, () => capabilityEnd.mount(input, caller)),
+        unmount: (input) => capabilityEnd.unmount(input),
       });
 
       /**
@@ -1023,18 +956,20 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         },
         mount(input, { caller }) {
           if (input.provider !== options.actorId)
-            return mountReaching(input.agent, input.capability, () => mounts.mount(input, caller));
+            return mountReaching(input.agent, input.capability, () =>
+              capabilityEnd.mount(input, caller),
+            );
           const template = templateList().find((one) => one.id === input.capability);
           if (!template)
             throw new Refused("unknown", `Management offers no template ${input.capability}.`);
           return mountReaching(input.agent, input.capability, () =>
-            mounts.mountTemplate(
+            capabilityEnd.mountTemplate(
               { agent: input.agent, template, arguments: input.arguments },
               caller,
             ),
           );
         },
-        unmount: (input) => mounts.unmount(input),
+        unmount: (input) => capabilityEnd.unmount(input),
         templates: () => ({ templates: templateList() }),
         async saveTemplate(template) {
           // Never a secret: each it lists is looked up, to tell its secrets apart.
@@ -1209,7 +1144,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           const origin = originOf(connection);
           if (agentOf(caller) && origin.madeBy !== caller)
             throw new Refused("unknown", `You have no connection ${connection}.`);
-          if (stacks.unitMaking(connection))
+          if (unitMaking(connection))
             throw new Refused("state", "This connection came with a unit: remove the unit.");
           await removeConnection(connection, origin.provider);
           forget(connection);
