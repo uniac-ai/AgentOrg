@@ -231,7 +231,12 @@ async function releases(t: test.TestContext, files: Record<string, string>) {
   return {
     at,
     asked,
-    from: { tags: `${at}/dist-tags`, releases: `${at}/releases`, notes: `${at}/notes` },
+    from: {
+      tags: `${at}/dist-tags`,
+      releases: `${at}/releases`,
+      notes: `${at}/notes`,
+      client: "agentorg/0.0.40",
+    },
   };
 }
 

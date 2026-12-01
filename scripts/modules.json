@@ -16,15 +16,13 @@
       "packages/agent-provider/memory",
       "packages/agent-provider/summary"
     ],
+    "mac-install": ["packages/mac-install"],
     "all-in-one": [
       "packages/app/package.json",
       "packages/app/src/app.ts",
       "packages/app/src/cli.ts",
       "packages/app/src/programs.ts",
       "packages/app/src/index.ts",
-      "packages/app/src/installed.ts",
-      "packages/app/src/service.ts",
-      "packages/app/src/updates.ts",
       "packages/app/scripts/pack.js",
       "packages/app/test"
     ]
