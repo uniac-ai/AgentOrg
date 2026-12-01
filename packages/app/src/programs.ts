@@ -2,6 +2,7 @@
 // of its own that this process runs on its own channel, with its own private folder under the home.
 // Every step reads what is there before it acts, so each start converges on the same system.
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { startAgents } from "@agentorg/agent-provider";
@@ -96,6 +97,11 @@ const AGAIN_MOST_MS = 60_000;
 /** The parts of this machine the first Assistant uses, switched on in AgentOrg Mac once. */
 const FIRST_PARTS = ["terminal", "files", "screen"];
 /**
+ * Where AgentOrg Mac's service keeps its record on a Mac, under the person's home, as the computer
+ * connector finds it: its `server.json` names the service's process.
+ */
+const MAC_RECORD = ["Library", "Application Support", "AgentOrg", "computer"];
+/**
  * What the first Assistant's AgentOrg control unit lets it do: make and manage its own agents from
  * the Assistant template, on its own computer, with commands, and no browser of their own.
  */
@@ -181,10 +187,12 @@ export async function startPrograms(
    * waiting, at this start and the next ones, and once AgentOrg Mac answers, its parts are switched
    * on and the computer is added to that agent, unless it is gone or has a computer already. When
    * AgentOrg Mac answers but its computer can't be had or added then, the step is tried again while
-   * the app runs, each try waiting for AgentOrg Mac to answer again. A service the person runs is
-   * never one it is given. The file under `programs` says how far it got, so a try or a start that
-   * didn't finish goes on from there without switching anything again. A home that has agents gets
-   * none.
+   * the app runs, each try waiting for AgentOrg Mac to answer again. A try again asks it nothing
+   * more until another service answers, as when the person opens or updates the app, and switches
+   * no part: its parts are switched on once a start, and a switch that failed waits for the next.
+   * A service the person runs is never one it is given. The file under `programs` says how far it
+   * got, so a try or a start that didn't finish goes on from there without switching anything
+   * again. A home that has agents gets none.
    */
   const made = join(root, MADE_FILE);
   const keptNow = (): FirstMade => {
@@ -202,6 +210,30 @@ export async function startPrograms(
     renameSync(`${made}.tmp`, made);
   };
   const stopAssisting = new AbortController();
+  /** Where AgentOrg Mac's service's record is, where this machine has AgentOrg Mac. */
+  const macRecord =
+    options.computer?.macRecord === undefined
+      ? process.platform === "darwin"
+        ? join(homedir(), ...MAC_RECORD)
+        : undefined
+      : (options.computer.macRecord ?? undefined);
+  /**
+   * The process AgentOrg Mac's service runs as, as its record names it. A service says the version
+   * of the program it runs, so a new version is a new process too.
+   */
+  const servicePid = () => {
+    if (macRecord === undefined) return undefined;
+    try {
+      return (JSON.parse(readFileSync(join(macRecord, "server.json"), "utf8")) as { pid?: unknown })
+        .pid;
+    } catch {
+      return undefined;
+    }
+  };
+  /** The service, by its process, that the last refused try asked, this start. */
+  let refusedBy: { pid: unknown } | undefined;
+  /** Whether the parts were switched on this start: a switch that failed waits for the next. */
+  let switchTried = false;
   let said: string | undefined;
   /** A first run's line, said unless the app is closing, or it was the last one said. */
   const say = (line: string) => {
@@ -215,11 +247,23 @@ export async function startPrograms(
     if (!options.assistant) return;
     if (!agents || !computer || !management || !computerProvider) return;
     const provider = computerProvider;
+    /** Its parts switched on, once a start: false where they were tried already. */
     const switchOn = async () => {
+      if (switchTried) return false;
+      switchTried = true;
       for (const part of await provider.switchOn(FIRST_PARTS))
         log(
           `First run: this Mac's ${part} couldn't be switched on in AgentOrg; switch it on there.`,
         );
+      return true;
+    };
+    /**
+     * The service answering now, by its process; none where it is the one the last refused try
+     * asked.
+     */
+    const newAnswer = () => {
+      const by = { pid: servicePid() };
+      return refusedBy !== undefined && refusedBy.pid === by.pid ? undefined : by;
     };
     /** Why the screen can't be had now, as the computer unit's form says, if it can't. */
     const noScreen = async () => {
@@ -279,6 +323,9 @@ export async function startPrograms(
       // The app is closing, or this machine has no AgentOrg Mac now: it is looked for again at the
       // next start.
       if (!(await answers)) return;
+      // A try again asks nothing more of the service the last refused try asked.
+      const by = newAnswer();
+      if (!by) return true;
       const notAdded = async (why: string) => {
         mark({ made: true, agent, ...(switched ? { switched } : {}), computer: "not added" });
         say(`First run: the Assistant's computer isn't added: ${why}.`);
@@ -286,8 +333,7 @@ export async function startPrograms(
       try {
         const not = await notToAdd(agent);
         if (not) return await notAdded(not);
-        if (!switched) {
-          await switchOn();
+        if (!switched && (await switchOn())) {
           switched = true;
           mark({ made: true, agent, switched, computer: "waiting" });
         }
@@ -307,7 +353,7 @@ export async function startPrograms(
         const { units } = await call<{
           units: { unit: string; values: Record<string, unknown> }[];
         }>("agents", "get", { agent }).catch(() => ({ units: [] }));
-        mark({ made: true, agent, switched, computer: "added" });
+        mark({ made: true, agent, ...(switched ? { switched } : {}), computer: "added" });
         say("First run: the Assistant's computer is added.");
         if (without)
           say(`First run: the Assistant's computer is added without the screen: ${without}`);
@@ -316,6 +362,7 @@ export async function startPrograms(
             "First run: the Assistant's own agents keep the computer access its AgentOrg control was made with, none; to let them use its computer, take AgentOrg control off it and put it back.",
           );
       } catch (error) {
+        refusedBy = by;
         say(
           `First run: the Assistant's computer couldn't be added: ${error instanceof Error ? error.message : String(error)}`,
         );
@@ -334,7 +381,8 @@ export async function startPrograms(
     const someThere = async () =>
       (await call<{ agents: unknown[] }>("agents", "list")).agents.length > 0;
     const none = () => mark({ ...kept, made: false });
-    if (await someThere()) return none();
+    // A try again looks once another service answers, below.
+    if (first && (await someThere())) return none();
     // Waited for once: what is made without the computer is given it from the same wait. A try
     // again waits for it to answer.
     const answers = provider.macService(stopAssisting.signal);
@@ -347,6 +395,9 @@ export async function startPrograms(
     ]);
     given.abort();
     if (stopAssisting.signal.aborted) return;
+    // A try again asks nothing more of the service the last refused try asked.
+    const by = newAnswer();
+    if (!by) return true;
     // The person may have made one meanwhile.
     if (await someThere()) return none();
 
@@ -373,10 +424,7 @@ export async function startPrograms(
       return addLater(agent, kept.switched === true, answers);
     }
 
-    if (!kept.switched) {
-      await switchOn();
-      mark({ switched: true });
-    }
+    if (!kept.switched && (await switchOn())) mark({ switched: true });
     if (stopAssisting.signal.aborted) return;
     const without = await noScreen();
     const stack = stackOf([computerUnit(!without), ...rest()]);
@@ -388,6 +436,7 @@ export async function startPrograms(
     );
     const notHere = problems.find((one) => one.unit === 0)?.message;
     if (notHere) {
+      refusedBy = by;
       say(`First run: the Assistant isn't made yet: ${notHere}`);
       return true;
     }

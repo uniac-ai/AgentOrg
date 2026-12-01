@@ -767,14 +767,16 @@ test("a home an earlier release ran starts as a fresh one: its package Actors cl
   assert.equal(sha(), stored);
 });
 
-test("a first Assistant whose computer the check refuses is made once it passes, tried again while the app runs, and a try waiting ends at close", async (t) => {
-  const root = newFolder("agentorg-again-");
-  const home = newFolder("agentorg-programs-");
-  // AgentOrg Mac's service, stood in for: its record in the test's folder, naming a server here
-  // that answers each look and counts the parts it is asked to switch on.
-  let switchedOn = 0;
+/**
+ * AgentOrg Mac's service, stood in for: its record in `root`'s `mac`, naming a server here that
+ * counts what it is asked, by method and path. Each switch answers `switchStatus`.
+ */
+async function macStandIn(t: test.TestContext, root: string, switchStatus = 200) {
+  const asked = new Map<string, number>();
   const mac = createServer((request, response) => {
-    if (request.method === "PUT") switchedOn++;
+    const key = `${request.method} ${request.url}`;
+    asked.set(key, (asked.get(key) ?? 0) + 1);
+    if (request.method === "PUT") response.statusCode = switchStatus;
     response.setHeader("Content-Type", "application/json");
     response.end(JSON.stringify(request.url === "/v1/info" ? { made: [], version: "9.9.9" } : {}));
   });
@@ -786,77 +788,181 @@ test("a first Assistant whose computer the check refuses is made once it passes,
   const record = join(root, "mac");
   mkdirSync(record);
   const { port } = mac.address() as AddressInfo;
-  writeFileSync(
-    join(record, "server.json"),
-    JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid }),
-  );
+  /** Its record names the service's process as `pid`, one that runs. */
+  const runAs = (pid: number) =>
+    writeFileSync(
+      join(record, "server.json"),
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, pid }),
+    );
+  runAs(process.pid);
   writeFileSync(join(record, "control-token"), "stand-in");
+  /** How many requests it was asked whose method and path start so. */
+  const count = (start: string) =>
+    [...asked].reduce((sum, [key, times]) => sum + (key.startsWith(start) ? times : 0), 0);
+  return { record, runAs, count };
+}
+
+/** A start at `home` that makes the first Assistant, its calls answered by `stand` where it does. */
+const firstStart = async (
+  home: string,
+  root: string,
+  record: string,
+  log: (line: string) => void,
+  stand: (slot: string, method: string, input: unknown) => Promise<unknown> | undefined,
+) =>
+  startGateway({
+    home,
+    ...(await openHub({ home })),
+    defaultPort: 0,
+    version: "0.0.0-test",
+    startPrograms: (side, given) =>
+      startPrograms(
+        {
+          call: async (slot, method, input) =>
+            (await stand(slot, method, input)) ?? side.call(slot, method, input),
+        },
+        {
+          ...given,
+          log,
+          computer: {
+            path: "",
+            dataFolder: join(root, "unused"),
+            webUrl: "http://127.0.0.1:9/mcp",
+            agentsFolder: join(root, "Agents"),
+            macRecord: record,
+          },
+          assistant: true,
+        },
+      ),
+  });
+const NOT_OPEN = "The AgentOrg app isn't open on this Mac. Open it to use this computer.";
+
+test("a first Assistant whose computer the check refuses is made once another service answers, a try again asking only whether one does, and a try waiting ends at close", async (t) => {
+  const root = newFolder("agentorg-again-");
+  const home = newFolder("agentorg-programs-");
+  const mac = await macStandIn(t, root);
   // Management's check and create, stood in for: the check refuses the computer `refusing` times.
-  const NOT_OPEN = "The AgentOrg app isn't open on this Mac. Open it to use this computer.";
   let refusing = Number.POSITIVE_INFINITY;
   let checks = 0;
   const created: unknown[] = [];
   const said: string[] = [];
-  const start = async () =>
-    startGateway({
+  const start = () =>
+    firstStart(
       home,
-      ...(await openHub({ home })),
-      defaultPort: 0,
-      version: "0.0.0-test",
-      startPrograms: (side, given) =>
-        startPrograms(
-          {
-            async call(slot, method, input) {
-              if (slot === "agents" && method === "check")
-                return { problems: ++checks <= refusing ? [{ unit: 0, message: NOT_OPEN }] : [] };
-              if (slot === "agents" && method === "create") {
-                created.push(input);
-                return { agent: "act_stand_in" };
-              }
-              return side.call(slot, method, input);
-            },
-          },
-          {
-            ...given,
-            log: (line) => said.push(line),
-            computer: {
-              path: "",
-              dataFolder: join(root, "unused"),
-              webUrl: "http://127.0.0.1:9/mcp",
-              agentsFolder: join(root, "Agents"),
-              macRecord: record,
-            },
-            assistant: true,
-          },
-        ),
-    });
+      root,
+      mac.record,
+      (line) => said.push(line),
+      (slot, method, input) => {
+        if (slot === "agents" && method === "check")
+          return Promise.resolve({
+            problems: ++checks <= refusing ? [{ unit: 0, message: NOT_OPEN }] : [],
+          });
+        if (slot === "agents" && method === "create") {
+          created.push(input);
+          return Promise.resolve({ agent: "act_stand_in" });
+        }
+        return undefined;
+      },
+    );
   const notYet = () =>
     said.filter((line) => line === `First run: the Assistant isn't made yet: ${NOT_OPEN}`).length;
 
-  // Refused at the first try and at the one a second later, which says nothing new.
+  // Refused at the first try. The one a second later asks only whether a service answers: the
+  // same one does, so it asks nothing more, and says nothing.
   const app = await start();
   t.after(() => app.close());
-  await until(() => checks === 2, "the first Assistant to be tried again");
+  await until(() => checks === 1, "the first try");
+  const [info, setup] = [mac.count("GET /v1/info"), mac.count("GET /v1/setup")];
+  await until(() => mac.count("GET /v1/info") > info, "a try again");
   await delay(100);
-  assert.equal(notYet(), 1);
+  assert.deepEqual([checks, mac.count("GET /v1/setup"), notYet()], [1, setup, 1]);
   // Closed while the next try waits: at once, with nothing more tried or said.
   const lines = said.length;
   const closing = Date.now();
   await app.close();
   assert.ok(Date.now() - closing < 1_500, `closed in ${Date.now() - closing} ms`);
-  assert.equal(checks, 2);
+  assert.equal(checks, 1);
   assert.equal(said.length, lines);
 
-  // The next start: refused once, then made by the try after it, its parts not switched on again.
-  refusing = 3;
+  // The next start: refused at its first try; once another service answers, the try after it
+  // makes it, its parts not switched on again.
+  refusing = 2;
   const again = await start();
   t.after(() => again.close());
+  await until(() => checks === 2, "the next start's first try");
+  mac.runAs(process.ppid);
   await until(() => created.length === 1, "the first Assistant to be made");
-  assert.equal(checks, 4);
+  assert.equal(checks, 3);
   assert.equal(notYet(), 2);
-  assert.equal(switchedOn, 3);
+  assert.equal(mac.count("PUT /v1/setup/"), 3);
   const { at: _, ...kept } = JSON.parse(
     readFileSync(join(home, "programs", "assistant.json"), "utf8"),
   );
   assert.deepEqual(kept, { switched: true, made: true, agent: "act_stand_in" });
+});
+
+test("a first Assistant's computer whose switch fails isn't switched again while the app runs, and is added once another service answers, a try again asking only whether one does", async (t) => {
+  const root = newFolder("agentorg-switch-");
+  const home = newFolder("agentorg-programs-");
+  // Each switch is refused, which the connector answers as a part not switched on.
+  const mac = await macStandIn(t, root, 500);
+  // Made without its computer at a start before, waiting for AgentOrg Mac.
+  mkdirSync(join(home, "programs"), { recursive: true });
+  writeFileSync(
+    join(home, "programs", "assistant.json"),
+    JSON.stringify({ made: true, agent: "act_stand_in", computer: "waiting" }),
+  );
+  // Management's calls on the agent, stood in for, and the computer unit's form counted.
+  let forms = 0;
+  const added: unknown[] = [];
+  const said: string[] = [];
+  const app = await firstStart(
+    home,
+    root,
+    mac.record,
+    (line) => {
+      // The switch fails: saying a part wasn't switched on throws.
+      if (line.includes("couldn't be switched on")) throw new Error("The switch failed.");
+      said.push(line);
+    },
+    (slot, method, input) => {
+      if (slot !== "agents") return undefined;
+      if (method === "list") return Promise.resolve({ agents: [{ agent: "act_stand_in" }] });
+      if (method === "get") return Promise.resolve({ units: [] });
+      if (method === "units") forms++;
+      if (method === "addUnit") {
+        added.push(input);
+        return Promise.resolve({});
+      }
+      return undefined;
+    },
+  );
+  t.after(() => app.close());
+
+  // The first try switches each part once, and fails.
+  await until(
+    () => said.some((line) => line.startsWith("First run: the Assistant's computer couldn't")),
+    "the first try",
+  );
+  assert.equal(mac.count("PUT /v1/setup/"), 3);
+  // The one a second later asks only whether a service answers: the same one does, so it asks
+  // nothing more.
+  const [info, setup] = [mac.count("GET /v1/info"), mac.count("GET /v1/setup")];
+  await until(() => mac.count("GET /v1/info") > info, "a try again");
+  await delay(100);
+  assert.deepEqual([mac.count("GET /v1/setup"), mac.count("PUT /v1/setup/"), forms], [setup, 3, 0]);
+  // Another answers: the next try reads the form and adds the computer, switching nothing.
+  mac.runAs(process.ppid);
+  await until(
+    () => added.length === 1 || mac.count("PUT /v1/setup/") > 3,
+    "the computer to be added",
+  );
+  assert.equal(mac.count("PUT /v1/setup/"), 3);
+  assert.equal(forms, 1);
+  assert.ok(mac.count("GET /v1/setup") > setup);
+  await until(() => said.includes("First run: the Assistant's computer is added."), "its line");
+  const { at: _, ...kept } = JSON.parse(
+    readFileSync(join(home, "programs", "assistant.json"), "utf8"),
+  );
+  assert.deepEqual(kept, { made: true, agent: "act_stand_in", computer: "added" });
 });
