@@ -28,7 +28,7 @@ import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { McpServer, WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { Connection, type Timing } from "../src/connection.ts";
+import { Connection, type Timing } from "../src/connections.ts";
 import { startMcpProvider } from "../src/index.ts";
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "server.js");

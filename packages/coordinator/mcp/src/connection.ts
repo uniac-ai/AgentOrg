@@ -1,13 +1,5 @@
-import {
-  type ConnectionState,
-  PICTURE_MAX,
-  PICTURES_MAX,
-  Picture,
-  type ToolEntry,
-  tools,
-} from "@agentorg/interfaces";
+import { PICTURE_MAX, PICTURES_MAX, Picture, type ToolEntry } from "@agentorg/interfaces";
 import { type Log, Refused } from "@agentorg/sdk";
-import { connect, type Client as HubClient } from "@agentorg/sdk/client";
 import {
   Client,
   ProtocolError,
@@ -28,7 +20,8 @@ export interface Groups {
   meta: string;
   stop: string;
 }
-type State = z.infer<typeof ConnectionState>;
+/** `connecting` before its first success, `connected`, or `down` and being tried again. */
+type State = "connecting" | "connected" | "down";
 type Result = Awaited<ReturnType<Client["callTool"]>>;
 
 /** How often a connection asks its server whether it is there, and how long it waits. */
@@ -189,22 +182,22 @@ function transportOf(spec: Spec, secrets: Secrets, log: Log) {
   return transport;
 }
 
-/**
- * One connection to one MCP server, and its Actor. The Actor stays on the Hub while the server
- * comes and goes: the connection is kept up, tried again after a backoff when it ends, and says
- * `changed` whenever the tools it can offer change, that being up or down too.
- */
+/** How often a connection asks its server whether it is there, and the first wait before a retry. */
 export interface Timing {
   pingEveryMs?: number;
   firstDelayMs?: number;
 }
 
-export class Connection {
+/**
+ * One connection to one MCP server, the module's centre. It is kept up while the server comes and
+ * goes: tried again after a backoff when it ends, and telling its `onChanged` listeners whenever
+ * the tools it can offer change, that being up or down too.
+ */
+export class ServerConnection {
   #state: State = "connecting";
   #detail: string | undefined;
   #tools: Tool[] = [];
   #mcp: Client | undefined;
-  #hub: HubClient<Record<never, never>, { tools: typeof tools }> | undefined;
   #ended = false;
   #wake: (() => void) | undefined;
   /** Whether the server answered the last try in its own words, as a refusal does. */
@@ -266,25 +259,6 @@ export class Connection {
     };
   }
 
-  /** Join the Hub as the connection's Actor, offering its tools. */
-  async join(hub: { hubUrl: string; actorId: string; credential: string }) {
-    this.#hub = await connect({
-      ...hub,
-      exports: { tools },
-      log: this.#log,
-      start: (ctx) => {
-        ctx.exports.tools.implement({
-          list: () => {
-            this.#requireUp();
-            return { tools: this.#tools };
-          },
-          call: ({ name, arguments: args, group }) => this.#call(name, args, group),
-          stop: ({ group }) => this.#stop(group),
-        });
-      },
-    });
-  }
-
   /** Keep the server connected, from now until the connection ends. */
   run() {
     this.#running = this.#keepUp();
@@ -326,14 +300,34 @@ export class Connection {
     return this.#state === "down" && !this.#answered;
   }
 
-  /** End it: the server is let go and the Actor leaves the Hub. */
+  /** End it: the server is let go, and it is tried no more. */
   async end() {
     this.#ended = true;
     this.#wake?.();
     this.#lose?.();
     await this.#mcp?.close().catch(() => {});
     await this.#running;
-    this.#hub?.close();
+  }
+
+  /** Its log, which never says what is secret. */
+  protected get log(): Log {
+    return this.#log;
+  }
+
+  /** The tools it offers now; refused `not_connected` while its server isn't. */
+  protected listTools(): Tool[] {
+    this.#requireUp();
+    return this.#tools;
+  }
+
+  /** Run one of its tools, as `tools@1` answers a call. */
+  protected callTool(name: string, args: Record<string, unknown>, group?: string) {
+    return this.#call(name, args, group);
+  }
+
+  /** Ask its server to end what calls made under `group` left running. */
+  protected stopGroup(group: string) {
+    return this.#stop(group);
   }
 
   #requireUp() {
@@ -430,8 +424,17 @@ export class Connection {
     this.#onState = listener;
   }
 
+  readonly #onChanged: (() => void)[] = [];
+  /**
+   * Tell `listener` each time the tools it can offer change: the server's list changed, or it came
+   * up or went down. Each listener is kept.
+   */
+  protected onChanged(listener: () => void) {
+    this.#onChanged.push(listener);
+  }
+
   #changed() {
-    this.#hub?.exports.tools.emit("changed", {});
+    for (const listener of this.#onChanged) listener();
   }
 
   async #keepUp() {

@@ -1,4 +1,3 @@
-import type { Unit } from "@agentorg/interfaces";
 import { z } from "zod";
 
 const SecretValue = z.string().min(1).max(16_384);
@@ -45,75 +44,7 @@ export const KINDS = [
 ] as const;
 
 /** The secret holding a command's environment as lines; named so that no variable is called it. */
-const LINES = "agentorgEnvironmentLines";
-const NAME = {
-  id: "slot",
-  type: "text",
-  value: "string",
-  title: "Name",
-  description: "What the agent knows this connection as.",
-  required: true,
-} as const;
-const GIVES = { slots: [{ field: "slot" }], skills: [], results: [] };
-
-/** Each kind as a unit: it gives one connection, under the name it is filled in with. */
-export const UNITS = [
-  {
-    id: "url",
-    title: "A server at an address",
-    description: "Connects to an MCP server over HTTP.",
-    form: [
-      {
-        id: "url",
-        authority: "contacts",
-        type: "text",
-        value: "string",
-        title: "Address",
-        description: "It is shown and kept as written: a token goes in Token.",
-        required: true,
-      },
-      { id: "token", type: "secret", value: "secret", title: "Token" },
-      {
-        id: "public",
-        type: "toggle",
-        value: "boolean",
-        title: "Public addresses only",
-        description:
-          "It reaches only https servers on the public internet, never this machine or its network, and follows no redirect.",
-      },
-      NAME,
-    ],
-    needs: [],
-    gives: GIVES,
-  },
-  {
-    id: "command",
-    title: "A local server this machine starts",
-    description: "Starts an MCP server with this app's rights.",
-    form: [
-      {
-        id: "command",
-        authority: "runs",
-        type: "text",
-        value: "string",
-        title: "Command",
-        required: true,
-      },
-      { id: "args", authority: "runs", type: "lines", value: "strings", title: "Arguments" },
-      { id: "cwd", authority: "runs", type: "directory", value: "string", title: "Working folder" },
-      {
-        id: LINES,
-        type: "environment",
-        value: "secret",
-        title: "Secrets",
-        description: "One NAME=value per line: each is an environment variable of the server.",
-      },
-      NAME,
-    ],
-    needs: [],
-    gives: GIVES,
-  },
-] satisfies z.input<typeof Unit>[];
+export const LINES = "agentorgEnvironmentLines";
 
 /**
  * What a unit's secrets mean to a connection: the lines are environment variables by name.
@@ -174,50 +105,4 @@ export function targetOf(spec: Spec): string {
   }
   const line = [spec.command, ...(spec.args ?? [])].join(" ");
   return (spec.cwd ? `${line} (in ${spec.cwd})` : line).slice(0, 4096);
-}
-
-/** A command's secret lines, as a capability's argument: the environment, one NAME=value a line. */
-const ENVIRONMENT = "environment";
-
-/**
- * Each kind as a capability, by its unit's id: its form as the JSON Schema of its arguments, the
- * token and the environment marked secret, and the name the agent knows it by. An agent may hold
- * any number, one for each server. Its description is fixed.
- */
-export const CAPABILITIES = UNITS.map((unit) => {
-  const properties: Record<string, z.core.util.JSONType> = {};
-  const required: string[] = [];
-  for (const field of unit.form) {
-    const id = field.id === LINES ? ENVIRONMENT : field.id;
-    const description = "description" in field ? field.description : undefined;
-    properties[id] = {
-      type: field.value === "boolean" ? "boolean" : field.value === "strings" ? "array" : "string",
-      title: field.title,
-      ...(description ? { description } : {}),
-      ...(field.value === "strings" ? { items: { type: "string" } } : {}),
-      ...(field.value === "secret" ? { secret: true } : {}),
-    } as z.core.util.JSONType;
-    if ("required" in field && field.required) required.push(id);
-  }
-  return {
-    id: unit.id,
-    title: unit.title,
-    description: unit.description,
-    arguments: { type: "object" as const, properties, required, additionalProperties: false },
-    many: true as const,
-  };
-});
-
-/**
- * A capability's arguments as its unit's values and secrets: the name the agent knows it by, its
- * connection's parameters, and its secrets by name. Unknown arguments are left for the kind's own
- * check to refuse.
- */
-export function fromArguments(kind: string, given: Record<string, unknown>) {
-  const { slot, token, [ENVIRONMENT]: environment, ...params } = given;
-  const secrets: Secrets = {};
-  if (typeof token === "string" && token) secrets.token = token;
-  if (kind === "command" && typeof environment === "string") secrets[LINES] = environment;
-  else if (environment !== undefined) params[ENVIRONMENT] = environment;
-  return { slot, params, secrets };
 }
