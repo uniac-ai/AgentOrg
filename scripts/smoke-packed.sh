@@ -691,6 +691,20 @@ done
 [ -s "$computerdata/server.json" ] || { echo "AgentComputer didn't start" >&2; cat "$work/service.log" >&2; exit 1; }
 export AGENTCOMPUTER_DATA="$computerdata"
 head -1 "$work/service.log"
+# The image the service makes its computers from, pulled once here as its own Docker calls would:
+# else the first home below to make a computer waits on fetching it inside its create, whose
+# timeout is the published version's own. Its name is the service's default: the name the
+# installed program holds, at the program's own version.
+imagename="$(node -e '
+  const named = [...require("fs").readFileSync(process.argv[1], "utf8").matchAll(/\bIMAGE = "([^"]+)"/g)];
+  if (named.length === 1) console.log(named[0][1]);
+' "$service")"
+[ -n "$imagename" ] || { echo "AgentComputer's program names no image of its computers" >&2; exit 1; }
+image="$imagename:$(node "$service" --version)"
+pulling=$SECONDS
+HOME="$work/account" docker pull --quiet "$image" >/dev/null ||
+  { echo "Docker didn't pull $image, the image AgentComputer makes its computers from" >&2; exit 1; }
+echo "Pulled $image in $((SECONDS - pulling)) s"
 
 # 0.0.7, 0.0.8 and 0.0.9 take the same commands to make an agent, two chats and a connection
 # exposed to the agent, and the same is
