@@ -1,17 +1,9 @@
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Hub, listen } from "@agentorg/hub";
+import type { Hub } from "@agentorg/hub";
 import {
   accountLogin,
   agents,
@@ -21,11 +13,10 @@ import {
   hubBindings,
   hubExports,
   hubGrants,
-  llmSession,
   PERSON,
   skills,
 } from "@agentorg/interfaces";
-import { describeInterface, Refused } from "@agentorg/sdk";
+import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { WebSocketServer } from "ws";
 import { MAX_MESSAGE, type PersonSide, serveSocket } from "./api.js";
@@ -92,11 +83,6 @@ const HELLO_TIMEOUT_MS = 10_000;
 /** The close code for a socket with no live session: the tab signs in again. */
 const SIGN_IN_AGAIN = 4401;
 
-/** A model's reply can take minutes; every other interface keeps the Hub's own limit. */
-export const HUB_OPTIONS = {
-  answerTimeoutsMs: { [describeInterface(llmSession).id]: 10 * 60_000 },
-};
-
 /** A route another part of the app adds, such as the model Actor's sign-in callback (step 5). */
 export type Route = (request: IncomingMessage, response: ServerResponse, url: URL) => void;
 
@@ -108,6 +94,12 @@ export interface Started {
 export interface GatewayOptions<P extends Started> {
   /** The Hub home. */
   home: string;
+  /** The Hub, open in the home: the gateway closes it when it stops. */
+  hub: Hub;
+  /** Where external Actors reach the Hub. */
+  hubUrl: string;
+  /** Stop listening at `hubUrl`: the gateway does when it stops, before it closes the Hub. */
+  closeListener: () => Promise<void>;
   /**
    * The gateway's port on 127.0.0.1; by default the kept sessions' if it can, else
    * `DEFAULT_PORT`, else any free one.
@@ -119,8 +111,6 @@ export interface GatewayOptions<P extends Started> {
   frontend?: string;
   /** This core's version, which its own frontend has too: the release it comes in. */
   version: string;
-  /** Close the Actors an earlier release left running in the home: before the Hub opens. */
-  closePackageActors: (home: string) => void;
   /**
    * The first run, at each start, beside serving: on the person's side, with the home, the Hub's
    * address and the app's log.
@@ -181,24 +171,16 @@ function writePrivate(file: string, text: string) {
  * The app: a Hub in this process, and the person's gateway, its single running instance. The
  * gateway holds the person's one channel to the Hub. Browser tabs and the CLI are the person's UIs,
  * not channels: they reach the gateway at `/api`, and their calls run through the person's slots,
- * and the person's notes are the app's own file. What it starts beside serving, and the frontend's
- * folder, are handed in.
+ * and the person's notes are the app's own file. The Hub, what it starts beside serving, and the
+ * frontend's folder are handed in.
  */
 export async function startGateway<P extends Started>(
   options: GatewayOptions<P>,
 ): Promise<Gateway<P>> {
-  const { closePackageActors, startPrograms } = options;
-  // Before anything is opened: a frontend that won't do refuses the start.
+  const { hub, hubUrl, closeListener, startPrograms } = options;
+  // A frontend that won't do refuses the start.
   const frontend = frontendOf(options.frontend, options.version);
   const home = resolve(options.home);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  closePackageActors(home);
-  const hub = Hub.open(home, HUB_OPTIONS);
-  const listener = await listen(hub, {}).catch((error) => {
-    hub.close();
-    throw error;
-  });
-  writePrivate(join(home, "url"), `${listener.url}\n`);
 
   // A tab signed in before the app last stopped is still signed in, if the app is at the address
   // it was then: what is kept is each session's hash, in a file only its owner reads. At another
@@ -228,12 +210,12 @@ export async function startGateway<P extends Started>(
   /** The app's own notes: what the shell remembers. */
   const notes = new Notes(join(home, "app-notes.json"));
   const person = await connect({
-    hubUrl: listener.url,
+    hubUrl,
     actorId: PERSON,
     credential,
     slots: SLOTS,
   }).catch((error) => {
-    void listener.close();
+    void closeListener();
     hub.close();
     throw error;
   });
@@ -272,7 +254,7 @@ export async function startGateway<P extends Started>(
   // needn't wait. What it can't do is logged and tried at the next start.
   const ran = startPrograms(personSide, {
     home,
-    hubUrl: listener.url,
+    hubUrl,
     log,
   }).catch((error: unknown) => {
     log(`First run didn't work: ${error instanceof Error ? error.message : String(error)}`);
@@ -446,7 +428,7 @@ export async function startGateway<P extends Started>(
     : listenOn(options.port)
   ).catch(async (error) => {
     person.close();
-    await listener.close();
+    await closeListener();
     hub.close();
     throw error;
   });
@@ -479,7 +461,7 @@ export async function startGateway<P extends Started>(
       const programs = await ran;
       const ours = (file: string, text: string) => {
         if (file === "cli-token") return text.trim() === signIn.cliToken;
-        if (file === "url") return text.trim() === listener.url;
+        if (file === "url") return text.trim() === hubUrl;
         try {
           return (JSON.parse(text) as { pid?: unknown }).pid === process.pid;
         } catch {
@@ -505,7 +487,7 @@ export async function startGateway<P extends Started>(
       await programs?.close();
       person.close();
       await person.closed;
-      await listener.close();
+      await closeListener();
       hub.close();
       stopped();
     })();
@@ -514,7 +496,7 @@ export async function startGateway<P extends Started>(
   return {
     url: origin,
     frontend,
-    hubUrl: listener.url,
+    hubUrl,
     hub,
     firstRun: ran,
     signInUrl: () => `${origin}/signin#${signIn.code()}`,

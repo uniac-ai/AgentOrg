@@ -1,17 +1,15 @@
 // The app's programs: ChatGPT, the agent provider, the MCP provider, the computer connector and management, each an Actor
 // of its own that this process runs on its own channel, with its own private folder under the home.
 // Every step reads what is there before it acts, so each start converges on the same system.
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { startComputerProvider } from "@agentorg/computer-sdk/connector";
+import { hubBinding, programKit, startManagement, startMcp } from "@agentorg/coordinator";
 import type { PersonCalls } from "@agentorg/gateway";
-import { HubState } from "@agentorg/hub";
-import { type CapabilityDefinition, PERSON } from "@agentorg/interfaces";
-import { type ManagerOptions, startManager } from "@agentorg/manager";
-import { startMcpProvider } from "@agentorg/mcp";
+import type { CapabilityDefinition } from "@agentorg/interfaces";
+import type { ManagerOptions } from "@agentorg/manager";
 import { memory } from "@agentorg/memory";
-import type { Log } from "@agentorg/sdk";
 import type { AgentPlugin } from "assistant/plugins";
 import { startAgentProvider } from "assistant/provider";
 import { startChatGPT } from "chatgpt";
@@ -84,22 +82,6 @@ export interface Programs {
   close(): Promise<void>;
 }
 
-/**
- * Close every Actor that runs a package, as an earlier release's do: the programs replace them.
- * Before the Hub opens. Each stays listed as closed; the files it left in the home stay too, unread.
- */
-export function closePackageActors(home: string) {
-  if (!existsSync(join(home, "hub.db"))) return;
-  const state = HubState.open(home);
-  try {
-    for (const { actorId, package: from, state: now } of state.actors())
-      if (now !== "closed" && from !== "external" && from !== "builtin")
-        state.closeActor(PERSON, actorId);
-  } finally {
-    state.close();
-  }
-}
-
 /** The bundled Assistant: the base, the computer the person has, the web, and memory. */
 const ASSISTANT_TEMPLATE: NonNullable<ManagerOptions["templates"]>[number] = {
   id: "assistant",
@@ -161,15 +143,6 @@ const ASSISTANT: NonNullable<ManagerOptions["capabilityTemplates"]>[number] = {
   ],
 };
 
-/** The Hub's exports each program holds. */
-const hubBinding = (name: string) => ({ slot: name, provider: "hub", export: name });
-interface Identity {
-  actorId: string;
-  credential: string;
-}
-type Actor = { actorId: string; state: string };
-type Binding = { consumer: string; slot: string };
-
 /**
  * Make what is missing and start each program. A program whose Actor exists keeps it and its
  * credential. A step that fails is logged, the programs that don't need it still start, and the
@@ -184,59 +157,9 @@ export async function startPrograms(
   const root = join(options.home, "programs");
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
-  const call = <T>(slot: string, method: string, input: unknown = {}) =>
-    person.call(slot, method, input) as Promise<T>;
-  const programLog: Log = {
-    info() {},
-    warn() {},
-    error: (message) => log(message),
-  };
-  const dirOf = (name: string) => join(root, name);
-  const identityFile = (name: string) => join(root, `${name}.identity`);
-
-  /** The program's Actor: the one kept for it unless that is closed, or a new one. */
-  const identity = async (
-    name: string,
-    title: string,
-    bindings: { slot: string; provider: string; export: string }[],
-  ): Promise<Identity> => {
-    let kept: Identity | undefined;
-    try {
-      kept = JSON.parse(readFileSync(identityFile(name), "utf8")) as Identity;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (kept) {
-      const { actors } = await call<{ actors: Actor[] }>("actors", "list");
-      const { actorId } = kept;
-      if (actors.some((actor) => actor.actorId === actorId && actor.state !== "closed"))
-        return kept;
-    }
-    const made = await call<Identity>("actors", "create", { name: title, bindings });
-    const file = identityFile(name);
-    writeFileSync(`${file}.tmp`, JSON.stringify(made), { mode: 0o600, flush: true });
-    renameSync(`${file}.tmp`, file);
-    return made;
-  };
-  /** Bind the person's `slot` to `export` of `provider`, unless it is bound already. */
-  const personSlot = async (slot: string, provider: string, exported: string) => {
-    const { bindings } = await call<{ bindings: Binding[] }>("bindings", "list", {
-      actor: "person",
-    });
-    if (bindings.some((binding) => binding.consumer === "person" && binding.slot === slot)) return;
-    await call("grants", "bind", { consumer: "person", slot, provider, export: exported });
-  };
-  const closers: (() => Promise<void>)[] = [];
-  const attempt = async <T>(what: string, run: () => Promise<T>): Promise<T | undefined> => {
-    try {
-      return await run();
-    } catch (error) {
-      log(
-        `First run: ${what} didn't work: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return undefined;
-    }
-  };
+  // The start helpers every program's start uses: the coordinator's.
+  const kit = programKit(person, { hubUrl, root, log });
+  const { call, programLog, dirOf, identity, personSlot, closers, attempt } = kit;
 
   const chatgpt = await attempt("ChatGPT", async () => {
     const { actorId, credential } = await identity("chatgpt", "ChatGPT", []);
@@ -277,18 +200,7 @@ export async function startPrograms(
       return actorId;
     }));
 
-  const mcp = await attempt("the MCP provider", async () => {
-    const { actorId, credential } = await identity("mcp", "Local", [hubBinding("actors")]);
-    const running = await startMcpProvider({
-      hubUrl,
-      actorId,
-      credential,
-      dir: dirOf("mcp"),
-      log: programLog,
-    });
-    closers.unshift(() => running.close());
-    return actorId;
-  });
+  const mcp = await startMcp(kit);
 
   let computerProvider: Awaited<ReturnType<typeof startComputerProvider>> | undefined;
   const computer = await attempt("the computer connector", async () => {
@@ -306,53 +218,11 @@ export async function startPrograms(
     return actorId;
   });
 
-  const management = await attempt("management", async () => {
-    const { actorId, credential } = await identity("management", "Management", [
-      hubBinding("actors"),
-      hubBinding("grants"),
-      hubBinding("bindings"),
-    ]);
-    // Each provider is connected to management before management starts, so it has them from its
-    // first moment: on the first start after a provider's export changed its contract, the Hub
-    // has dropped what was exposed of it. One still there is given back as it is.
-    for (const provider of [agents, mcp, computer])
-      if (provider)
-        await attempt("connecting a provider to management", () =>
-          call("grants", "expose", { provider, export: "provider", to: actorId }),
-        );
-    // The agents' executor, the computer connector and the MCP provider make capabilities too:
-    // management mounts them through each.
-    for (const provider of [agents, computer, mcp])
-      if (provider)
-        await attempt("connecting a provider's capabilities to management", () =>
-          call("grants", "expose", { provider, export: "capabilities", to: actorId }),
-        );
-    // Management outlasts the providers at the end.
-    const running = await startManager({
-      hubUrl,
-      actorId,
-      credential,
-      dir: dirOf("management"),
-      log: programLog,
-      templates: [ASSISTANT_TEMPLATE],
-      capabilityTemplates: [ASSISTANT],
-      ...(options.listWaitMs === undefined ? {} : { listWaitMs: options.listWaitMs }),
-    });
-    closers.push(() => running.close());
-    for (const [slot, exported] of [
-      ["agents", "agents"],
-      ["connections", "connections"],
-      ["skills", "skills"],
-    ] as const)
-      await personSlot(slot, actorId, exported);
-    // Its agents@2, exposed to the person beside agents@1 until the page moves to it.
-    await call("grants", "expose", {
-      provider: actorId,
-      export: "agents2",
-      to: "person",
-      as: "agents2",
-    });
-    return actorId;
+  const management = await startManagement(kit, {
+    providers: { agents, mcp, computer },
+    templates: [ASSISTANT_TEMPLATE],
+    capabilityTemplates: [ASSISTANT],
+    listWaitMs: options.listWaitMs,
   });
 
   /**

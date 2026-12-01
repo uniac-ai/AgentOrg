@@ -4,7 +4,6 @@ export {
   frontendOf,
   type Gateway,
   type GatewayOptions,
-  HUB_OPTIONS,
   type Route,
   startGateway,
 } from "./gateway.js";

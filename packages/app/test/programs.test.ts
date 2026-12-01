@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { openHub } from "@agentorg/coordinator";
 import { startGateway } from "@agentorg/gateway";
 import { HubState, PERSON } from "@agentorg/hub";
 import {
@@ -22,7 +23,7 @@ import { defineInterface, describeInterface, event, method } from "@agentorg/sdk
 import { completed, fakeOpenAI, type Script } from "chatgpt/fake-openai";
 import { z } from "zod";
 import { type App, startApp } from "../src/index.ts";
-import { closePackageActors, startPrograms } from "../src/programs.ts";
+import { startPrograms } from "../src/programs.ts";
 import {
   chatOf,
   chatSlot,
@@ -127,9 +128,9 @@ test("on a home whose providers are no longer exposed to management, as after an
   // them, would be up that long without its providers. It is asked from the start until it answers.
   const app = await startGateway({
     home: s.home,
+    ...(await openHub({ home: s.home })),
     defaultPort: 0,
     version: "0.0.0-test",
-    closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(
         {
@@ -328,9 +329,9 @@ test("the same right after an upgrade-style start, its bindings there before man
   // Each exposure to management takes a moment, so management starts that much later.
   const app = await startGateway({
     home: held.s.home,
+    ...(await openHub({ home: held.s.home })),
     defaultPort: 0,
     version: "0.0.0-test",
-    closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(
         {

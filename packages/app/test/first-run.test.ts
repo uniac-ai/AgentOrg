@@ -5,6 +5,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { Computer } from "@agentorg/computer-sdk";
+import { openHub } from "@agentorg/coordinator";
 import { startGateway } from "@agentorg/gateway";
 import { PERSON } from "@agentorg/hub";
 import { unitProvider } from "@agentorg/interfaces";
@@ -12,7 +13,7 @@ import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { completed, fakeOpenAI } from "chatgpt/fake-openai";
 import { type App, startApp } from "../src/index.ts";
-import { closePackageActors, startPrograms } from "../src/programs.ts";
+import { startPrograms } from "../src/programs.ts";
 import {
   type Binding,
   chatOf,
@@ -372,9 +373,9 @@ test("a home whose person makes an agent while the first run waits for AgentOrg 
   });
   const app = await startGateway({
     home,
+    ...(await openHub({ home })),
     defaultPort: 0,
     version: "0.0.0-test",
-    closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(
         {
@@ -631,9 +632,9 @@ test("a creation held past the bound: agents list answers at the bound without i
   const home = newFolder("agentorg-programs-");
   const app = await startGateway({
     home,
+    ...(await openHub({ home })),
     defaultPort: 0,
     version: "0.0.0-test",
-    closePackageActors,
     startPrograms: (side, given) =>
       startPrograms(side, {
         ...given,
