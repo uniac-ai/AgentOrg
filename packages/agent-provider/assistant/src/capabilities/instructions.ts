@@ -4,13 +4,11 @@
  * earlier words, as their own paragraph, are told its words now in their place.
  */
 import type { Context } from "cordis";
-import { MAX_INSTRUCTIONS } from "../settings.js";
+import { MAX_INSTRUCTIONS, WORDS } from "../shapes.js";
 import type { Capability } from "../substrate.js";
 
 /** Where its words go among what a request is told: before everything else. */
 export const WORDS_ORDER = -40;
-/** The owner of the part that is its words: what its voice is read from. */
-export const WORDS = "agent";
 
 /** Its words, with its template's earlier words read as its words now. */
 export function current(text: string, template: { now(): string; earlier?: string }) {

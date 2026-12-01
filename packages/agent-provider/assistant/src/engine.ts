@@ -9,20 +9,35 @@
  * its host.
  */
 import type { kv, SettingsRoot } from "@agentorg/interfaces";
-import { type Conversed, type Model, type Part, Refusal, type Summarizer } from "@agentorg/looper";
+import {
+  type Conversed,
+  type Model,
+  OWN_FUNCTIONS,
+  type Part,
+  Refusal,
+  type Summarizer,
+  type Tool,
+} from "@agentorg/looper";
 import { Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
-import { connections } from "./capabilities/connections.js";
+import { connections, listsTools } from "./capabilities/connections.js";
 import { control } from "./capabilities/control.js";
-import { instructions as instructionsCapability, WORDS } from "./capabilities/instructions.js";
+import { instructions as instructionsCapability } from "./capabilities/instructions.js";
 import { offered as offeredCapability } from "./capabilities/offered.js";
 import { skills } from "./capabilities/skills.js";
 import { createChats } from "./chats.js";
 import type { AgentHub } from "./connector.js";
 import { type Model as AgentModel, model as modelCapability } from "./model.js";
 import { type AgentPlugins, NO_PLUGINS } from "./plugins.js";
-import { MAX_INSTRUCTIONS } from "./settings.js";
-import { type LeftOut, listsTools, offered, offeredName, relayed } from "./tools.js";
+import {
+  type Candidate,
+  head,
+  type LeftOut,
+  MAX_INSTRUCTIONS,
+  offeredName,
+  relayed,
+  WORDS,
+} from "./shapes.js";
 import { ACTIVITY, serveWork, WORK_TOOL } from "./work.js";
 
 /** Who an agent made from the template is. How it works and speaks is the looper's frame. */
@@ -69,6 +84,52 @@ export const ASSISTANT_PLUGINS = [
 const MODEL_KEY = "settings/model";
 /** How a section a capability adds through `prompt` is owned. */
 const SECTION = "plugin:";
+
+/**
+ * What a request can carry of the agent's tools: a request's count, 128, less the looper's own
+ * functions it offers beside them; and, with the record and instructions, one frame.
+ */
+export const MAX_TOOLS = 128 - OWN_FUNCTIONS.length;
+export const TOOLS_BUDGET = 256 * 1024;
+const MAX_NAME = 64;
+const MAX_DESCRIPTION = 1024;
+const encoder = new TextEncoder();
+
+/**
+ * The tools one request offers, by function name, and what it can't. A character a function name
+ * can't have becomes `_`. Candidates are taken in order, so the first ones given are the ones kept
+ * when a request is full; what doesn't fit is reported, never sent. Each is called with `loop`,
+ * the conversation the request is for, if any.
+ */
+function offered(candidates: Candidate[], loop?: Conversed): { tools: Tool[]; leftOut: LeftOut[] } {
+  const tools = new Map<string, Tool>();
+  const leftOut: LeftOut[] = [];
+  let bytes = 0;
+  for (const { slot, name, description, parameters, run } of candidates) {
+    const toolName = offeredName(slot, name);
+    const tool = {
+      name: toolName,
+      ...(description ? { description: head(description, MAX_DESCRIPTION) } : {}),
+      parameters,
+    };
+    const size = encoder.encode(JSON.stringify(tool)).byteLength;
+    const reason =
+      toolName.length > MAX_NAME
+        ? "name"
+        : tools.has(toolName)
+          ? "duplicate"
+          : tools.size >= MAX_TOOLS || bytes + size > TOOLS_BUDGET
+            ? "limit"
+            : undefined;
+    if (reason) {
+      leftOut.push({ slot, tool: name, reason });
+      continue;
+    }
+    bytes += size;
+    tools.set(toolName, { ...tool, run: (input, group) => relayed(run(input, group, loop)) });
+  }
+  return { tools: [...tools.values()], leftOut };
+}
 
 export function startEngine(
   ctx: AgentHub,

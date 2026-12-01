@@ -16,6 +16,7 @@ import {
   type Conversed,
   createLooper,
   Entry,
+  type FilesOf,
   forget,
   type Item,
   type Store as LooperStore,
@@ -29,8 +30,8 @@ import {
 } from "@agentorg/looper";
 import { type Log, Refused, type Slot } from "@agentorg/sdk";
 import { z } from "zod";
-import type { Heard, Life } from "./plugins.js";
-import { filesOf, head, relayed } from "./tools.js";
+import { head, relayed } from "./shapes.js";
+import type { Heard, Life } from "./substrate.js";
 
 type Store = Slot<typeof kv>["call"];
 type Listed = z.input<typeof Conversation>;
@@ -158,6 +159,24 @@ async function keysUnder(store: Store, prefix: string) {
 }
 /** The looper's key of a thread's record, in the agent's store. */
 const recordKey = (thread: string) => `${CHATS}${encodeURIComponent(thread)}/`;
+
+/**
+ * The file a call read or changed, by its `path`, for a summary of a work's earlier steps to list,
+ * by the tool's name: any slot's `read` reads it, and its `edit` changes it, as the computer's
+ * file tools do.
+ */
+export const filesOf: FilesOf = (call) => {
+  const tool = /__(read|edit)$/.exec(call.name)?.[1];
+  if (!tool) return undefined;
+  let path: unknown;
+  try {
+    path = (JSON.parse(call.arguments) as { path?: unknown } | null)?.path;
+  } catch {
+    return undefined;
+  }
+  if (typeof path !== "string" || !path) return undefined;
+  return tool === "read" ? { read: [path] } : { changed: [path] };
+};
 
 export function createChats(options: {
   store: Store;

@@ -13,6 +13,8 @@ import { defineInterface, method, NotConnected, OutcomeUnknown, Refused } from "
 import { createTestContext } from "@agentorg/sdk/testing";
 import type { Context } from "cordis";
 import { z } from "zod";
+import { filesOf } from "../src/chats.ts";
+import { MAX_TOOLS, TOOLS_BUDGET } from "../src/engine.ts";
 import {
   AGENT_EVENTS,
   type AgentPlugin,
@@ -22,8 +24,7 @@ import {
   type Loop,
   type Page,
 } from "../src/plugins.ts";
-import { MAX_INSTRUCTIONS } from "../src/settings.ts";
-import { filesOf, MAX_TOOLS, TOOLS_BUDGET } from "../src/tools.ts";
+import { MAX_INSTRUCTIONS } from "../src/shapes.ts";
 import { asAsked, followsSend, named, sendOf } from "./as-asked.ts";
 import engine, { EARLIER, engines, given, INSTRUCTIONS, SELF } from "./engine-actor.ts";
 import { saying } from "./saying.ts";

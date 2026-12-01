@@ -6,8 +6,7 @@
 import { chat } from "@agentorg/interfaces";
 import { cut, type Outcome } from "@agentorg/looper";
 import { describeInterface, type ExposedSlot, type Slot } from "@agentorg/sdk";
-import type { Candidate } from "./tools.js";
-import { fits } from "./work.js";
+import { type Candidate, fits } from "./shapes.js";
 
 const SLOT = "agents";
 const CHAT_ID = describeInterface(chat).id;

@@ -12,6 +12,7 @@ import type { Part } from "@agentorg/looper";
 import type { Log } from "@agentorg/sdk";
 import { Context, type Fiber, type FiberState } from "cordis";
 import { bundled, type KvStore } from "./bundled.js";
+import { type Candidate, offeredName } from "./shapes.js";
 import {
   AGENT_EVENTS,
   AgentRecord,
@@ -29,7 +30,6 @@ import {
   type Request,
   type Turn,
 } from "./substrate.js";
-import { type Candidate, offeredName } from "./tools.js";
 
 export { Agent, type Section } from "./bundled.js";
 export {

@@ -9,7 +9,7 @@ import { instructions } from "../src/capabilities/instructions.ts";
 import { skills } from "../src/capabilities/skills.ts";
 import type { AgentHub } from "../src/connector.ts";
 import { type Capability, createPluginHost, type Request } from "../src/plugins.ts";
-import { MAX_INSTRUCTIONS } from "../src/settings.ts";
+import { MAX_INSTRUCTIONS } from "../src/shapes.ts";
 
 /** A kv store in memory, as an agent's own store answers. */
 function memory() {
