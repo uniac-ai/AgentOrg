@@ -26,6 +26,7 @@ import { control } from "./capabilities/control.js";
 import { instructions as instructionsCapability } from "./capabilities/instructions.js";
 import { offered as offeredCapability } from "./capabilities/offered.js";
 import { skills } from "./capabilities/skills.js";
+import { serveChat } from "./chat.js";
 import { createChats } from "./chats.js";
 import type { AgentHub } from "./connector.js";
 import { type Model as AgentModel, model as modelCapability } from "./model.js";
@@ -333,12 +334,23 @@ export function startEngine(
           }),
       ),
     emit: {
-      message: (message, to) => ctx.exports.chat.emit("message", message, { to }),
-      delta: (delta, to) => ctx.exports.chat.emit("delta", delta, { to }),
-      progress: (progress, to) => ctx.exports.chat.emit("progress", progress, { to }),
-      status: (status) => ctx.exports.chat.emit("status", status),
-      chat: (entry, to) => ctx.exports.chat.emit("chat", entry, { to }),
       worked: () => ctx.exports.capability.emit("changed", { view: ACTIVITY }),
+    },
+    // Its conversations, whose part is made below, once its loops are: each is called only once
+    // the agent runs.
+    chat: {
+      ready: () => chat.ready(),
+      speaker: (thread) => chat.speaker(thread),
+      out: {
+        message: (thread, message) => chat.out.message(thread, message),
+        delta: (thread, id, text) => chat.out.delta(thread, id, text),
+        progress: (thread, id, state, step, reaction) =>
+          chat.out.progress(thread, id, state, step, reaction),
+        working: (on) => chat.out.working(on),
+        failed: (thread, problem) => chat.out.failed(thread, problem),
+      },
+      threadOf: (party) => chat.threadOf(party),
+      settled: (between) => chat.settled(between),
     },
     life: plugins.life,
     log: ctx.log,
@@ -418,12 +430,17 @@ export function startEngine(
   ctx.slots.model.onBind(look);
   ctx.onExposed(look);
   serveWork(ctx.exports, chats);
-  // Each caller has its own conversation with the agent: the Hub names who calls.
-  ctx.exports.chat.implement({
-    send: (input, { caller }) => chats.send(input, caller),
-    history: (input, { caller }) => chats.history(input, caller),
-    state: () => chats.state(),
-    list: (input, { caller }) => chats.list(input, caller),
+  // Its conversations, which serve chat@1 through the looper's calls by thread.
+  const chat = serveChat(ctx.exports, {
+    store,
+    looper: {
+      send: chats.send,
+      answer: chats.answer,
+      page: chats.page,
+      forget: chats.forget,
+      recordKey: chats.recordKey,
+    },
+    log: ctx.log,
   });
   return {
     /**
