@@ -1,0 +1,31 @@
+{
+  "name": "@agentorg/coordinator",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The coordinator's start: its Hub, opened in the home, and the start of the programs it runs beside it, the MCP provider and management.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@agentorg/gateway": "0.0.0",
+    "@agentorg/hub": "0.0.0",
+    "@agentorg/interfaces": "0.0.0",
+    "@agentorg/manager": "0.0.0",
+    "@agentorg/mcp": "0.0.0",
+    "@agentorg/sdk": "0.0.0"
+  }
+}

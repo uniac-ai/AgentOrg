@@ -44,6 +44,7 @@ const BUNDLED = [
   "coordinator/mcp",
   "coordinator/manager",
   "coordinator/gateway",
+  "coordinator/start",
   "agent-provider/chatgpt",
   "agent-provider/looper",
   "agent-provider/summary",

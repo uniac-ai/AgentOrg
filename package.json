@@ -14,6 +14,7 @@
     "packages/coordinator/mcp",
     "packages/coordinator/manager",
     "packages/coordinator/gateway",
+    "packages/coordinator/start",
     "packages/agent-provider/chatgpt",
     "packages/agent-provider/looper",
     "packages/agent-provider/summary",

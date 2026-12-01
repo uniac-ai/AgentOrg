@@ -11,7 +11,8 @@
       "packages/coordinator/hub",
       "packages/coordinator/manager",
       "packages/coordinator/mcp",
-      "packages/coordinator/gateway"
+      "packages/coordinator/gateway",
+      "packages/coordinator/start"
     ],
     "agent provider": [
       "packages/agent-provider/assistant",

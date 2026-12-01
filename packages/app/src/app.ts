@@ -1,15 +1,11 @@
-// The app, put together: the person's gateway, with the programs as its first run and the shell
-// this package carries as its frontend.
+// The app, put together: the coordinator's Hub and the person's gateway, with the programs as its
+// first run and the shell this package carries as its frontend.
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { type Gateway, type GatewayOptions, startGateway } from "@agentorg/gateway";
-import {
-  closePackageActors,
-  type Programs,
-  type ProgramsOptions,
-  startPrograms,
-} from "./programs.js";
+import { openHub } from "@agentorg/coordinator";
+import { frontendOf, type Gateway, type GatewayOptions, startGateway } from "@agentorg/gateway";
+import { type Programs, type ProgramsOptions, startPrograms } from "./programs.js";
 
 export interface AppOptions
   extends Pick<GatewayOptions<Programs>, "home" | "port" | "defaultPort"> {
@@ -44,16 +40,22 @@ function carriedFrontend(): string | undefined {
 }
 
 /**
- * The app: the gateway, which closes the Actors an earlier release left before the Hub opens and
- * runs the programs beside serving, with the frontend given, else the one this package carries.
+ * The app: the Hub, opened once the Actors an earlier release left are closed, and the gateway,
+ * which runs the programs beside serving, with the frontend given, else the one this package
+ * carries.
  */
 export async function startApp(options: AppOptions): Promise<App> {
   const { frontend = carriedFrontend(), firstRun, ...where } = options;
+  // Before anything is opened: a frontend that won't do refuses the start.
+  frontendOf(frontend, VERSION);
+  const { hub, hubUrl, closeListener } = await openHub({ home: where.home });
   return startGateway({
     ...where,
+    hub,
+    hubUrl,
+    closeListener,
     frontend,
     version: VERSION,
-    closePackageActors,
     startPrograms: (person, given) => startPrograms(person, { ...given, ...firstRun }),
   });
 }

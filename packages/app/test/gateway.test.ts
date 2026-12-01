@@ -13,7 +13,8 @@ import { connect as connectTcp, createServer as createTcpServer } from "node:net
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { FRONTEND_CONTRACT, frontendOf, HUB_OPTIONS } from "@agentorg/gateway";
+import { HUB_OPTIONS } from "@agentorg/coordinator";
+import { FRONTEND_CONTRACT, frontendOf } from "@agentorg/gateway";
 import { Hub } from "@agentorg/hub";
 import { connect } from "@agentorg/sdk/client";
 import WebSocket from "ws";

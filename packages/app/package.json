@@ -30,6 +30,7 @@
   },
   "dependencies": {
     "@agentorg/computer-sdk": "0.0.42",
+    "@agentorg/coordinator": "0.0.0",
     "@agentorg/gateway": "0.0.0",
     "@agentorg/hub": "0.0.0",
     "@agentorg/interfaces": "0.0.0",
