@@ -185,7 +185,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         agentEnd,
         capabilityEnd,
         recordOf,
-        fromEach,
       });
 
       /**
@@ -257,6 +256,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         readSkillFolder,
         activity,
         fromEach,
+        log,
         hubEnd,
         agentEnd,
         capabilityEnd,

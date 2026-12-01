@@ -17,25 +17,46 @@ import {
   connections,
   type FieldValues,
   type HeldCapability,
+  type LiveSurface,
+  type Problem,
   skills,
+  type Template,
   type Template2,
   type Unit,
+  type unitProvider,
 } from "@agentorg/interfaces";
-import { type Export, Refused } from "@agentorg/sdk";
+import { type Export, type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
 import { schemaOf, secretsSchemaOf, settle, slotFieldOf } from "./form.js";
 import {
   type Activity,
   AGENTS_UNIT,
+  type AgentCalls,
   type AgentRecord,
+  CONNECTION_UNIT,
   CONTROL_ROOT,
   keysOf,
+  known,
+  MAX_MESSAGE,
+  MCP_HOW,
+  MCP_UNIT,
+  type Offer,
+  offerNamed,
   type Records,
+  type StackInput,
+  type UnitRecord,
 } from "./records.js";
 
 type Origin = z.infer<typeof ConnectionOrigin>;
 type TheAgent = z.infer<typeof AgentRecord>;
 type TheRecords = z.infer<typeof Records>;
+type TheUnitRecord = z.infer<typeof UnitRecord>;
+type TheTemplate = z.infer<typeof Template>;
+type TheProblem = z.infer<typeof Problem>;
+type Values = z.infer<typeof FieldValues>;
+type CheckInput = Parameters<AgentCalls["check"]>[0];
+/** How a unit's instance stands, as its provider says. */
+type Stands = Awaited<ReturnType<Slot<typeof unitProvider>["call"]["status"]>>;
 type Methods = (typeof agents)["methods"];
 /** What `agents@1`'s method is given, as checked, and what it answers. */
 type In<M extends keyof Methods> = z.output<Methods[M]["input"]>;
@@ -67,6 +88,9 @@ const LIST_WAIT_MS = 5000;
 const AGENT_CONNECTIONS = 16;
 const AGENT_SKILLS = 32;
 const AGENT_SKILL_BYTES = 1024 * 1024;
+/** How many templates one agent may save. */
+const AGENT_TEMPLATES = 32;
+const MAX_PROBLEMS = 256;
 /** The slot a connection is made for by the person: no agent has it yet, so it names nothing. */
 const PERSON_SLOT = "tools";
 
@@ -158,10 +182,13 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
   activity: { add(entry: Activity): void; read(input: In<"activity">): Out<"activity"> };
   /** What every one of these answers; one that doesn't is logged and left out. */
   fromEach<T, R>(list: T[], read: (one: T) => Promise<R>): Promise<R[]>;
+  log: Log;
   /** The hub end's calls it makes. */
   hubEnd: {
     /** An Actor's name on the Hub. */
     nameOf(actor: string): Promise<string>;
+    /** The connections a living agent has now, each as its slot and provider. */
+    toolsOf(agent: string): Promise<{ slot: string; provider: string }[]>;
     /** The Actors that aren't closed, by id. */
     openActors(): Promise<ReadonlyMap<string, { name: string }>>;
     /** Expose a connection's tools to an agent; it gives the slot. */
@@ -193,11 +220,17 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
     setModel(input: In<"setModel">): Promise<Out<"setModel">>;
     /** What is mounted on the agent changed: give its provider its list. Settles once answered. */
     changed(agent: string): Promise<void>;
+    /** A stack's base: what its provider offers to create, as it says. */
+    baseOf(base: StackInput["base"]): Promise<{ creatable: { capability?: { id: string } } }>;
+    /** The agent provider of that name on the Hub. */
+    baseProviderNamed(name: string): Promise<string>;
   };
   /** The capability end's calls it makes. */
   capabilityEnd: {
     /** The unit providers exposed to management now. */
     unitProviders(): U[];
+    /** How a unit's instance stands, as its provider says: none while its provider isn't here. */
+    statusOf(unit: TheUnitRecord): Promise<Stands | undefined>;
     /** One of them's `live`, made once, as given. */
     live: (
       provider: U,
@@ -237,11 +270,24 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
   };
   /** The build's calls it makes. */
   build: {
-    units(): Promise<Out<"units">>;
-    templates(): Promise<Out<"templates">>;
-    saveTemplate(template: In<"saveTemplate">, agent?: string): Promise<Out<"saveTemplate">>;
-    removeTemplate(input: In<"removeTemplate">, agent?: string): Out<"removeTemplate">;
-    check(input: In<"check">): Promise<Out<"check">>;
+    /** Every unit on offer now; a provider that doesn't answer offers none. */
+    catalog(): Promise<Offer[]>;
+    /** The templates: those shipped, each in its place where one is saved under its id. */
+    allTemplates(): TheTemplate[];
+    /** A unit's own logic on what was filled in; one that can't say is a problem. */
+    unitProblems(offer: Offer, values: Values, secrets: string[]): Promise<TheProblem[]>;
+    /** Place a stack's units on an agent whose creatable gives it the capability `itself`, if one. */
+    plan(
+      units: StackInput["units"],
+      reach: undefined,
+      itself?: string,
+    ): Promise<{ problems: (TheProblem & { unit: number })[] }>;
+    /** Place a unit on a living agent. */
+    placeOnAgent(
+      input: Exclude<CheckInput, { stack: unknown }>,
+    ): Promise<{ problems: TheProblem[] }>;
+    /** Keep what a unit says one of its instances is today; one that fails is logged. */
+    keep(agent: string, unit: TheUnitRecord, now: NonNullable<Stands["now"]>): Promise<void>;
     create(input: In<"create">, caller: string): Promise<Out<"create">>;
     /** One change to an agent at a time. */
     serial<T>(agent: string, work: () => T | Promise<T>): Promise<T>;
@@ -251,17 +297,6 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
     reachAgents(which?: (reached: string, holder: string) => boolean): Promise<void>;
     /** Settles once each creation under way now has ended, or after `ms`. */
     created(ms: number): Promise<void>;
-    /** The agent's stack, as providers made it, and which unit gave each skill and slot. */
-    read(
-      agent: string,
-      record: TheAgent,
-    ): Promise<{
-      units: Out<"get">["units"];
-      tools: { slot: string; provider: string }[];
-      instanceOfSkill(name: string): string | undefined;
-      instanceOfSlot(slot: string): string | undefined;
-      capabilities: Out<"get">["capabilities"];
-    }>;
     /** Whether a skill or slot of the agent's came with a unit. */
     fromUnit(record: TheAgent, given: { slot: string } | { skill: string }): boolean;
     /** Control's arguments: the JSON Schema of its AgentOrg control unit's form. */
@@ -304,6 +339,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     readSkillFolder,
     activity,
     fromEach,
+    log,
     hubEnd,
     agentEnd,
     capabilityEnd,
@@ -316,6 +352,8 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     status: agentStatus,
     start: startAgent,
     stop: stopAgent,
+    baseOf,
+    baseProviderNamed,
   } = agentEnd;
   const {
     unitProviders,
@@ -326,6 +364,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     removeInstance,
     removeConnection,
   } = capabilityEnd;
+  const { catalog, allTemplates, unitProblems, plan, placeOnAgent, keep } = build;
   /** Keep a line of the control log. Its failure is its own: it never fails what it records. */
   const note = (entry: Activity) => {
     try {
@@ -447,6 +486,206 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
       return handler(input, context);
     };
 
+  /**
+   * A template without the units that can't be had now: those whose own check finds a problem
+   * with the values the template gives, as `check` would report it, and those that need one of
+   * them. A unit not on offer now, or whose values its form doesn't take, stays: creating says why.
+   */
+  const withoutWhatCantBeHad = async (
+    template: TheTemplate,
+    offers: Offer[],
+  ): Promise<TheTemplate> => {
+    const cant = new Set<number>();
+    await Promise.all(
+      template.units.map(async (unit, position) => {
+        const offer = offers.find(
+          (one) => one.providerName === unit.provider && one.unit.id === unit.unit,
+        );
+        if (!offer) return;
+        const settled = settle(offer.unit.form, unit.values ?? {}, []);
+        if (settled.problems.length) return;
+        if ((await unitProblems(offer, settled.values, settled.secrets)).length) cant.add(position);
+      }),
+    );
+    if (!cant.size) return template;
+    // What needs a unit that goes, goes with it.
+    for (let more = true; more; ) {
+      more = false;
+      for (const [position, unit] of template.units.entries())
+        if (!cant.has(position) && Object.values(unit.needs ?? {}).some((one) => cant.has(one))) {
+          cant.add(position);
+          more = true;
+        }
+    }
+    const kept = [...template.units.keys()].filter((position) => !cant.has(position));
+    return {
+      ...template,
+      units: kept.map((position) => {
+        const unit = template.units[position] as TheTemplate["units"][number];
+        if (!unit.needs) return unit;
+        const needs = Object.fromEntries(
+          Object.entries(unit.needs).map(([kind, one]) => [kind, kept.indexOf(one)]),
+        );
+        return { ...unit, needs };
+      }),
+    };
+  };
+
+  const DOWN = { state: "down" as const, detail: "Its provider can't be reached." };
+
+  /**
+   * The agent's stack, top to bottom, as providers made it, and which unit gave each skill and
+   * slot: none for one the person exposed.
+   */
+  const read = async (agent: string, record: TheAgent) => {
+    const tools = await hubEnd.toolsOf(agent);
+    const instanceOfSkill = (name: string) =>
+      record.units.find((unit) => unit.skills.includes(name))?.instance;
+    const instanceOfSlot = (slot: string) =>
+      record.units.find((unit) => unit.connections.some((one) => one.slot === slot))?.instance;
+    const units = await Promise.all(
+      record.units.map(async (unit) => {
+        let status: {
+          state: "connecting" | "connected" | "down";
+          detail?: string;
+          surfaces?: z.infer<typeof LiveSurface>[];
+        } = DOWN;
+        try {
+          const answer = await capabilityEnd.statusOf(unit);
+          if (answer && "now" in answer && answer.now) await keep(agent, unit, answer.now);
+          if (answer)
+            status = {
+              state: answer.state,
+              ...(answer.detail ? { detail: answer.detail } : {}),
+              ...("surfaces" in answer && answer.surfaces ? { surfaces: answer.surfaces } : {}),
+            };
+        } catch (error) {
+          log.warn(`A unit's status: ${messageOf(error)}`);
+        }
+        return {
+          instance: unit.instance,
+          ...(unit.viaMcp
+            ? {
+                provider: self,
+                unit: MCP_UNIT,
+                title: "MCP",
+                values: { [MCP_HOW]: unit.unit, ...unit.values },
+              }
+            : {
+                provider: unit.provider,
+                unit: unit.unit,
+                title: unit.title,
+                values: unit.values,
+              }),
+          needs: unit.needs,
+          status,
+        };
+      }),
+    );
+    // What it holds, from the record alone: no unit is asked, and nothing of how it stands.
+    // Without its Actor's id: a page reaches it by the person's slots, which are in it.
+    // Its own has no `from` for a page: no unit made it.
+    const capabilities = record.capabilities.map((kept) => {
+      const { from, ...held } = known(kept);
+      return from === agent ? held : { ...held, from };
+    });
+    return { units, tools, instanceOfSkill, instanceOfSlot, capabilities };
+  };
+
+  const units = async () => {
+    const [bases, offers] = await Promise.all([
+      parts.fromEach(agentEnd.agentProviders(), async (provider) => {
+        const providerName = await hubEnd.nameOf(provider.actor);
+        return (await agentEnd.creatables(provider)).creatables.map((one) => ({
+          ...one,
+          provider: provider.actor,
+          providerName,
+        }));
+      }),
+      catalog(),
+    ]);
+    return {
+      bases: bases.flat(),
+      // What the MCP unit stands for isn't listed apart from it.
+      units: offers
+        .filter(({ unit, provider }) =>
+          provider === self ? unit.id !== CONNECTION_UNIT : !slotFieldOf(unit),
+        )
+        .map(({ unit, provider, providerName }) => ({ ...unit, provider, providerName })),
+    };
+  };
+  /**
+   * Each template, with `shipped` on one the app ships: one that is not a saved one. One the app
+   * ships comes without the units that can't be had now, as each unit's own check says, so a
+   * stack drafted from it can be made; a saved one is as it was saved.
+   */
+  const templates = async () => {
+    const listed = allTemplates();
+    const offers = listed.some((one) => one !== records.templates[one.id]) ? await catalog() : [];
+    return {
+      templates: await Promise.all(
+        listed.map(async (one) =>
+          one === records.templates[one.id]
+            ? one
+            : { ...(await withoutWhatCantBeHad(one, offers)), shipped: true as const },
+        ),
+      ),
+    };
+  };
+  /** With `agent`, it's that agent's own: it replaces nothing, and starts no program. */
+  const saveTemplate = async (template: TheTemplate, agent?: string) => {
+    if (agent && allTemplates().some((one) => one.id === template.id))
+      throw new Refused("state", `There is a template ${template.id} already.`);
+    if (
+      agent &&
+      Object.values(records.authors.templates).filter((one) => one === agent).length >=
+        AGENT_TEMPLATES
+    )
+      throw new Refused("limit", `An agent can save at most ${AGENT_TEMPLATES} templates.`);
+    await baseProviderNamed(template.base.provider);
+    const offers = await catalog();
+    for (const unit of template.units) {
+      const { form } = offerNamed(offers, unit.provider, unit.unit).unit;
+      // A way not on offer now has fields no one can tell are secret, so it can't be kept.
+      const how = form.find((field) => field.id === MCP_HOW);
+      if (unit.unit === MCP_UNIT && !how?.options?.some((one) => one.value === unit.values?.how))
+        throw new Refused("unknown", `${String(unit.values?.how)} isn't on offer now.`);
+      for (const field of form) {
+        if (field.value === "secret" && unit.values?.[field.id] !== undefined)
+          throw new Refused("invalid", `${field.title} is a secret: a template holds none.`);
+        if (agent && field.authority === "runs" && unit.values?.[field.id] !== undefined)
+          throw new Refused("invalid", `An agent's template can't say what ${field.title} runs.`);
+      }
+    }
+    records.templates[template.id] = template;
+    // Saved by the person, it's the person's, whoever saved it first.
+    if (agent) records.authors.templates[template.id] = agent;
+    else delete records.authors.templates[template.id];
+    save();
+    return {};
+  };
+  const removeTemplate = ({ id }: { id: string }, agent?: string) => {
+    if (!records.templates[id] || (agent && records.authors.templates[id] !== agent))
+      throw new Refused("unknown", `No saved template ${id}.`);
+    delete records.templates[id];
+    delete records.authors.templates[id];
+    save();
+    return {};
+  };
+
+  const check = async (input: CheckInput) => {
+    const problems: (TheProblem & { unit?: number })[] = [];
+    if ("stack" in input) {
+      const based = await baseOf(input.stack.base).catch((error) => {
+        problems.push({ message: messageOf(error).slice(0, MAX_MESSAGE) });
+        return undefined;
+      });
+      const own = based?.creatable.capability?.id;
+      problems.push(...(await plan(input.stack.units, undefined, own)).problems);
+    } else problems.push(...(await placeOnAgent(input)).problems);
+    return { problems: problems.slice(0, MAX_PROBLEMS) };
+  };
+
   const agentsAnswering = personOnly<AgentHandlers>("agents", {
     capabilities: async () => ({ capabilities: await withControl(await offered()) }),
     creatable: async () => ({
@@ -470,11 +709,11 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
       ),
     }),
 
-    units: () => build.units(),
-    templates: () => build.templates(),
-    saveTemplate: (template, { caller }) => build.saveTemplate(template, agentOf(caller)),
-    removeTemplate: (input, { caller }) => build.removeTemplate(input, agentOf(caller)),
-    check: (input) => build.check(input),
+    units: () => units(),
+    templates: () => templates(),
+    saveTemplate: (template, { caller }) => saveTemplate(template, agentOf(caller)),
+    removeTemplate: (input, { caller }) => removeTemplate(input, agentOf(caller)),
+    check: (input) => check(input),
     create: (input, { caller }) => build.create(input, caller),
     async addUnit(input, { caller }) {
       const added = await build.serial(input.agent, () => build.addUnit(input, caller));
@@ -530,7 +769,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     },
     async get({ agent }) {
       const record = recordOf(agent);
-      const { units, tools, instanceOfSkill, instanceOfSlot, capabilities } = await build.read(
+      const { units, tools, instanceOfSkill, instanceOfSlot, capabilities } = await read(
         agent,
         record,
       );
