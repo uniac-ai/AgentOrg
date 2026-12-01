@@ -1,5 +1,5 @@
 /**
- * The bundled agent provider: it offers one creatable, Assistant, and runs each agent in this
+ * The bundled agent provider: it offers the one creatable it is given, and runs each agent in this
  * process as its own Actor on its own channel. A stopped agent stays on its channel, so its
  * conversations can be read, and runs no turn until it is started. Each agent's conversations and model choice are kept
  * in the provider's private folder.
@@ -18,6 +18,7 @@ import { join } from "node:path";
 import {
   agentProvider,
   type CapabilityDefinition,
+  type Creatable,
   capability,
   capabilityProvider,
   chat,
@@ -31,10 +32,6 @@ import {
 import { type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { z } from "zod";
-import { control } from "./capabilities/control.js";
-import { instructions } from "./capabilities/instructions.js";
-import { offered } from "./capabilities/offered.js";
-import { skills } from "./capabilities/skills.js";
 import { type AgentHub, type Channel, connector } from "./connector.js";
 import { createLocalStore } from "./local-store.js";
 import {
@@ -46,34 +43,6 @@ import {
   type Without,
 } from "./plugins.js";
 import { head } from "./tools.js";
-import { ACTIVITY, WORK_TOOL } from "./work.js";
-
-/** Who an agent made from the template is. How it works and speaks is the looper's frame. */
-const ASSISTANT_INSTRUCTIONS = "You are an assistant in AgentOrg.";
-/**
- * What the template said before the frame said it for every agent. An agent made then keeps these
- * words in its settings, and is told the template's words now in their place.
- */
-const EARLIER_INSTRUCTIONS = `You are an assistant in AgentOrg, working for the person who created you.
-You act only through your tools, and your tools are exactly the connections the person gave you. If something needs a connection you don't have, say which.
-Before you promise to do something, check that one of your tools does it. A connection you are given later shows up as new tools at your next turn; until then, don't say you can use it.
-Keep replies short and plain.`;
-
-const ASSISTANT = {
-  id: "assistant",
-  title: "Assistant",
-  description: "An agent that chats, and acts through the connections you give it.",
-  instructions: ASSISTANT_INSTRUCTIONS,
-  asks: [],
-  // What each of its pieces of work did: its Activity, which the engine serves itself.
-  capability: {
-    id: "work",
-    title: "Activity",
-    views: [
-      { id: ACTIVITY, place: "column", kind: "activity", operation: WORK_TOOL.name, slot: "work" },
-    ],
-  },
-};
 
 /**
  * Start an agent's engine, with what the agent reaches of the Hub through its channel: the
@@ -149,6 +118,12 @@ export interface AgentProviderOptions {
    * hands in the assistant's own.
    */
   engine: StartAgent;
+  /**
+   * The one creatable it offers, which every agent it makes is made from: its instructions are
+   * what an agent is told when management gives it no tree. The module's start hands in the
+   * assistant's own.
+   */
+  creatable: z.infer<typeof Creatable>;
   log?: Log;
 }
 
@@ -211,14 +186,8 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
   const { hubUrl, dir } = options;
   const offers = options.offers ?? [];
   const mounts = options.mounted ?? [];
-  // Its own, then those it is given.
-  const plugins = [
-    instructions({ now: () => ASSISTANT_INSTRUCTIONS, earlier: EARLIER_INSTRUCTIONS }),
-    skills(),
-    offered(),
-    control(),
-    ...(options.plugins ?? []),
-  ];
+  // As it is given them: the module's start hands in the assistant's own first.
+  const plugins = options.plugins ?? [];
   const carried = new Set(plugins.map((plugin) => plugin.name));
   for (const { id } of offers)
     if (!carried.has(id)) throw new Error(`It offers ${id}, which it doesn't carry.`);
@@ -341,7 +310,7 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
             started(ctx);
             engine = options.engine(ctx, {
               store,
-              instructions: () => ASSISTANT_INSTRUCTIONS,
+              instructions: () => options.creatable.instructions,
               mounted: () => one.mounted,
               self: options.actorId,
               ready: mounted,
@@ -475,9 +444,9 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
           }),
       });
       ctx.exports.provider.implement({
-        creatable: async () => ({ creatables: [ASSISTANT] }),
+        creatable: async () => ({ creatables: [options.creatable] }),
         async create({ creatable, name }) {
-          if (creatable !== ASSISTANT.id)
+          if (creatable !== options.creatable.id)
             throw new Refused("unknown", `This provider offers no ${creatable}.`);
           // The provider is bound to the model's export, so it can give the agent that binding.
           const { actorId: agent, credential } = await ctx.slots.actors.call.create({

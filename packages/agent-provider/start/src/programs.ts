@@ -4,7 +4,7 @@
 import { memory } from "@agentorg/memory";
 import type { Log } from "@agentorg/sdk";
 import { summary } from "@agentorg/summary";
-import { startEngine } from "assistant/engine";
+import { ASSISTANT, ASSISTANT_PLUGINS, startEngine } from "assistant/engine";
 import type { AgentPlugin } from "assistant/plugins";
 import { type AgentProviderOptions, startAgentProvider } from "assistant/provider";
 import { type ChatGPTOptions, startChatGPT } from "chatgpt";
@@ -106,15 +106,21 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
         credential,
         model: { actor: chatgpt, export: "session" },
         dir: dirOf("agents"),
-        // The plugins an agent's capabilities may name: each loaded only in an agent that holds it.
-        plugins: [memory, ...(options.carried ?? []).map(({ plugin }) => plugin)],
+        // The plugins an agent's capabilities may name: the assistant's own, then memory and those
+        // carried. Each is loaded only in an agent that holds it.
+        plugins: [
+          ...ASSISTANT_PLUGINS,
+          memory,
+          ...(options.carried ?? []).map(({ plugin }) => plugin),
+        ],
         // What it offers to be mounted on its agents, each by the plugin's own name.
         offers: [MEMORY, CONTROL, ...(options.carried ?? []).map(({ offer }) => offer)],
         // What every agent it opens mounts: its summary, which writes a work's summary once its
         // earlier steps are past the budget.
         mounted: [summary()],
-        // The engine each agent runs: the assistant's own.
+        // The engine each agent runs, and the creatable it offers: the assistant's own.
         engine: startEngine,
+        creatable: ASSISTANT,
         log: programLog,
       });
       closers.unshift(() => running.close());
