@@ -16,6 +16,12 @@ export const SKILLS_ORDER = -30;
 /** Each skill, with what it always says (its `ALWAYS.md`) when it has that. */
 const Skills = z.array(SkillEntry.extend({ always: z.string().optional() })).catch([]);
 
+/**
+ * What the skills exposed to this agent add to a request: each named in its instructions. A skill's
+ * text is read only when the model asks for it, with the one tool management exposes to the agent
+ * at `settings`, but for its `ALWAYS.md`, which comes with the list of what is mounted on the agent
+ * and every request is told while the skill is exposed (see the README).
+ */
 /** Where management exposes the `tools@1` whose one tool reads a skill's files. */
 const SLOT = "settings";
 /** The file of a skill whose words the agent is told in every request while it has the skill. */
