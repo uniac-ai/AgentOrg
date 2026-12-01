@@ -691,23 +691,20 @@ done
 [ -s "$computerdata/server.json" ] || { echo "AgentComputer didn't start" >&2; cat "$work/service.log" >&2; exit 1; }
 export AGENTCOMPUTER_DATA="$computerdata"
 head -1 "$work/service.log"
-# The image the service makes its computers from, as it names it by default: the name the
+# The image the service makes its computers from, pulled once here as its own Docker calls would:
+# else the first home below to make a computer waits on fetching it inside its create, whose
+# timeout is the published version's own. Its name is the service's default: the name the
 # installed program holds, at the program's own version.
 imagename="$(node -e '
   const named = [...require("fs").readFileSync(process.argv[1], "utf8").matchAll(/\bIMAGE = "([^"]+)"/g)];
   if (named.length === 1) console.log(named[0][1]);
 ' "$service")"
+[ -n "$imagename" ] || { echo "AgentComputer's program names no image of its computers" >&2; exit 1; }
 image="$imagename:$(node "$service" --version)"
-if [ -n "$imagename" ]; then
-  echo "The service makes its computers from $image"
-else
-  echo "The installed program names no image"
-fi
-# Whether that image is on this machine, as the service's own Docker calls see it.
-image_here() {
-  [ -n "$imagename" ] || { echo unknown; return; }
-  HOME="$work/account" docker image inspect "$image" >/dev/null 2>&1 && echo present || echo absent
-}
+pulling=$SECONDS
+HOME="$work/account" docker pull --quiet "$image" >/dev/null ||
+  { echo "Docker didn't pull $image, the image AgentComputer makes its computers from" >&2; exit 1; }
+echo "Pulled $image in $((SECONDS - pulling)) s"
 
 # 0.0.7, 0.0.8 and 0.0.9 take the same commands to make an agent, two chats and a connection
 # exposed to the agent, and the same is
@@ -720,8 +717,6 @@ image_here() {
 # are written only after a model answers, so no home here has them.
 for v in 0.0.7 0.0.8 0.0.9; do
   step "a home the published $v made: its agent runs, bound as it was, and its chats are read on this build, the older one added to"
-  began=$SECONDS
-  echo "Before the $v home, the image is $(image_here)"
   oldv="$work/old-$v"
   mkdir "$oldv"
   (cd "$oldv" && echo '{"private":true}' >package.json &&
@@ -748,12 +743,7 @@ for v in 0.0.7 0.0.8 0.0.9; do
     const { creatables: [one] } = read(process.argv[1]);
     console.log(JSON.stringify({ stack: { base: { provider: one.provider, creatable: one.id }, units: read(process.argv[2]) }, name: "Elder" }));
   ' "$work/creatable-$v.json" "$work/computer-$v.json")"
-  asked=$SECONDS
-  made=0
-  "$was" call agents create "$create" --home "$homev" >/dev/null || made=$?
-  pulled="$(grep '^Pulling ' "$work/service.log" | paste -sd ';' - || true)"
-  echo "The $v home's agents create took $((SECONDS - asked)) s, its step $((SECONDS - began)) s so far; the service has said: ${pulled:-no Pulling line}"
-  [ "$made" = 0 ] ||
+  "$was" call agents create "$create" --home "$homev" >/dev/null ||
     { echo "$v made no agent with a computer and the web" >&2; cat "$work/old-$v.log" >&2; exit 1; }
   record_computers
   slot="$(chat_slot "$was" "$homev")"
