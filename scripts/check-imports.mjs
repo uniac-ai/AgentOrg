@@ -7,7 +7,8 @@
 // A reference is a string literal in code: the specifier of an import, export, import() or
 // require(); an @agentorg/ name, held in a variable or resolved too; or a path that goes up with
 // ../ into a workspace's folder, named by its path under packages/ or its own name (a path joined
-// from separate pieces isn't seen). A package that is neither a workspace here nor one of the map's
+// from separate pieces isn't seen). A name two workspaces share can't say which, so a literal that
+// goes up by it is refused. A package that is neither a workspace here nor one of the map's
 // outside names isn't judged. A crossing goes on the tests-and-scripts list when its file is in its
 // workspace's test/ or scripts/, and on the src list otherwise.
 import { execFileSync } from "node:child_process";
@@ -23,26 +24,29 @@ const NAMED = /^@agentorg\/[\w.-]+(\/\S*)?$/;
 /**
  * Each name a path up from a sibling may give a workspace's folder, with the folder: its path under
  * packages/ (`coordinator/mcp`) and its own name (`mcp`), by which a neighbour in the same group
- * reaches it (`../../mcp/`). No two workspaces may share their own name.
+ * reaches it (`../../mcp/`). A name two workspaces share (`start`) can't tell one from the other:
+ * it names neither, and is given apart with the workspaces that share it, so a literal that goes up
+ * by it is refused. Each of them is still named by its path under packages/.
  */
 export function folders(workspaces) {
-  const named = new Map();
-  for (const dir of workspaces) {
-    const name = posix.basename(dir);
-    if (named.has(name))
-      throw new Error(
-        `The workspaces ${named.get(name)} and ${dir} are both named ${name}, so a path up into ` +
-          "one can't be told from one into the other: rename one",
-      );
-    named.set(name, dir);
-  }
-  return new Map([...workspaces.map((dir) => [posix.relative("packages", dir), dir]), ...named]);
+  const byName = Map.groupBy(workspaces, (dir) => posix.basename(dir));
+  const shared = new Map([...byName].filter(([, dirs]) => dirs.length > 1));
+  const named = [...byName].flatMap(([name, dirs]) => (dirs.length > 1 ? [] : [[name, dirs[0]]]));
+  const all = new Map([
+    ...workspaces.map((dir) => [posix.relative("packages", dir), dir]),
+    ...named,
+  ]);
+  return [all, shared];
 }
-const FOLDERS = folders(WORKSPACES);
+const [FOLDERS, SHARED] = folders(WORKSPACES);
 // A path into a workspace's folder from a sibling's: one or more ../, the folder's name, a /. The
 // longest names are tried first.
 const NAMES = [...FOLDERS.keys()].sort((a, b) => b.length - a.length);
 const SIBLING = new RegExp(`(?:^|[^\\w.])(?:\\.\\./)+(${NAMES.join("|")})/(\\S*)`);
+// A path up by a name two workspaces share: what it writes, and the name.
+const UP_BY_SHARED = new RegExp(
+  `(?:^|[^\\w.])((?:\\.\\./)+(${[...SHARED.keys()].join("|") || "(?!)"})/)`,
+);
 const SOURCE = /^packages\/[^/]+\/(?!(.*\/)?(dist|node_modules)\/).*\.(ts|tsx|mts|js|mjs|cjs)$/;
 // The tokens after which a `/` starts a regular expression rather than a division.
 const BEFORE_REGEX = new Set([
@@ -128,7 +132,22 @@ export function literals(source) {
 
 /** Whether a literal is a reference: any import's specifier, an @agentorg/ name, a sibling's path. */
 export const isReference = ({ text, specifier }) =>
-  specifier || NAMED.test(text) || SIBLING.test(text);
+  specifier || NAMED.test(text) || SIBLING.test(text) || UP_BY_SHARED.test(text);
+
+/**
+ * What is wrong with a literal in `file` that goes up by a name two workspaces share, if it does.
+ * An import's specifier isn't one: it is resolved against its file.
+ */
+export function sharedName(file, { text, line, specifier }) {
+  const found = !specifier && !NAMED.test(text) && UP_BY_SHARED.exec(text);
+  if (!found) return undefined;
+  const dirs = SHARED.get(found[2]);
+  const under = dirs.map((dir) => posix.relative("packages", dir));
+  return (
+    `${file}:${line} writes ${found[1]}, which is the folder of both ${dirs.join(" and ")}: ` +
+    `write its path under packages/ (${under.join(" or ")})`
+  );
+}
 
 /** The folder of the workspace a sibling's path goes up into, and the path inside it it names. */
 export function siblingOf(text) {
@@ -203,6 +222,11 @@ function check() {
     if (!from) problems.push(`${file} is in no module (every file belongs to a module)`);
     for (const reference of from ? literals(read(file)).filter(isReference) : []) {
       const { text, line } = reference;
+      const shared = sharedName(file, reference);
+      if (shared) {
+        problems.push(shared);
+        continue;
+      }
       const found = target(file, reference);
       if (found === undefined) continue;
       const to = typeof found === "string" ? moduleOf(found) : found.module;
