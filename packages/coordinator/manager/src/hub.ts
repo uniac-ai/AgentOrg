@@ -53,14 +53,16 @@ export interface HubEndParts {
 
 /**
  * Management's hub end for one Hub connection. Each call through the Hub that management's build
- * makes goes through it: `actorOf`, `expose`, `unexpose` and `slotsOf` make one call each, as given,
- * and give back what it answers.
+ * and its agent end make goes through it: `actorOf`, `closeActor`, `expose`, `unexpose` and
+ * `slotsOf` make one call each, as given, and give back what it answers.
  */
 export function createHubEnd(parts: HubEndParts) {
   const { self, hub, records, save, log } = parts;
 
   /** `hub.actors@1`'s `get`. */
   const actorOf = (input: Parameters<Actors["get"]>[0]) => hub.actors.get(input);
+  /** `hub.actors@1`'s `close`. */
+  const closeActor = (input: Parameters<Actors["close"]>[0]) => hub.actors.close(input);
   /** `hub.grants@1`'s `expose`. */
   const expose = (input: Parameters<Grants["expose"]>[0]) => hub.grants.expose(input);
   /** `hub.grants@1`'s `unexpose`. */
@@ -334,6 +336,7 @@ export function createHubEnd(parts: HubEndParts) {
 
   return {
     actorOf,
+    closeActor,
     expose,
     unexpose,
     slotsOf,

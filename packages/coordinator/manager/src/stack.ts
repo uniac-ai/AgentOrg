@@ -16,7 +16,6 @@ import {
   type Made,
   type OwnCapability,
   type Problem,
-  type SettingsRoot,
   SkillName,
   SlotName,
   type Template,
@@ -25,6 +24,7 @@ import {
 } from "@agentorg/interfaces";
 import { type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
+import type { AgentEnd } from "./agent.js";
 import {
   agentsUnit,
   SKILL as CONTROL_SKILL,
@@ -98,7 +98,6 @@ type Applied = Awaited<ReturnType<Units["apply"]>>;
 type CheckInput = Parameters<AgentCalls["check"]>[0];
 type AddInput = Parameters<AgentCalls["addUnit"]>[0];
 type FilledUnit = StackInput["units"][number];
-type StackBase = StackInput["base"];
 type Provided<T> = { actor: string; call: T };
 
 /** Management's own units. They ask no provider: each is an exposure, and is read back as one, no unit. */
@@ -170,6 +169,8 @@ interface Work {
 export interface StackParts {
   self: string;
   hub: HubEnd;
+  /** The agent end: the agent providers, and each agent's provider given its list. */
+  agentEnd: AgentEnd;
   records: TheRecords;
   save(): void;
   library: Skills;
@@ -177,17 +178,9 @@ export interface StackParts {
   log: Log;
   /** Shipped with the app; one the person saves under the same id is the one used. */
   shipped: TheTemplate[];
-  agentProviders(): Provided<Agents>[];
   unitProviders(): Provided<Units>[];
   recordOf(agent: string): TheAgent;
-  /** What is mounted on the agent changed: give its provider its list. */
-  changed(agent: string): Promise<void>;
-  /** Give the agent's provider what is mounted on the agent now; it never fails. */
-  give(agent: string): Promise<void>;
-  /** What is mounted on the agent now: one being made, too. */
-  listOf(agent: string): z.infer<typeof SettingsRoot>[];
   fromEach<T, R>(list: T[], read: (one: T) => Promise<R>): Promise<R[]>;
-  removeAgent(agent: string, provider: string): Promise<void>;
 }
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -248,7 +241,8 @@ export const slotFieldOf = ({ needs, gives, form }: TheUnit) => {
 };
 
 export function createStacks(parts: StackParts) {
-  const { self, hub, records, save, library, creating, log, changed, recordOf } = parts;
+  const { self, hub, agentEnd, records, save, library, creating, log, recordOf } = parts;
+  const { changed, baseOf, baseProviderNamed } = agentEnd;
 
   const queues = new Map<string, Promise<void>>();
   /** The creations under way, each settling once it has ended, made or undone. */
@@ -421,16 +415,6 @@ export function createStacks(parts: StackParts) {
       ...(await ownUnits(kinds)).map((unit) => ({ unit, provider: self, providerName })),
       ...offers,
     ];
-  };
-
-  const baseOf = async (base: StackBase) => {
-    const provider = parts.agentProviders().find((one) => one.actor === base.provider);
-    if (!provider)
-      throw new Refused("unknown", `${base.provider} isn't a connected agent provider.`);
-    const { creatables } = await provider.call.creatable({});
-    const creatable = creatables.find((one) => one.id === base.creatable);
-    if (!creatable) throw new Refused("unknown", `${base.provider} offers no ${base.creatable}.`);
-    return { provider, creatable };
   };
 
   /** The unit's own logic on what was filled in; one that can't say is a problem. */
@@ -847,7 +831,7 @@ export function createStacks(parts: StackParts) {
         if (!sameFiles(here, now)) {
           library.add(served, name);
           for (const [agent, record] of Object.entries(records.agents))
-            if (record.skills.includes(name)) parts.changed(agent);
+            if (record.skills.includes(name)) agentEnd.changed(agent);
         }
         if (!copy || !sameFiles(copy.files, now)) {
           records.copies[name] = { provider: offer.provider, unit: offer.unit.id, files: now };
@@ -884,7 +868,7 @@ export function createStacks(parts: StackParts) {
       await serial(id, async () => {
         const record = records.agents[id];
         if (!record || record.capabilities.some((one) => one.from === id)) return;
-        const provider = parts.agentProviders().find((one) => one.actor === record.provider);
+        const provider = agentEnd.agentProviders().find((one) => one.actor === record.provider);
         if (!provider) return;
         try {
           const own = (await creatablesOf(provider)).find(
@@ -1238,11 +1222,6 @@ export function createStacks(parts: StackParts) {
     };
   };
 
-  const baseProviderNamed = async (name: string) => {
-    for (const { actor } of parts.agentProviders())
-      if ((await hub.nameOf(actor)) === name) return actor;
-    throw new Refused("unknown", `No connected agent provider is called ${name}.`);
-  };
   const offerNamed = (offers: Offer[], providerName: string, unit: string) => {
     const offer = offers.find((one) => one.providerName === providerName && one.unit.id === unit);
     if (!offer) throw new Refused("unknown", `${providerName} offers no unit ${unit}.`);
@@ -1615,7 +1594,6 @@ export function createStacks(parts: StackParts) {
     unitMaking,
     catalog,
     allTemplates: templates,
-    baseProviderNamed,
     /** How one connection a unit made stands, as its unit says. */
     async connectionStatus(
       unit: Pick<TheUnitRecord, "provider" | "providerInstance">,
@@ -1704,7 +1682,7 @@ export function createStacks(parts: StackParts) {
 
     async units() {
       const [bases, offers] = await Promise.all([
-        parts.fromEach(parts.agentProviders(), async ({ actor, call }) => {
+        parts.fromEach(agentEnd.agentProviders(), async ({ actor, call }) => {
           const providerName = await hub.nameOf(actor);
           return (await call.creatable({})).creatables.map((one) => ({
             ...one,
@@ -1824,7 +1802,7 @@ export function createStacks(parts: StackParts) {
             answers: stack.base.answers ?? {},
           });
           const { agent } = made;
-          undo.push(() => hub.closing(agent, () => parts.removeAgent(agent, provider.actor)));
+          undo.push(() => hub.closing(agent, () => agentEnd.removeAgent(agent, provider.actor)));
           const record: TheAgent = {
             provider: provider.actor,
             creatable: creatable.id,
@@ -1844,7 +1822,7 @@ export function createStacks(parts: StackParts) {
           undo.push(() => creating.delete(agent));
           await hub.reachSkillsOf(agent, true);
           // Its provider holds what is mounted on it from its first word: the record being made.
-          await provider.call.mounted({ agent, mounted: parts.listOf(agent) });
+          await provider.call.mounted({ agent, mounted: agentEnd.listOf(agent) });
 
           const work: Work = { agent, name: input.name, caller, record, undo, origins: {} };
           const applied = new Map<number | string, TheUnitRecord>();
@@ -1867,7 +1845,7 @@ export function createStacks(parts: StackParts) {
           save();
           creating.delete(agent);
           // And what its units gave it, before this returns.
-          await parts.give(agent);
+          await agentEnd.give(agent);
           // Its maker reaches it before this returns, as does it every other agent if it is at
           // "all"; any other agent at "all" reaches it in its own queue's time. The maker reaches its
           // Work once it is connected.
