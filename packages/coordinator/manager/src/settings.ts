@@ -13,8 +13,7 @@
 import { type SettingsRoot, type SkillEntry, SkillName, SkillPath } from "@agentorg/interfaces";
 import { Refused } from "@agentorg/sdk";
 import { z } from "zod";
-import { AGENTS_UNIT } from "./control.js";
-import type { AgentRecord } from "./stack.js";
+import { AGENTS_UNIT, type AgentRecord } from "./records.js";
 
 type TheAgent = z.infer<typeof AgentRecord>;
 type Root = z.infer<typeof SettingsRoot>;

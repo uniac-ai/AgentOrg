@@ -50,7 +50,7 @@ import { connect } from "@agentorg/sdk/client";
 import { z } from "zod";
 import { reachOf, SKILL_SHIPPED, skillFile } from "../src/control.ts";
 import { startManager } from "../src/index.ts";
-import { AgentRecord } from "../src/stack.ts";
+import { AgentRecord } from "../src/records.ts";
 
 const until = async (condition: () => boolean | Promise<boolean>, ms = 15_000) => {
   for (let waited = 0; !(await condition()); waited += 10) {

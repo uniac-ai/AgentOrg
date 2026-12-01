@@ -9,9 +9,14 @@ import type { Field, FieldValues, Problem, Template, ToolEntry, Unit } from "@ag
 import { Refused } from "@agentorg/sdk";
 import { z } from "zod";
 import { schemaOf, settle } from "./form.js";
-import type { AgentRecord, Offer, StackInput } from "./stack.js";
+import {
+  type Activity,
+  AGENTS_UNIT,
+  type AgentRecord,
+  type Offer,
+  type StackInput,
+} from "./records.js";
 
-export const AGENTS_UNIT = "control";
 export const AGENTS_SLOT = "control";
 /**
  * Where a release before exposed management's `agents@1` to an agent holding control, beside its
@@ -720,18 +725,6 @@ type Person = (
   // biome-ignore lint/suspicious/noExplicitAny: each method answers its own shape.
   any
 >;
-
-/**
- * One line of the control log: a control call or a change of the person's that changed something,
- * or was refused. Never a message or a secret.
- */
-export interface Activity {
-  caller: string;
-  tool: string;
-  target?: string;
-  outcome: "done" | "refused";
-  reason?: string;
-}
 
 export interface ControlParts {
   self: string;

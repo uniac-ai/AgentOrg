@@ -33,10 +33,11 @@ import {
 import { connect } from "@agentorg/sdk/client";
 import type { z } from "zod";
 import { createActivity } from "./activity.js";
-import { type Activity, AGENTS_UNIT, createControl } from "./control.js";
+import { createControl } from "./control.js";
 import { schemaOf, secretsSchemaOf, settle } from "./form.js";
 import { createMounts, keysOf } from "./mounts.js";
 import { createOffers, type Offered, offeredOf } from "./offers.js";
+import { type Activity, AGENTS_UNIT, type AgentRecord, Records } from "./records.js";
 import {
   ALWAYS,
   alwaysOf,
@@ -48,7 +49,7 @@ import {
   treeOf,
 } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
-import { type AgentRecord, createStacks, Records, slotFieldOf } from "./stack.js";
+import { createStacks, slotFieldOf } from "./stack.js";
 
 type Origin = z.infer<typeof ConnectionOrigin>;
 type Agents = Slot<typeof agentProvider>["call"];

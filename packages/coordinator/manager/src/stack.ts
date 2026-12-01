@@ -5,38 +5,30 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  AgentCapability,
   type agentProvider,
-  type agents,
   type CapabilityPlugin,
-  ConnectionOrigin,
+  type ConnectionOrigin,
   type ConnectionStatus,
   type Creatable,
-  FactRow,
-  FieldValues,
+  type FactRow,
+  type FieldValues,
   type LiveSurface,
   type Made,
   type OwnCapability,
   type Problem,
-  ResultKind,
   type SettingsRoot,
   SkillName,
   SlotName,
-  Surface,
-  Template,
-  Template2,
+  type Template,
   type Unit,
-  UnitResult,
   type unitProvider,
-  View,
 } from "@agentorg/interfaces";
 import { type Log, NotConnected, OutcomeUnknown, Refused, type Slot } from "@agentorg/sdk";
-import { z } from "zod";
+import type { z } from "zod";
 import {
   AGENTS_EXPORT,
   AGENTS_REACH,
   AGENTS_SLOT,
-  AGENTS_UNIT,
   agentsUnit,
   SKILL as CONTROL_SKILL,
   SKILL_FILE as CONTROL_SKILL_FILE,
@@ -58,66 +50,20 @@ import {
   type Worked,
   workedOut,
 } from "./form.js";
+import {
+  AGENTS_UNIT,
+  type AgentCalls,
+  type AgentRecord,
+  type CreateInput,
+  known,
+  type Offer,
+  type Records,
+  type StackInput,
+  type UnitRecord,
+} from "./records.js";
 import { holdsControl, SKILL_TOOLS_EXPORT, SKILLS_SLOT } from "./settings.js";
 import type { SkillFiles, Skills } from "./skills.js";
 
-/** A unit an agent has: what its provider made, and what was filled in. Never a secret. */
-const UnitRecord = z.object({
-  /** Management's own id for it. */
-  instance: z.string(),
-  provider: z.string(),
-  /** The provider's id for it. */
-  providerInstance: z.string(),
-  unit: z.string(),
-  title: z.string(),
-  values: FieldValues,
-  /** By kind, the instance it took each result from. */
-  needs: z.record(ResultKind, z.string()),
-  results: z.array(UnitResult),
-  connections: z.array(z.object({ slot: z.string(), connection: z.string() })),
-  skills: z.array(z.string()),
-  /** It was added as the MCP unit, and reads back as one. */
-  viaMcp: z.literal(true).optional(),
-});
-/**
- * Something an agent holds, as it was built: what `agents.get` gives of it, and the Actor that
- * is it, which the person is connected to. One made only of plugins has no Actor, and so no slots
- * of the person's.
- */
-/**
- * An agent's own capability, the one its creatable gives it, is kept with the agent itself as its
- * `from`: no unit is, and a manager from before own capabilities still reads the record.
- */
-/**
- * What an agent holds, kept as written: its surfaces, its views and their rows keep members a
- * later version added, which this version doesn't know, so going back and forth loses none of
- * them. Only what this version knows is answered (`known`).
- */
-const CapabilityRecord = z.looseObject(AgentCapability.shape).extend({
-  actor: z.string().optional(),
-  surfaces: z.array(z.looseObject(Surface.shape)).max(16),
-  views: z
-    .array(
-      z
-        .looseObject(View.shape)
-        .extend({ fixed: z.array(z.looseObject(FactRow.shape)).max(32).optional() }),
-    )
-    .max(32),
-});
-/** Of a kept object, the members `schema` knows. */
-const knownTo = <T extends z.ZodObject>(schema: T, kept: object) =>
-  Object.fromEntries(
-    Object.entries(kept).filter(([key]) => Object.hasOwn(schema.shape, key)),
-  ) as z.output<T>;
-/** What a kept capability is, as this version answers it. */
-const known = (kept: z.output<typeof CapabilityRecord>) => ({
-  ...knownTo(AgentCapability, kept),
-  surfaces: kept.surfaces.map((one) => knownTo(Surface, one)),
-  views: kept.views.map(({ fixed, ...view }) => ({
-    ...knownTo(View, view),
-    ...(fixed ? { fixed: fixed.map((row) => knownTo(FactRow, row)) } : {}),
-  })),
-});
 type Rows = Record<string, z.infer<typeof FactRow>[]>;
 /**
  * What is wrong with the rows a unit gave: a view with neither an operation nor a surface has its
@@ -138,101 +84,6 @@ const withRows = (worked: Worked, rows: Rows) =>
     const given = rows[view.id];
     return given ? { ...view, fixed: given } : view;
   });
-/**
- * A capability mounted on an agent through management: what made it, the provider's id for it,
- * and what it was made with, with no argument its schema marks `secret`. `by` is who mounted it.
- */
-export const MountRecord = z.object({
-  /** Management's own id for it. */
-  mounted: z.string(),
-  provider: z.string(),
-  /** The provider's id for it; empty while the provider hasn't said. */
-  providerMounted: z.string(),
-  capability: z.string(),
-  title: z.string(),
-  arguments: z.record(z.string(), z.json()),
-  by: z.string(),
-  /** The template's mount it was mounted with, as one of the template's own. */
-  parent: z.string().optional(),
-  /**
-   * What management wired of what the provider made for it: its connections, exposed to the agent
-   * at their slots, and the skills it exposed to the agent for it. Its capability, if it made one, is
-   * the agent's capability `from` this mount.
-   */
-  made: z
-    .object({
-      connections: z.array(z.object({ slot: z.string(), connection: z.string() })),
-      skills: z.array(z.string()),
-    })
-    .optional(),
-});
-/** What only management knows of an agent: where it came from, what it is told, and its skills. */
-export const AgentRecord = z.object({
-  provider: z.string(),
-  creatable: z.string(),
-  instructions: z.string(),
-  skills: z.array(z.string()),
-  purpose: z.string().optional(),
-  avatar: z.string().optional(),
-  template: z.string().optional(),
-  units: z.array(UnitRecord).default([]),
-  /** What it holds, in its stack's order: one for each applied unit that builds one. */
-  capabilities: z.array(CapabilityRecord).default([]),
-  /** What was mounted on it through management, in the order it was. */
-  mounted: z.array(MountRecord).default([]),
-  /** Its export that is its chats, as its provider named it; `chat` for one kept before this was. */
-  chat: z.string().default("chat"),
-  /** The agent that made it, which may be gone by now. */
-  parent: z.object({ agent: z.string(), name: z.string() }).optional(),
-  /** The parent's computer, when it shares one: its own reach, for agents it makes. */
-  computer: z
-    .object({
-      access: z.string(),
-      /** As an earlier version kept it: `local` is on this machine. */
-      service: z.string().optional(),
-      /** On this machine: this computer, or a container here. */
-      here: z.literal(true).optional(),
-      browser: z.boolean(),
-      connections: z.array(z.object({ slot: z.string(), connection: z.string() })),
-      skills: z.array(z.string()),
-    })
-    .optional(),
-});
-export const Records = z.object({
-  agents: z.record(z.string(), AgentRecord),
-  connections: z.record(z.string(), ConnectionOrigin),
-  templates: z.record(z.string(), Template).default({}),
-  /** The templates of capabilities saved, by id: one under a shipped one's id is listed in its place. */
-  capabilityTemplates: z.record(z.string(), Template2).default({}),
-  /** A connection the person made, to its provider's id for it; none means they are the same. */
-  instances: z.record(z.string(), z.string()).default({}),
-  /**
-   * Each skill a unit gave, as it was copied here: its unit's provider and unit, and the sha256 of
-   * each of its files. It is replaced when its provider serves other text and it is as copied.
-   */
-  copies: z
-    .record(
-      z.string(),
-      z.object({
-        provider: z.string(),
-        unit: z.string(),
-        files: z.record(z.string(), z.string()),
-      }),
-    )
-    .default({}),
-  /**
-   * The skills units gave in a home from before copies were kept, still to be taken as copies:
-   * each is, once every file is its provider's text or one it shipped.
-   */
-  uncopied: z.array(z.string()).default([]),
-  /** The agent that added a skill or saved a template, which only it may replace or remove. */
-  authors: z
-    .object({
-      skills: z.record(z.string(), z.string()).default({}),
-      templates: z.record(z.string(), z.string()).default({}),
-    })
-    .default({ skills: {}, templates: {} }),
-});
 
 type TheAgent = z.infer<typeof AgentRecord>;
 type ThePlugin = z.infer<typeof CapabilityPlugin>;
@@ -246,11 +97,8 @@ type Values = z.infer<typeof FieldValues>;
 type Agents = Slot<typeof agentProvider>["call"];
 type Units = Slot<typeof unitProvider>["call"];
 type Applied = Awaited<ReturnType<Units["apply"]>>;
-type AgentCalls = Slot<typeof agents>["call"];
-type CreateInput = Parameters<AgentCalls["create"]>[0];
 type CheckInput = Parameters<AgentCalls["check"]>[0];
 type AddInput = Parameters<AgentCalls["addUnit"]>[0];
-export type StackInput = Extract<CreateInput, { stack: unknown }>["stack"];
 type FilledUnit = StackInput["units"][number];
 type StackBase = StackInput["base"];
 type Provided<T> = { actor: string; call: T };
@@ -277,13 +125,6 @@ const MAX_NAME = 128;
 const AGENT_PLUGINS = 64;
 const TOOLS = "tools@1";
 
-export interface Offer {
-  unit: TheUnit;
-  provider: string;
-  providerName: string;
-  /** None for management's own. */
-  call?: Units;
-}
 /** What makes an agent an agent's: who made it, and what of its parent's it shares. */
 interface Child {
   parent: { agent: string; name: string };
