@@ -1,7 +1,10 @@
 /**
- * Management's records: what it keeps of each agent and of what was made for it, and the shapes and
- * names its parts share. It takes nothing of management's own.
+ * Management's records: what it keeps of each agent and of what was made for it, the store that
+ * reads and saves them, and the shapes and names its parts share. It takes nothing of management's
+ * own.
  */
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   AgentCapability,
   type agents,
@@ -17,7 +20,7 @@ import {
   type unitProvider,
   View,
 } from "@agentorg/interfaces";
-import type { Slot } from "@agentorg/sdk";
+import { type Log, Refused, type Slot } from "@agentorg/sdk";
 import { z } from "zod";
 
 /** A unit an agent has: what its provider made, and what was filled in. Never a secret. */
@@ -199,4 +202,140 @@ export interface Activity {
   target?: string;
   outcome: "done" | "refused";
   reason?: string;
+}
+
+const FILE = "manager.json";
+
+/**
+ * The records as this version reads them. What an agent holds keeps the members a later version
+ * added (`CapabilityRecord`). A member this version doesn't know anywhere else, such as in a saved
+ * template, whose members say how an agent is built, is left out, and is gone after this version
+ * next saves; the rest is still read, where before all of it was set aside. What was left out is
+ * given back, to be said once. This relies on zod reporting `unrecognized_keys` at the object's
+ * path, which it does for the records' strict shapes: they hold no union of objects, where it
+ * could read a record as another of its kinds.
+ */
+function withoutLater(parsed: unknown) {
+  const left: string[] = [];
+  for (;;) {
+    const read = Records.safeParse(parsed);
+    if (read.success) return { read: read.data, left };
+    const { issues } = read.error;
+    if (!issues.every((issue) => issue.code === "unrecognized_keys")) throw read.error;
+    let dropped = false;
+    for (const issue of issues) {
+      const at = issue.path.reduce<unknown>(
+        (value, key) => (value as Record<PropertyKey, unknown> | undefined)?.[key],
+        parsed,
+      ) as Record<string, unknown> | undefined;
+      for (const key of issue.keys)
+        if (at && key in at) {
+          delete at[key];
+          left.push([...issue.path, key].join("."));
+          dropped = true;
+        }
+    }
+    if (!dropped) throw read.error;
+  }
+}
+
+/**
+ * Management's records as its folder keeps them, read once, when this is called: `save` writes
+ * them whole. With them, the agents being made, and what looks either up.
+ */
+export function createRecords(dir: string, log: Log) {
+  const path = join(dir, FILE);
+  const read = (): z.infer<typeof Records> => {
+    const empty = {
+      agents: {},
+      connections: {},
+      templates: {},
+      capabilityTemplates: {},
+      instances: {},
+      copies: {},
+      uncopied: [],
+      authors: { skills: {}, templates: {} },
+    };
+    let raw: string;
+    try {
+      raw = readFileSync(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty;
+      throw error;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      const { read, left } = withoutLater(parsed);
+      if (left.length > 0)
+        log.warn("Management's records hold what a later version wrote: left out.", { left });
+      // From before copies were kept: its units' skills are still to be taken as copies, each
+      // when its text is one its provider shipped.
+      if (parsed && typeof parsed === "object" && !("copies" in parsed))
+        read.uncopied = [
+          ...new Set(
+            Object.values(read.agents).flatMap((agent) =>
+              agent.units.flatMap((unit) => unit.skills),
+            ),
+          ),
+        ];
+      return read;
+    } catch {
+      renameSync(path, `${path}.unreadable-${Date.now()}`);
+      log.error("Management's records can't be read: they are set aside and start empty.");
+      return empty;
+    }
+  };
+  const records = read();
+  const save = () => {
+    writeFileSync(`${path}.tmp`, JSON.stringify(records), { mode: 0o600, flush: true });
+    renameSync(`${path}.tmp`, path);
+  };
+  /**
+   * Agents being made: their provider is given what is mounted on them and they can read their
+   * skills, and nothing else can see them yet.
+   */
+  const creating = new Map<string, z.infer<typeof AgentRecord>>();
+  const recordOf = (agent: string) => {
+    const record = records.agents[agent];
+    if (!record) throw new Refused("unknown", `Management has no agent ${agent}.`);
+    return record;
+  };
+  /** The caller when it's an agent, which reaches these only through its control unit. */
+  const agentOf = (caller: string) =>
+    records.agents[caller] || creating.has(caller) ? caller : undefined;
+  /** A skill an agent added is seen by it and the agents below it, until the person shares it. */
+  const seesSkill = (caller: string, name: string) => {
+    const author = records.authors.skills[name];
+    if (!author || !agentOf(caller)) return true;
+    const seen = new Set<string>();
+    for (let at: string | undefined = caller; at && !seen.has(at); ) {
+      if (at === author) return true;
+      seen.add(at);
+      at = records.agents[at]?.parent?.agent;
+    }
+    return false;
+  };
+  const settingsOf = (agent: string) => creating.get(agent) ?? recordOf(agent);
+  const originOf = (connection: string) => {
+    const origin = records.connections[connection];
+    if (!origin) throw new Refused("unknown", `Management has no connection ${connection}.`);
+    return origin;
+  };
+  const instanceOf = (connection: string) => records.instances[connection] ?? connection;
+  const forget = (connection: string) => {
+    delete records.connections[connection];
+    delete records.instances[connection];
+  };
+  return {
+    records,
+    save,
+    creating,
+    recordOf,
+    agentOf,
+    seesSkill,
+    settingsOf,
+    originOf,
+    instanceOf,
+    forget,
+  };
 }
