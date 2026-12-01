@@ -19,6 +19,7 @@ import type { z } from "zod";
 import { createActivity } from "./activity.js";
 import { createAgentEnd } from "./agent.js";
 import { createAnswers } from "./answers.js";
+import { createStacks } from "./build.js";
 import { createControl } from "./control.js";
 import { createHubEnd } from "./hub.js";
 import { createMounts } from "./mounts.js";
@@ -26,7 +27,6 @@ import { createOffers } from "./offers.js";
 import { CONTROL_ROOT, createRecords, holdsControl } from "./records.js";
 import { fitted, SKILL_TOOL, skillAsked } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
-import { createStacks } from "./stack.js";
 
 const ACTIVITY = "activity.jsonl";
 
