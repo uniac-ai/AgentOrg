@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { Hub, listen, PERSON } from "@agentorg/hub";
 import { hubBindings, llmSession } from "@agentorg/interfaces";
 import { defineInterface, describeInterface, type Interface } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
+import { Hub, listen, PERSON } from "../src/index.ts";
 
 /** `llm.session@1` as it was before `retrying`: its methods, and `delta` its one event. */
 const before = defineInterface({

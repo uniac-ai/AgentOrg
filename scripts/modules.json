@@ -34,18 +34,6 @@
   },
   "crossings in src": {},
   "crossings in tests and scripts": {
-    "packages/agent-provider/assistant/test/provider.test.ts": {
-      "coordinator": "stands up a real Hub to test against"
-    },
-    "packages/agent-provider/assistant/test/run-path.test.ts": {
-      "coordinator": "stands up a real Hub to test against"
-    },
-    "packages/agent-provider/chatgpt/test/program.test.ts": {
-      "coordinator": "stands up a real Hub to test against"
-    },
-    "packages/agent-provider/chatgpt/test/session-version.test.ts": {
-      "coordinator": "stands up a real Hub to test against"
-    },
     "packages/shell/scripts/build.js": {
       "all-in-one": "reads the cli's package.json for its version, which it writes into dist/frontend.json as the release the frontend comes with"
     },

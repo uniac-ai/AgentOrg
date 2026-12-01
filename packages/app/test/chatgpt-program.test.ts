@@ -15,8 +15,8 @@ import test from "node:test";
 import { Hub, listen, PERSON } from "@agentorg/hub";
 import { accountLogin, hubActors, hubBindings, llmSession } from "@agentorg/interfaces";
 import { connect } from "@agentorg/sdk/client";
-import { startChatGPT } from "../src/index.ts";
-import { completed, delta, fakeOpenAI, text } from "./fake-openai.ts";
+import { startChatGPT } from "chatgpt";
+import { completed, delta, fakeOpenAI, text } from "chatgpt/fake-openai";
 
 const REDIRECT = "http://127.0.0.1:4321/oauth/chatgpt";
 const until = async (condition: () => boolean, ms = 15_000) => {

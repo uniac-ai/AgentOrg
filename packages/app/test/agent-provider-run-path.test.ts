@@ -8,8 +8,8 @@ import test from "node:test";
 import { Hub, type HubOptions, listen, PERSON } from "@agentorg/hub";
 import { chat, hubActors, hubGrants, kv, llmSession, tools } from "@agentorg/interfaces";
 import { connect } from "@agentorg/sdk/client";
-import { asAsked } from "./as-asked.ts";
-import engine, { engines } from "./engine-actor.ts";
+import { asAsked } from "assistant/as-asked";
+import engine, { engines } from "assistant/engine-actor";
 
 type Item = { type: string; callId?: string; output?: string };
 type Request = { input: Item[]; tools?: { name: string; parameters: unknown }[] };

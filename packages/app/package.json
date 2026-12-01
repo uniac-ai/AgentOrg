@@ -54,6 +54,7 @@
   },
   "devDependencies": {
     "@agentorg/computer": "0.0.42",
+    "@agentorg/summary": "0.0.0",
     "@playwright/test": "1.64.1",
     "@types/ws": "^8.18.2"
   },
