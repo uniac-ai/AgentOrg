@@ -3,15 +3,18 @@
  * is the agent's `model` slot, a work's summary is written by what its `summary` capability
  * offers, and what a request says and offers is what the agent's capabilities give: those every
  * agent has, and those the tree of what is mounted on it names, as its host was last given it. Its
- * host says where the records are kept and what the agent is told when it gives no tree.
+ * host says where the records are kept and what the agent is told when it gives no tree. It brings
+ * the agent's model capability and its connections, which its host mounts.
  */
 import type { kv, SettingsRoot } from "@agentorg/interfaces";
 import { type Conversed, type Model, type Part, Refusal, type Summarizer } from "@agentorg/looper";
 import { Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
+import { connections } from "./capabilities/connections.js";
 import { WORDS } from "./capabilities/instructions.js";
 import { createChats } from "./chats.js";
-import type { AgentHub, Model as AgentModel } from "./connector.js";
+import type { AgentHub } from "./connector.js";
+import { type Model as AgentModel, model as modelCapability } from "./model.js";
 import { type AgentPlugins, NO_PLUGINS } from "./plugins.js";
 import { MAX_INSTRUCTIONS } from "./settings.js";
 import { type LeftOut, listsTools, offered, offeredName, relayed } from "./tools.js";
@@ -323,6 +326,11 @@ export function startEngine(
     hold: holdNamed,
     /** The model chosen for it, if one is: the provider's default if none. */
     chosen,
+    /**
+     * The capabilities it brings, which its host mounts after its connector, in this order: its
+     * model, which asks with the model chosen for it, and its connections.
+     */
+    brings: [modelCapability(chosen), connections()],
     /** The models the agent can use, and the one chosen for it. */
     async models() {
       const [{ models }, current] = await Promise.all([ctx.slots.model.call.models({}), chosen()]);

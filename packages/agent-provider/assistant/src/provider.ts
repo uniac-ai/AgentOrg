@@ -31,12 +31,11 @@ import {
 import { type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { z } from "zod";
-import { connections } from "./capabilities/connections.js";
 import { control } from "./capabilities/control.js";
 import { instructions } from "./capabilities/instructions.js";
 import { offered } from "./capabilities/offered.js";
 import { skills } from "./capabilities/skills.js";
-import { type AgentHub, type Channel, connector, model } from "./connector.js";
+import { type AgentHub, type Channel, connector } from "./connector.js";
 import { createLocalStore } from "./local-store.js";
 import {
   type AgentContext,
@@ -99,6 +98,11 @@ export interface Engine {
   hold: () => Promise<void>;
   /** The model chosen for it, if one is: the provider's default if none. */
   chosen: () => Promise<string | undefined>;
+  /**
+   * The capabilities it brings, which the agent mounts after its connector, in this order: its
+   * model and its connections.
+   */
+  brings: Capability[];
   /** The models the agent can use, and the one chosen for it. */
   models(): Promise<{ models: { id: string; name: string }[]; current?: string | undefined }>;
   /** Choose the model for its next requests; with none, the provider's default. */
@@ -356,15 +360,12 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
         throw refused ?? error;
       });
       if (!channel || !engine) throw new Error("Its channel opened with no engine.");
-      // Its model, for its capabilities' own questions, with the model chosen for it; its
-      // connections, which offer the model what is exposed to it; and what every agent is given to
-      // mount, such as its summary, which writes a work's summary once its earlier steps are past
-      // the budget.
-      const running = engine;
+      // What its engine brings: its model, for its capabilities' own questions, with the model
+      // chosen for it, and its connections, which offer the model what is exposed to it. Then what
+      // every agent is given to mount, such as its summary, which writes a work's summary once its
+      // earlier steps are past the budget.
       try {
-        await context.mount(model(() => running.chosen()));
-        await context.mount(connections());
-        for (const capability of mounts) await context.mount(capability);
+        for (const capability of [...engine.brings, ...mounts]) await context.mount(capability);
       } finally {
         isMounted();
       }

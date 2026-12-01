@@ -6,7 +6,8 @@ import type { Context } from "cordis";
 import { connections } from "../src/capabilities/connections.ts";
 import { control } from "../src/capabilities/control.ts";
 import { OFFERED_MAX, offered } from "../src/capabilities/offered.ts";
-import { type AgentHub, type Model, model } from "../src/connector.ts";
+import type { AgentHub } from "../src/connector.ts";
+import { type Model, model } from "../src/model.ts";
 import { type Capability, createPluginHost } from "../src/plugins.ts";
 
 /** A kv store in memory, as an agent's own store answers. */
