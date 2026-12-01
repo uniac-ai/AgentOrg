@@ -236,7 +236,7 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
     unmount(input: In<"unmount">): Promise<Out<"unmount">>;
   };
   /** The build's calls it makes. */
-  stacks: {
+  build: {
     units(): Promise<Out<"units">>;
     templates(): Promise<Out<"templates">>;
     saveTemplate(template: In<"saveTemplate">, agent?: string): Promise<Out<"saveTemplate">>;
@@ -307,7 +307,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     hubEnd,
     agentEnd,
     capabilityEnd,
-    stacks,
+    build,
     removeWhole,
   } = parts;
   const {
@@ -346,7 +346,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
       : {};
   const withControl = async <T extends { id: string; arguments: unknown }>(all: T[]) => {
     const schema = all.some((one) => one.id === CONTROL_ROOT)
-      ? await stacks.controlSchema()
+      ? await build.controlSchema()
       : undefined;
     return all.map((one) =>
       one.id === CONTROL_ROOT && schema ? { ...one, arguments: schema as never } : one,
@@ -470,20 +470,20 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
       ),
     }),
 
-    units: () => stacks.units(),
-    templates: () => stacks.templates(),
-    saveTemplate: (template, { caller }) => stacks.saveTemplate(template, agentOf(caller)),
-    removeTemplate: (input, { caller }) => stacks.removeTemplate(input, agentOf(caller)),
-    check: (input) => stacks.check(input),
-    create: (input, { caller }) => stacks.create(input, caller),
+    units: () => build.units(),
+    templates: () => build.templates(),
+    saveTemplate: (template, { caller }) => build.saveTemplate(template, agentOf(caller)),
+    removeTemplate: (input, { caller }) => build.removeTemplate(input, agentOf(caller)),
+    check: (input) => build.check(input),
+    create: (input, { caller }) => build.create(input, caller),
     async addUnit(input, { caller }) {
-      const added = await stacks.serial(input.agent, () => stacks.addUnit(input, caller));
+      const added = await build.serial(input.agent, () => build.addUnit(input, caller));
       // An agents unit added reaches the agents it may talk to.
       if (input.unit.unit === AGENTS_UNIT)
-        await stacks.reachAgents((_, holder) => holder === input.agent);
+        await build.reachAgents((_, holder) => holder === input.agent);
       return added;
     },
-    removeUnit: (input) => stacks.serial(input.agent, () => stacks.removeUnit(input)),
+    removeUnit: (input) => build.serial(input.agent, () => build.removeUnit(input)),
     activity: (input) => activity.read(input),
     async live({ agent, instance, surface, mode }) {
       const record = recordOf(agent);
@@ -503,7 +503,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
 
     async list() {
       // An agent being made is listed once it is made, or not at all if it is undone.
-      await stacks.created(listWaitMs ?? LIST_WAIT_MS);
+      await build.created(listWaitMs ?? LIST_WAIT_MS);
       const actors = await hubEnd.openActors();
       return {
         agents: await Promise.all(
@@ -530,7 +530,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     },
     async get({ agent }) {
       const record = recordOf(agent);
-      const { units, tools, instanceOfSkill, instanceOfSlot, capabilities } = await stacks.read(
+      const { units, tools, instanceOfSkill, instanceOfSlot, capabilities } = await build.read(
         agent,
         record,
       );
@@ -578,7 +578,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     models: ({ agent }) => agentEnd.models({ agent }),
     setModel: (input) => agentEnd.setModel(input),
     expose: (input, { caller }) =>
-      stacks.serial(input.agent, async () => {
+      build.serial(input.agent, async () => {
         const record = recordOf(input.agent);
         if ("connection" in input)
           return {
@@ -596,9 +596,9 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
         return {};
       }),
     unexpose: (input) =>
-      stacks.serial(input.agent, async () => {
+      build.serial(input.agent, async () => {
         const record = recordOf(input.agent);
-        if (stacks.fromUnit(record, input))
+        if (build.fromUnit(record, input))
           throw new Refused("state", "This came with a unit: remove the unit.");
         if ("slot" in input) {
           await hubEnd.unexpose({ to: input.agent, slot: input.slot });
@@ -694,7 +694,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
         }
       ).creatables;
       if (!base) throw new Refused("not_connected", "No agent provider is connected.");
-      return stacks.create(
+      return build.create(
         {
           stack: { base: { provider: base.provider, creatable: base.id }, units: [] },
           name,

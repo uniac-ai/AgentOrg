@@ -167,7 +167,7 @@ interface Work {
   origins: Record<string, Origin>;
 }
 
-export interface StackParts {
+export interface BuildParts {
   self: string;
   hub: HubEnd;
   /** The agent end: the agent providers, and each agent's provider given its list. */
@@ -228,7 +228,7 @@ const refusal = (problems: TheProblem[]) =>
       .slice(0, MAX_MESSAGE),
   );
 
-export function createStacks(parts: StackParts) {
+export function createBuild(parts: BuildParts) {
   const { self, hub, agentEnd, capabilityEnd, records, save, library, creating, log, recordOf } =
     parts;
   const { changed, baseOf, baseProviderNamed } = agentEnd;
