@@ -19,6 +19,7 @@ import type { z } from "zod";
 import { createActivity } from "./activity.js";
 import { createAgentEnd } from "./agent.js";
 import { createAnswers } from "./answers.js";
+import { createBuild } from "./build.js";
 import { createControl } from "./control.js";
 import { createHubEnd } from "./hub.js";
 import { createMounts } from "./mounts.js";
@@ -26,7 +27,6 @@ import { createOffers } from "./offers.js";
 import { CONTROL_ROOT, createRecords, holdsControl } from "./records.js";
 import { fitted, SKILL_TOOL, skillAsked } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
-import { createStacks } from "./stack.js";
 
 const ACTIVITY = "activity.jsonl";
 
@@ -134,19 +134,19 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         instanceOf,
         unitMaking,
         fromEach,
-        serial: (agent, work) => stacks.serial(agent, work),
+        serial: (agent, work) => build.serial(agent, work),
         // The agent end is made next: read as each is called.
         changed: (agent) => agentEnd.changed(agent),
         give: (agent) => agentEnd.give(agent),
         wire: (agent, record, root, made, skillOf) =>
-          stacks.wireMade(agent, record, root, made, skillOf),
-        unwire: (agent, record, root) => stacks.unwireMade(agent, record, root),
+          build.wireMade(agent, record, root, made, skillOf),
+        unwire: (agent, record, root) => build.unwireMade(agent, record, root),
         unreachControl: async (agent) => {
           await hubEnd.unreachControl(agent);
           await hubEnd.unreachAgents(agent);
         },
-        settleControl: (record, given, by) => stacks.settleControl(record, given as never, by),
-        wireControl: (agent, record) => stacks.wireControl(agent, record),
+        settleControl: (record, given, by) => build.settleControl(record, given as never, by),
+        wireControl: (agent, record) => build.wireControl(agent, record),
         nameOf: hubEnd.nameOf,
       });
       const { unitProviders, capabilityProviders, readOffers, removeConnection } = capabilityEnd;
@@ -173,7 +173,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         removeAgent,
       } = agentEnd;
 
-      const stacks = createStacks({
+      const build = createBuild({
         self: options.actorId,
         hub: hubEnd,
         records,
@@ -185,7 +185,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         agentEnd,
         capabilityEnd,
         recordOf,
-        fromEach,
       });
 
       /**
@@ -205,16 +204,16 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           control &&
           (capability === CONTROL_ROOT || control.parent === made.mounted)
         )
-          await stacks.reachAgents((_, reaching) => reaching === agent);
+          await build.reachAgents((_, reaching) => reaching === agent);
         return made;
       };
 
       /** Its units and connections go first: if one can't, the agent is here to be tried again. */
       const removeWhole = (agent: string) =>
-        stacks.serial(agent, async () => {
+        build.serial(agent, async () => {
           const record = recordOf(agent);
           await capabilityEnd.unmountAll(agent, record);
-          await stacks.removeAll(agent, record);
+          await build.removeAll(agent, record);
           for (const [connection, origin] of Object.entries(records.connections)) {
             if (origin.madeFor !== agent) continue;
             await removeConnection(connection, origin.provider);
@@ -257,10 +256,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         readSkillFolder,
         activity,
         fromEach,
+        log,
         hubEnd,
         agentEnd,
         capabilityEnd,
-        stacks,
+        build,
         removeWhole,
         mount: (input, caller) =>
           mountReaching(input.agent, input.capability, () => capabilityEnd.mount(input, caller)),
@@ -294,12 +294,12 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         owning = (async () => {
           do {
             owningAgain = false;
-            await stacks.holdOwns().catch((error) => {
+            await build.holdOwns().catch((error) => {
               if (!alreadyGone(error))
                 log.warn(`Holding what agents give themselves: ${messageOf(error)}`);
             });
             // An agent that now holds its own Work is reached by the one that made it.
-            await stacks.reachAgents();
+            await build.reachAgents();
           } while (owningAgain);
         })().finally(() => {
           owning = undefined;
@@ -319,7 +319,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         refreshingNow = (async () => {
           do {
             refreshAgain = false;
-            await stacks
+            await build
               .refreshSkills()
               .catch((error) => log.warn(`Bringing skills up to date: ${messageOf(error)}`));
           } while (refreshAgain);
@@ -336,7 +336,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           // One that has closed, or isn't back yet, has nothing to reach, and the agent that
           // made it reaches its Work no more until it is back.
           if (actor && !(await hubEnd.actorOf({ actorId: actor })).connected)
-            return void (await stacks.reachAgents((reached) => reached === actor));
+            return void (await build.reachAgents((reached) => reached === actor));
           // A unit provider that is back may serve newer skills than were copied here.
           if (actor && unitProviders().some((one) => one.actor === actor)) void refreshing();
           // An agent provider that is back holds nothing of what is mounted on its agents; and
@@ -344,12 +344,12 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           giveAll(actor);
           giveOwed();
           await Promise.all([
-            stacks.holdOwns(actor),
+            build.holdOwns(actor),
             hubEnd.reachHeld(actor),
             hubEnd.reachControl(actor),
             hubEnd.reachSkills(actor),
           ]);
-          await stacks.reachAgents(
+          await build.reachAgents(
             (reached, holder) => !actor || reached === actor || holder === actor,
           );
         })().catch((error) => {
@@ -381,12 +381,12 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         self: options.actorId,
         records,
         creatingCount: () => creating.size,
-        catalog: stacks.catalog,
+        catalog: build.catalog,
         boundTo: hubEnd.boundTo,
-        templates: stacks.allTemplates,
+        templates: build.allTemplates,
         baseProviderNamed: agentEnd.baseProviderNamed,
-        serial: stacks.serial,
-        create: (input, caller, child) => stacks.create(input, caller, child),
+        serial: build.serial,
+        create: (input, caller, child) => build.create(input, caller, child),
         nameOf: hubEnd.nameOf,
         statusOf: agentStatus,
         start: startAgent,

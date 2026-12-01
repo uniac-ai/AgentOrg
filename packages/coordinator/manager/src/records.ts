@@ -192,8 +192,26 @@ export interface Offer {
 /** A capability on offer, as the agent is told it. */
 export type Offered = { id: string; title: string; description: string };
 
+/** The longest message management gives back, as a problem's or a refusal's. */
+export const MAX_MESSAGE = 2000;
+/** The unit on offer from the provider of that name on the Hub; refused `unknown` if none is. */
+export const offerNamed = (offers: Offer[], providerName: string, unit: string) => {
+  const offer = offers.find((one) => one.providerName === providerName && one.unit.id === unit);
+  if (!offer) throw new Refused("unknown", `${providerName} offers no unit ${unit}.`);
+  return offer;
+};
+
 export const AGENTS_UNIT = "control";
 export const AGENTS_SLOT = "control";
+/** Management's own units. They ask no provider: each is an exposure, and is read back as one, no unit. */
+export const SKILL_UNIT = "skill";
+export const CONNECTION_UNIT = "connection";
+/** Its own Memory unit, which is no exposure: a unit of the stack, as the agents unit is. */
+export const MEMORY_UNIT = "memory";
+/** One exposure, however it's reached: it stands for the Connection unit or a kind of connection. */
+export const MCP_UNIT = "mcp";
+export const MCP_SLOT = "slot";
+export const MCP_HOW = "how";
 /**
  * Where a release before exposed management's `agents@1` to an agent holding control, beside its
  * `control` tools. None is now: management takes it off as it starts.
