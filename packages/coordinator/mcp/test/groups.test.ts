@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Hub, listen, PERSON } from "@agentorg/hub";
 import { tools } from "@agentorg/interfaces";
 import { connect } from "@agentorg/sdk/client";
-import { Connection, type Groups } from "../src/connection.ts";
+import { Connection, type Groups } from "../src/connections.ts";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const GROUPS: Groups = { meta: "test/group", stop: "test/group/stop" };
