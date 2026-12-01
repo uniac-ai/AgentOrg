@@ -1119,7 +1119,13 @@ test("the person's get and the agent's capability_list give one tree of what the
   const output = inputs
     .flat()
     .find((item) => item.type === "function_call_output" && item.call_id === "l1")?.output;
-  type Part = { name: string; parent?: string; kind?: string; added?: { functions: string[] } };
+  type Part = {
+    name: string;
+    state?: string;
+    parent?: string;
+    kind?: string;
+    added?: { functions: string[] };
+  };
   const byAgent = (JSON.parse(output ?? "{}") as { composition?: Part[] }).composition;
   const byPerson = (await person.call<{ composition?: Part[] }>("agents", "get", { agent }))
     .composition;
@@ -1129,6 +1135,13 @@ test("the person's get and the agent's capability_list give one tree of what the
   assert.deepEqual(
     [...parts.keys()].filter((name) => name.startsWith("nest") || name === "control"),
     ["control", "nest", "nest-watcher-#", "nest-child"],
+  );
+  // Every agent holds its summary, mounted, after its model and its connections.
+  assert.deepEqual(
+    (byPerson ?? [])
+      .filter(({ name }) => ["model", "connections", "summary"].includes(name))
+      .map(({ name, state }) => `${name}: ${state}`),
+    ["model: mounted", "connections: mounted", "summary: mounted"],
   );
   assert.equal(parts.get("nest-watcher-#")?.kind, "plugin");
   assert.equal(parts.get("nest-watcher-#")?.parent, "nest");
