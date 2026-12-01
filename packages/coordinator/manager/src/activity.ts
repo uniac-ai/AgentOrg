@@ -5,7 +5,7 @@
  * sent, and no secret.
  */
 import { appendFileSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import type { Activity } from "./control.js";
+import type { Activity } from "./records.js";
 
 interface Entry extends Activity {
   seq: number;
