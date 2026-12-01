@@ -2,7 +2,6 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   type Arguments,
-  agentProvider,
   agents,
   agents2,
   type ConnectionOrigin,
@@ -14,7 +13,6 @@ import {
   hubActors,
   hubBindings,
   hubGrants,
-  type ProvidedStatus,
   skills,
   type Template,
   type Template2,
@@ -33,11 +31,12 @@ import {
 import { connect } from "@agentorg/sdk/client";
 import type { z } from "zod";
 import { createActivity } from "./activity.js";
+import { createAgentEnd } from "./agent.js";
 import { createControl } from "./control.js";
 import { schemaOf, secretsSchemaOf, settle } from "./form.js";
 import { createHubEnd } from "./hub.js";
 import { createMounts, keysOf } from "./mounts.js";
-import { createOffers, type Offered, offeredOf } from "./offers.js";
+import { createOffers } from "./offers.js";
 import {
   type Activity,
   AGENTS_UNIT,
@@ -45,13 +44,13 @@ import {
   CONTROL_ROOT,
   createRecords,
   holdsControl,
+  type Offered,
 } from "./records.js";
-import { ALWAYS, alwaysOf, fitted, SKILL_TOOL, skillAsked, treeOf } from "./settings.js";
+import { fitted, SKILL_TOOL, skillAsked } from "./settings.js";
 import { createSkills, readSkillFolder } from "./skills.js";
 import { createStacks, slotFieldOf } from "./stack.js";
 
 type Origin = z.infer<typeof ConnectionOrigin>;
-type Agents = Slot<typeof agentProvider>["call"];
 type Units = Slot<typeof unitProvider>["call"];
 type Capabilities = Slot<typeof capabilityProvider>["call"];
 type Status = z.infer<typeof ConnectionStatus>;
@@ -210,7 +209,32 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           .filter(({ described }) => described.id === id && described.hash === hash)
           .map(({ provider, call }) => ({ actor: provider.actor, call: call as unknown as T }));
       };
-      const agentProviders = () => exposed<Agents>(agentProvider);
+      const agentEnd = createAgentEnd({
+        self: options.actorId,
+        exposed,
+        hub: hubEnd,
+        library,
+        records,
+        creating,
+        recordOf,
+        settingsOf,
+        log,
+        // Until what is on offer has its own end: read as each is called.
+        onOffer: () => onOffer,
+        offersRead: () => readingOffers,
+      });
+      const {
+        agentProviders,
+        give,
+        giveAll,
+        giveOwed,
+        changed,
+        status: agentStatus,
+        makerOf,
+        start: startAgent,
+        stop: stopAgent,
+        removeAgent,
+      } = agentEnd;
       const unitProviders = () => exposed<Units>(unitProvider);
       const capabilityProviders = () => exposed<Capabilities>(capabilityProvider);
       const named = <T extends { actor: string }>(list: T[], actor: string, what: string) => {
@@ -239,115 +263,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       let onOffer: Offered[] = [];
       /** The read of it under way, if one is. */
       let readingOffers: Promise<void> | undefined;
-      /**
-       * What is mounted on an agent now, as its provider is given it: the tree, with the words
-       * management tells it of itself and the skills exposed to it, each with what its `ALWAYS.md`
-       * says, so the agent reads nothing for it.
-       */
-      const listOf = (agent: string) => {
-        const record = settingsOf(agent);
-        const { instructions, purpose, parent, skills: names } = record;
-        // A message from its maker says it is from its id: this says whose that is, while the
-        // maker is here. Its name is the maker's own words, kept to one line.
-        const maker = parent && records.agents[parent.agent] ? parent : undefined;
-        const told = [
-          instructions,
-          ...(purpose ? [`What you are for: ${purpose}`] : []),
-          ...(maker
-            ? [
-                `You were made by the agent ${JSON.stringify(maker.name.replace(/\s+/g, " ").trim())} (${maker.agent}). Its messages to you say they are from ${maker.agent}.`,
-              ]
-            : []),
-        ].join("\n\n");
-        const exposed = names.flatMap((name) => {
-          const entry = library.entry(name);
-          const always = entry && alwaysOf(library.read(name, ALWAYS));
-          return entry ? [always ? { ...entry, always } : entry] : [];
-        });
-        return treeOf(record, options.actorId, told, exposed, offeredOf(onOffer));
-      };
-      /** Each agent's giving now, so each is given its list after the one before has answered. */
-      const giving = new Map<string, Promise<void>>();
-      /** Each agent's last giving asked for, while it hasn't begun: it gives the newest list. */
-      const waiting = new Map<string, Promise<void>>();
-      /**
-       * The agents whose provider hasn't taken their list: it wasn't there to be called, or didn't
-       * answer. Each is owed its list until its provider takes one.
-       */
-      const owed = new Set<string>();
-      /**
-       * Give an agent's provider what is mounted on the agent now, and settle once it has answered:
-       * the list is made as it goes, so the last given is the newest. A list its provider doesn't
-       * take, because it isn't there or doesn't answer, is owed, and nothing fails for it: it is
-       * given again at whatever shows the provider may take it now, whether or not what is mounted
-       * changes meanwhile.
-       */
-      const give = (agent: string) => {
-        const done = (giving.get(agent) ?? Promise.resolve()).then(async () => {
-          if (waiting.get(agent) === done) waiting.delete(agent);
-          // What is on offer is told in it: a read under way is waited for.
-          await readingOffers;
-          const record = creating.get(agent) ?? records.agents[agent];
-          // One gone meanwhile is owed nothing.
-          if (!record) return void owed.delete(agent);
-          const provider = agentProviders().find((one) => one.actor === record.provider);
-          if (!provider) return void owed.add(agent);
-          // Its tools first, so the turn its list lets run lists them: one that can't have them
-          // yet is owed its list.
-          if (!(await hubEnd.reachTools(agent, record))) return void owed.add(agent);
-          try {
-            await provider.call.mounted({ agent, mounted: listOf(agent) });
-          } catch (error) {
-            owed.add(agent);
-            log.warn(`Giving an agent what is mounted on it: ${messageOf(error)}`, { agent });
-            return;
-          }
-          owed.delete(agent);
-          // It answers: what it is owed for its other agents, it may take now too.
-          giveOwed(record.provider);
-        });
-        giving.set(agent, done);
-        waiting.set(agent, done);
-        void done.then(() => {
-          if (giving.get(agent) === done) giving.delete(agent);
-        });
-        return done;
-      };
-      /** Give every agent of `actor`, or of every agent provider there now, its list. */
-      const giveAll = (actor?: string) => {
-        for (const [agent, record] of Object.entries(records.agents))
-          if (actor === undefined || record.provider === actor) void give(agent);
-      };
-      /**
-       * Give each agent owed its list, or each of `actor`'s, again: one with a giving that hasn't
-       * begun has it given already.
-       */
-      const giveOwed = (actor?: string) => {
-        for (const agent of owed) {
-          const record = creating.get(agent) ?? records.agents[agent];
-          if (!waiting.has(agent) && (actor === undefined || record?.provider === actor))
-            void give(agent);
-        }
-      };
-      /**
-       * What is mounted on the agent changed: its provider is given its list. It settles once the
-       * provider has answered.
-       */
-      const changed = (agent: string) => give(agent);
-      const agentStatus = async (
-        agent: string,
-        provider: string,
-      ): Promise<z.infer<typeof ProvidedStatus>> => {
-        let status: z.infer<typeof ProvidedStatus>;
-        try {
-          status = await named(agentProviders(), provider, "agent provider").call.status({ agent });
-        } catch {
-          return { state: "down" as const, detail: "Its provider can't be reached." };
-        }
-        // It answers: what it is owed for its agents, it may take now.
-        giveOwed(provider);
-        return status;
-      };
       const connectionStatus = async (connection: string): Promise<Status> => {
         const unit = stacks.unitMaking(connection);
         if (unit) return stacks.connectionStatus(unit, connection);
@@ -371,16 +286,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           if (!alreadyGone(error)) throw error;
         }
         await hub.actors.close({ actorId: connection });
-      };
-      /** The same for an agent. */
-      const removeAgent = async (agent: string, provider: string) => {
-        const maker = agentProviders().find((one) => one.actor === provider);
-        try {
-          if (maker) return void (await maker.call.remove({ agent }));
-        } catch (error) {
-          if (!alreadyGone(error)) throw error;
-        }
-        await hub.actors.close({ actorId: agent });
       };
       /** Delete a skill, and settle once each agent it was exposed to has been given that. */
       const dropSkill = (name: string) => {
@@ -407,14 +312,10 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         creating,
         log,
         shipped: options.templates ?? [],
-        agentProviders,
+        agentEnd,
         unitProviders,
         recordOf,
-        changed,
-        give,
-        listOf,
         fromEach,
-        removeAgent,
       });
 
       const mounts = createMounts({
@@ -423,7 +324,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         save,
         log,
         recordOf,
-        serial: stacks.serial,
+        serial: (agent, work) => stacks.serial(agent, work),
         providers: capabilityProviders,
         changed,
         give,
@@ -503,11 +404,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         );
       };
 
-      /** An agent's own provider, which runs it and keeps its model. */
-      const makerOf = (agent: string) =>
-        named(agentProviders(), recordOf(agent).provider, "agent provider").call;
-      const startAgent = async (agent: string) => makerOf(agent).start({ agent });
-      const stopAgent = async (agent: string) => makerOf(agent).stop({ agent });
       /** Its units and connections go first: if one can't, the agent is here to be tried again. */
       const removeWhole = (agent: string) =>
         stacks.serial(agent, async () => {
@@ -641,13 +537,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       ctx.onExposed(readOffers);
       // And an agent provider exposed to it anew, as at management's start, is given its agents'
       // lists; and any that didn't take a list may take it now.
-      let providersNow = new Set<string>();
-      ctx.onExposed(() => {
-        const now = new Set(agentProviders().map(({ actor }) => actor));
-        for (const actor of now) if (!providersNow.has(actor)) giveAll(actor);
-        providersNow = now;
-        giveOwed();
-      });
+      ctx.onExposed(agentEnd.providersChanged);
       /** The person's own handlers, which an agent's control tools call after their checks. */
       const personHandlers: Partial<
         Record<"agents" | "connections" | "skills", Record<string, Handler>>
@@ -659,7 +549,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         catalog: stacks.catalog,
         boundTo: hubEnd.boundTo,
         templates: stacks.allTemplates,
-        baseProviderNamed: stacks.baseProviderNamed,
+        baseProviderNamed: agentEnd.baseProviderNamed,
         serial: stacks.serial,
         create: (input, caller, child) => stacks.create(input, caller, child),
         nameOf: hubEnd.nameOf,

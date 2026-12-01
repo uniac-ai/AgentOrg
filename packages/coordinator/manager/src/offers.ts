@@ -1,6 +1,6 @@
 /**
- * What an agent holding control is given of what it can mount: the text of what is on offer, which
- * its `offered` root carries, and three tools management answers beside its control unit's at
+ * What an agent holding control is given of what it can mount, beside the text of what is on offer
+ * that its `offered` root carries: three tools management answers beside its control unit's at
  * `control`, through which it lists, mounts and unmounts on itself and on the agents it made.
  * Which agents those are is management's rule, by whose each one is.
  *
@@ -18,37 +18,6 @@ import { fitted } from "./settings.js";
 
 type Json = Record<string, unknown>;
 type Tool = z.infer<typeof ToolEntry>;
-/** A capability on offer, as the agent is told it. */
-export type Offered = { id: string; title: string; description: string };
-
-/** The most characters of the list of what it can mount, told in every request. */
-export const OFFERED_MAX = 4_000;
-
-/**
- * What the agent is told it can mount: each capability on offer by its id and description, and
- * whether it holds it now, as its skills are named. Nothing when none is on offer.
- */
-export function offeredText(capabilities: Offered[], mounted: string[]): string | undefined {
-  if (capabilities.length === 0) return undefined;
-  const lines = capabilities.map(
-    ({ id, title, description }) =>
-      `- ${id} (${title}${mounted.includes(id) ? ", mounted" : ""}): ${description}`,
-  );
-  return `## Capabilities
-A capability gives you more to do and know, from your next message. Mount one on yourself with control__capability_mount when what you're asked needs it, and take it off with control__capability_unmount.
-${lines.join("\n")}`;
-}
-
-/**
- * What an agent is told it can mount, given every capability its tree names: cut, where a character
- * ends, to what it is told of it.
- */
-export const offeredOf = (onOffer: Offered[]) => (named: string[]) => {
-  const said = offeredText(onOffer, named);
-  if (said === undefined) return undefined;
-  const cut = said.slice(0, OFFERED_MAX);
-  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
-};
 
 const AGENT = {
   type: "string",

@@ -25,9 +25,9 @@ import {
   CONTROL_ROOT,
   holdsControl,
   type MountRecord,
+  OWN_ROOTS,
   unitControls,
 } from "./records.js";
-import { OWN_ROOTS } from "./settings.js";
 
 type Provider = Slot<typeof capabilityProvider>["call"];
 type Made = Awaited<ReturnType<Provider["mount"]>>;

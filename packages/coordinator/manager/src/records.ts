@@ -189,6 +189,8 @@ export interface Offer {
   /** None for management's own. */
   call?: Units;
 }
+/** A capability on offer, as the agent is told it. */
+export type Offered = { id: string; title: string; description: string };
 
 export const AGENTS_UNIT = "control";
 export const AGENTS_SLOT = "control";
@@ -201,6 +203,10 @@ export const AGENTS_REACH = "agents";
 export const AGENTS_EXPORT = "agents";
 /** The root an AgentOrg control unit gives its agent, or that is mounted on it as `control`. */
 export const CONTROL_ROOT = "control";
+/** The root that tells an agent holding control what it can mount: management's own. */
+export const OFFERED_ROOT = "offered";
+/** The roots that are management's own: no caller mounts or unmounts them. */
+export const OWN_ROOTS = ["instructions", "skills", OFFERED_ROOT];
 
 /**
  * Where management's `skillTools` is exposed to each agent, so its model is offered the one tool as
