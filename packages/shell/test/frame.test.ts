@@ -188,19 +188,20 @@ test(
     assert.equal(height, 24);
     assert.equal(await label(page).locator("svg").count(), 0, "no arrow");
     assert.ok(Math.abs(x + width / 2 - 78) < 1, "on the place's middle");
-    // Away from it: the pointer leaves the place and goes on, as a hand moves it.
-    // How it goes is read as it closes: its fading out is over in a moment.
-    const leaving = label(page).evaluate(
-      (one) =>
-        new Promise<string>((done) => {
-          new MutationObserver(() => {
-            if (one.getAttribute("data-state") === "closed")
-              done(getComputedStyle(one).animationName);
-          }).observe(one, { attributes: true, attributeFilter: ["data-state"] });
-        }),
-    );
+    // Away from it: the pointer leaves the place and goes on, as a hand moves it, until the
+    // label has heard it go. How it goes is read as it closes: its fading out is over in a moment.
+    const closing = await label(page).evaluateHandle((one) => {
+      const seen: string[] = [];
+      new MutationObserver(() => {
+        if (one.getAttribute("data-state") === "closed")
+          seen.push(getComputedStyle(one).animationName);
+      }).observe(one, { attributes: true, attributeFilter: ["data-state"] });
+      return seen;
+    });
     await page.mouse.move(700, 450, { steps: 4 });
-    assert.equal(await leaving, "exit", "it fades out");
+    const closed = () => closing.evaluate((seen) => seen[0]);
+    for (let n = 0; n < 40 && !(await closed()); n++) await page.mouse.move(700 + (n % 2), 450);
+    assert.equal(await closed(), "exit", "it fades out");
     await label(page).waitFor({ state: "detached" });
 
     // From the keyboard: the place it is on shows its label, and only that one.
