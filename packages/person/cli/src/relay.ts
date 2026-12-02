@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import WebSocket from "ws";
+import { waited } from "./wait.js";
 
 const write = (stream: NodeJS.WriteStream, text: string) => stream.write(`${text}\n`);
 
@@ -46,27 +47,36 @@ async function signInAddress(app: { url: string; token: string }): Promise<strin
   return `${app.url}/signin#${code}`;
 }
 
+/** What the gateway answers a call: its result, or the error it was refused with. */
+type Reply = { result?: unknown; error?: { name: string; message: string; code?: string } };
+
 /**
- * One call through the running app's gateway, as the person; its result printed as JSON.
- * `unreachable` when nothing answers there, so the caller can go another way.
+ * One call through the running app's gateway, as the person; its result printed as JSON. A
+ * refusal that can still go through is waited through, for `bound` at most: the person's command
+ * gives none, a test a shorter one. `unreachable` when nothing answers there, so the caller can go
+ * another way.
  */
 export function throughApp(
   app: { url: string; token: string },
   call: { slot: string; method: string; input: unknown },
+  bound?: number,
 ): Promise<"done" | "unreachable"> {
   return new Promise((done) => {
     let answered = false;
     const socket = new WebSocket(`${app.url.replace(/^http/, "ws")}/api`, {
       headers: { Authorization: `Bearer ${app.token}` },
     });
-    socket.once("open", () => socket.send(JSON.stringify({ id: 1, op: "call", ...call })));
-    socket.on("message", (data) => {
-      const reply = JSON.parse(String(data)) as {
-        id?: number;
-        result?: unknown;
-        error?: { name: string; message: string; code?: string };
-      };
-      if (reply.id !== 1) return;
+    /** Each call sent and not answered yet, by its id: what its reply settles. */
+    const asked = new Map<number, (reply: Reply) => void>();
+    let sent = 0;
+    const ask = (slot: string, method: string, input: unknown) =>
+      new Promise<unknown>((resolve, reject) => {
+        const id = ++sent;
+        asked.set(id, (reply) => (reply.error ? reject(reply.error) : resolve(reply.result)));
+        socket.send(JSON.stringify({ id, op: "call", slot, method, input }));
+      });
+    /** The call's last reply, printed. */
+    const answer = (reply: Reply) => {
       answered = true;
       socket.close();
       if (reply.error) {
@@ -79,6 +89,19 @@ export function throughApp(
         process.exitCode = 1;
       } else write(process.stdout, JSON.stringify(reply.result, null, 2));
       done("done");
+    };
+    socket.once("open", () => {
+      void waited(ask, call, bound).then(
+        (result) => answer({ result }),
+        (error: Reply["error"]) => answer({ error }),
+      );
+    });
+    socket.on("message", (data) => {
+      const reply = JSON.parse(String(data)) as Reply & { id?: number };
+      const settle = reply.id === undefined ? undefined : asked.get(reply.id);
+      if (!settle) return;
+      asked.delete(reply.id as number);
+      settle(reply);
     });
     socket.once("error", (error: NodeJS.ErrnoException) => {
       if (error.code === "ECONNREFUSED") return done("unreachable");
