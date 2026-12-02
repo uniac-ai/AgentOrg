@@ -2,16 +2,19 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { NotConnected, OutcomeUnknown, Refused } from "@agentorg/sdk";
 import { openChannel } from "@agentorg/sdk/client";
+import { waited } from "./wait.js";
 
 const write = (stream: NodeJS.WriteStream, text: string) => stream.write(`${text}\n`);
 
 /**
  * Act as the person, with the Hub home's address and person-credential, when no app answers: one
- * call through one of its hub slots, its result printed as JSON.
+ * call through one of its hub slots, its result printed as JSON. A refusal that can still go through
+ * is waited through, for `bound` at most: the person's command gives none, a test a shorter one.
  */
 export async function asPerson(
   home: string,
   { slot, method, input }: { slot: string; method: string; input: unknown },
+  bound?: number,
 ): Promise<void> {
   const read = (file: string, what: string) => {
     try {
@@ -35,7 +38,8 @@ export async function asPerson(
         await new Promise((resolve) => setTimeout(resolve, wait));
       }
     try {
-      write(process.stdout, JSON.stringify(await channel.call(slot, method, input), null, 2));
+      const result = await waited(channel.call.bind(channel), { slot, method, input }, bound);
+      write(process.stdout, JSON.stringify(result, null, 2));
     } finally {
       channel.close();
     }
