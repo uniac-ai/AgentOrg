@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 const script = join(root, "scripts", "github-release.sh");
 const version = "0.0.31";
+const coordinator = `agentorg-coordinator-${version}.tgz`;
 const core = `agentorg-core-${version}.tgz`;
 const frontend = `agentorg-frontend-${version}.tgz`;
 const zip = `AgentOrg-${version}-mac-arm64.zip`;
@@ -64,8 +65,9 @@ function releasing(t: test.TestContext) {
   return { from, notes, out, run, release, gh };
 }
 
-/** The files the run makes: the core, the frontend, the repository's install.sh and the Mac app. */
+/** The files the run makes: the coordinator, the core, the frontend, the repository's install.sh and the Mac app. */
 const bytes = new Map([
+  [coordinator, Buffer.from("coordinator and page")],
   [core, Buffer.from([0x1f, 0x8b, 0, 0xff, 10, 13, 1])],
   [frontend, Buffer.from("the frontend's bytes")],
   ["install.sh", readFileSync(join(root, "install.sh"))],
@@ -88,9 +90,9 @@ function sums(names: string[]) {
     .join("");
 }
 
-test("a release carries the core, the frontend and install.sh, unchanged, with their SHA256SUMS, and is published not latest with its notes", async (t) => {
+test("a release carries the coordinator, the core, the frontend and install.sh, unchanged, with their SHA256SUMS, and is published not latest with its notes", async (t) => {
   const run = releasing(t);
-  const names = [core, frontend, "install.sh"];
+  const names = [coordinator, core, frontend, "install.sh"];
   made(run.from, names);
   writeFileSync(join(run.notes, `v${version}.md`), "What changed.\n");
   const done = await run.release();
@@ -121,7 +123,7 @@ test("a release carries the core, the frontend and install.sh, unchanged, with t
 
 test("a release that carries the Mac app has it too, in its SHA256SUMS", async (t) => {
   const run = releasing(t);
-  const names = [core, frontend, "install.sh", zip];
+  const names = [coordinator, core, frontend, "install.sh", zip];
   made(run.from, names);
   writeFileSync(join(run.notes, `v${version}.md`), "What changed.\n");
   const done = await run.release(true);
@@ -134,7 +136,7 @@ test("a release that carries the Mac app has it too, in its SHA256SUMS", async (
 
 test("a release that carries the Mac app, without its zip, gathers nothing and makes no release", async (t) => {
   const run = releasing(t);
-  made(run.from, [core, frontend, "install.sh"]);
+  made(run.from, [coordinator, core, frontend, "install.sh"]);
   writeFileSync(join(run.notes, `v${version}.md`), "What changed.\n");
   const refused = await run.release(true);
   assert.equal(refused.code, 1);
@@ -145,7 +147,7 @@ test("a release that carries the Mac app, without its zip, gathers nothing and m
 
 test("a release that doesn't carry the Mac app never takes a zip, even one that is there", async (t) => {
   const run = releasing(t);
-  const names = [core, frontend, "install.sh"];
+  const names = [coordinator, core, frontend, "install.sh"];
   made(run.from, [...names, zip]);
   writeFileSync(join(run.notes, `v${version}.md`), "What changed.\n");
   const done = await run.release();
@@ -155,12 +157,12 @@ test("a release that doesn't carry the Mac app never takes a zip, even one that 
   assert.ok(!run.gh()?.some((arg) => arg.endsWith(zip)));
 });
 
-test("without the core, the frontend or install.sh, nothing is gathered and no release is made", async (t) => {
-  for (const missing of [core, frontend, "install.sh"]) {
+test("without the coordinator, the core, the frontend or install.sh, nothing is gathered and no release is made", async (t) => {
+  for (const missing of [coordinator, core, frontend, "install.sh"]) {
     const run = releasing(t);
     made(
       run.from,
-      [core, frontend, "install.sh", zip].filter((name) => name !== missing),
+      [coordinator, core, frontend, "install.sh", zip].filter((name) => name !== missing),
     );
     writeFileSync(join(run.notes, `v${version}.md`), "What changed.\n");
     const refused = await run.release();
@@ -199,7 +201,7 @@ test("a release without its notes, release-notes/v<version>.md, or with them emp
 
 test("create takes the names of a SHA256SUMS written in binary mode, `*name`, as the names", async (t) => {
   const run = releasing(t);
-  const names = [core, frontend, "install.sh"];
+  const names = [coordinator, core, frontend, "install.sh"];
   made(run.from, names);
   writeFileSync(join(run.notes, `v${version}.md`), "What changed.\n");
   const gathered = await run.run("gather", version, run.from, run.out);
@@ -207,7 +209,7 @@ test("create takes the names of a SHA256SUMS written in binary mode, `*name`, as
   writeFileSync(join(run.out, "SHA256SUMS"), sums(names).replaceAll("  ", " *"));
   const done = await run.run("create", version, run.out, run.notes);
   assert.equal(done.code, 0, done.stderr);
-  assert.deepEqual(run.gh()?.slice(-4), [
+  assert.deepEqual(run.gh()?.slice(-names.length - 1), [
     ...[...names].sort().map((name) => join(run.out, name)),
     join(run.out, "SHA256SUMS"),
   ]);
