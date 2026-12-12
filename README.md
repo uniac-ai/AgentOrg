@@ -3,7 +3,7 @@
 ## Install
 
 ```sh
-npx @agentorg/cli
+npx @agentorg/cli@next
 ```
 
 It needs Node.js 22.15 or later. It runs AgentOrg on this computer and opens it in your browser; see "The `agentorg` command".
