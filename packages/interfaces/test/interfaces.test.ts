@@ -7,7 +7,8 @@ import { z } from "zod";
 import {
   Activity,
   accountLogin,
-  agentProvider,
+  agentControl,
+  agentExecution,
   agents,
   agents2,
   capability,
@@ -24,6 +25,7 @@ import {
   kv,
   llmSession,
   MESSAGE_TEXT_MAX,
+  placement,
   skills,
   tools,
   unitProvider,
@@ -63,7 +65,9 @@ test("every interface's schemas compile under the Hub's strict validator", () =>
 
 const management = [
   tools,
-  agentProvider,
+  agentControl,
+  agentExecution,
+  placement,
   agents,
   connections,
   skills,
@@ -77,7 +81,9 @@ test("the agent management interfaces are named, versioned and compile strictly"
     management.map((i) => describeInterface(i).id),
     [
       "tools@1",
-      "agent.provider@2",
+      "agent.control@1",
+      "agent.execution@1",
+      "agent.placement@1",
       "agents@1",
       "connections@1",
       "skills@1",
@@ -138,7 +144,7 @@ test("a connection's status can't carry extra fields, and a base holds only what
     }),
     false,
   );
-  const creatables = compiled(agentProvider)["creatable.output"];
+  const creatables = compiled(agentControl)["creatable.output"];
   assert.ok(creatables);
   const creatable = {
     id: "files",
@@ -319,7 +325,7 @@ test("a provider says how a mount stands, in an agent's own words for its capabi
 });
 
 test("an agent says each capability mounted on it, with its state; management's get gives that tree under each it mounted", () => {
-  const status = compiled(agentProvider)["status.output"];
+  const status = compiled(agentControl)["status.output"];
   assert.ok(status);
   const memory = { name: "memory", title: "Memory", state: "mounted" };
   const tidy = {
@@ -399,7 +405,7 @@ test("an agent says each capability mounted on it, with its state; management's 
 });
 
 test("an agent says everything it is made of, plugins among its capabilities, each with what it added; management's get gives that whole tree", () => {
-  const status = compiled(agentProvider)["status.output"];
+  const status = compiled(agentControl)["status.output"];
   assert.ok(status);
   const memory = {
     name: "memory",
@@ -524,7 +530,7 @@ test("a capability that can't be reached may say ways forward: a unit, and the v
 });
 
 test("an agent's status tells stopped by the person from down", () => {
-  const status = compiled(agentProvider)["status.output"];
+  const status = compiled(agentControl)["status.output"];
   assert.ok(status);
   assert.ok(status({ state: "stopped" }));
   assert.ok(status({ state: "down", detail: "It exited." }));
@@ -1156,8 +1162,8 @@ test("a field says what an agent may do with it, from a closed list", () => {
   assert.equal(Field.parse(field).authority, undefined, "none declared: closed");
 });
 
-test("agent.provider@2's mounted gives what is mounted on an agent, in order, each root by its id, capability and arguments; management's own name no provider", () => {
-  const given = compiled(agentProvider)["mounted.input"];
+test("agent.control@1's mounted gives what is mounted on an agent, in order, each root by its id, capability and arguments; management's own name no provider", () => {
+  const given = compiled(agentControl)["mounted.input"];
   assert.ok(given);
   const got = (list: object) => given({ agent: "act_a", ...list });
   const instructions = {

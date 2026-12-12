@@ -6,7 +6,7 @@ import type { Log } from "@agentorg/sdk";
 import { summary } from "@agentorg/summary";
 import { ASSISTANT, ASSISTANT_PLUGINS, startEngine } from "assistant/engine";
 import type { AgentPlugin } from "assistant/plugins";
-import { type AgentProviderOptions, startAgentProvider } from "assistant/provider";
+import { type ExecutorOptions, startExecutor } from "assistant/provider";
 import { type ChatGPTOptions, startChatGPT } from "chatgpt";
 
 /**
@@ -39,14 +39,14 @@ export interface AgentsOptions {
    */
   carried?: {
     plugin: AgentPlugin;
-    offer: NonNullable<AgentProviderOptions["offers"]>[number];
+    offer: NonNullable<ExecutorOptions["offers"]>[number];
   }[];
 }
 
 /** The Actors running now: ChatGPT's and the agent provider's, each none if it didn't start. */
 export interface Agents {
   chatgpt: string | undefined;
-  agents: string | undefined;
+  executor: string | undefined;
 }
 
 /**
@@ -93,19 +93,16 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
   });
 
   // Each agent's binding to the model comes from the provider's own, so ChatGPT goes first.
-  const agents =
+  const executor =
     chatgpt &&
     (await attempt("the agent provider", async () => {
-      const { actorId, credential } = await identity("agents", "AgentOrg", [
-        { slot: "actors", provider: "hub", export: "actors" },
+      const { actorId, credential } = await identity("executor", "Executor", [
         { slot: "model", provider: chatgpt, export: "session" },
       ]);
-      const running = await startAgentProvider({
+      const running = await startExecutor({
         hubUrl,
         actorId,
         credential,
-        model: { actor: chatgpt, export: "session" },
-        dir: dirOf("agents"),
         // The plugins an agent's capabilities may name: the assistant's own, then memory and those
         // carried. Each is loaded only in an agent that holds it.
         plugins: [
@@ -127,5 +124,5 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
       return actorId;
     }));
 
-  return { chatgpt, agents };
+  return { chatgpt, executor };
 }

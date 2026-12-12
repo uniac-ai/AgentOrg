@@ -1,6 +1,6 @@
 /**
  * The Hub connector, which the executor makes for each agent it runs, for that agent only: it opens
- * the agent's channel to the Hub with the identity the executor keeps for it, and offers `hub`:
+ * the agent's channel to the Hub with a revocable assignment, and offers `hub`:
  * what the agent reaches of the Hub through it. It takes no arguments, so no caller can mount it
  * with another agent's identity.
  */

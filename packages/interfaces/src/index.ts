@@ -71,18 +71,6 @@ export {
 } from "./management/manager.js";
 export { kv } from "./page/kv.js";
 export {
-  Added,
-  AgentStatus,
-  Answers,
-  agentProvider,
-  Creatable,
-  CreatableId,
-  HELD_MAX,
-  HeldCapability,
-  OwnCapability,
-  ProvidedStatus,
-} from "./provider/agent-provider.js";
-export {
   ArgumentProblem,
   ArgumentsSchema,
   CapabilityDefinition,
@@ -98,6 +86,20 @@ export {
   ConnectionTarget,
   ConnectionTool,
 } from "./provider/connection.js";
+export {
+  Added,
+  AgentStatus,
+  Answers,
+  agentControl,
+  agentExecution,
+  Creatable,
+  CreatableId,
+  HELD_MAX,
+  HeldCapability,
+  OwnCapability,
+  ProvidedStatus,
+  placement,
+} from "./provider/execution.js";
 export { Arguments, ROOTS_MAX, SettingsRoot } from "./provider/mounted.js";
 export { CapabilityPlugin, PluginName } from "./provider/plugins.js";
 export { SKILL_FILE_MAX, SkillEntry, SkillName, SkillPath } from "./provider/skills.js";

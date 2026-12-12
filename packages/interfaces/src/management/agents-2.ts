@@ -2,8 +2,8 @@ import { defineInterface, method } from "@agentorg/sdk";
 import { z } from "zod";
 import { Id } from "../base/names.js";
 import { CapabilityId } from "../exposure/views.js";
-import { AgentStatus, HELD_MAX, HeldCapability } from "../provider/agent-provider.js";
 import { CapabilityDefinition, Mounting } from "../provider/capability-provider.js";
+import { AgentStatus, HELD_MAX, HeldCapability } from "../provider/execution.js";
 import { Arguments } from "../provider/mounted.js";
 import {
   ActorName,

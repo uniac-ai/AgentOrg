@@ -43,7 +43,7 @@ jobs:
         run: npm test
       # The published @agentorg/sdk, packed from that build and installed alone in empty folders,
       # once unpacked and once by npm: nothing of the person's command line, its four entry points,
-      # the 18 committed hashes, its exact zod, and a strict TypeScript consumer of it.
+      # the 20 committed hashes, its exact zod, and a strict TypeScript consumer of it.
       - name: The contracts pack as @agentorg/sdk
         run: node --test scripts/sdk/pack.test.mjs
       - name: Start the standalone download with its frontend and no execution provider

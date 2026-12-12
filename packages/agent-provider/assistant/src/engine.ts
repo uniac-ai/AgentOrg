@@ -438,8 +438,6 @@ export function startEngine(
       send: chats.send,
       answer: chats.answer,
       page: chats.page,
-      forget: chats.forget,
-      recordKey: chats.recordKey,
     },
     log: ctx.log,
   });

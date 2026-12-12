@@ -241,6 +241,7 @@ export class HubState {
   readonly home: string;
   readonly #db: DatabaseSync;
   readonly #events: StateEvents;
+  readonly #closedListeners = new Set<(id: string) => void>();
   /** Events waiting for the transaction they belong to; sent after it commits. */
   #outbox?: (() => void)[];
 
@@ -517,6 +518,12 @@ export class HubState {
     return timingSafeEqual(Buffer.from(row.credential), digest(credential));
   }
 
+  /** Local owners of actor data can retire it as soon as closure commits. */
+  onActorClosed(listener: (id: string) => void): () => void {
+    this.#closedListeners.add(listener);
+    return () => void this.#closedListeners.delete(listener);
+  }
+
   /** Close an Actor for good: its bindings both ways and its declarations go. */
   closeActor(caller: string, actorId: string): void {
     this.#require(caller, "actors");
@@ -532,6 +539,7 @@ export class HubState {
       this.#emit(() => this.#events.exportsChanged?.(actorId));
       this.#emit(() => this.#events.actorChanged?.(actorId));
       this.#emit(() => this.#events.closed?.(actorId));
+      for (const listener of this.#closedListeners) this.#emit(() => listener(actorId));
     });
   }
 

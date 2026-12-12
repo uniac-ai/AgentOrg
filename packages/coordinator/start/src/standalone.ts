@@ -4,10 +4,12 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { frontendOf, type GatewayOptions, startGateway } from "@agentorg/gateway";
 import { openHub } from "./hub.js";
+import { startPlacement } from "./placement.js";
 import { programKit, startManagement, startMcp } from "./programs.js";
 
 interface Programs {
   management: string;
+  placement: Awaited<ReturnType<typeof startPlacement>>;
   mcp: string;
   close(): Promise<void>;
 }
@@ -23,15 +25,16 @@ const startPrograms: GatewayOptions<Programs>["startPrograms"] = async (person, 
   try {
     const mcp = await startMcp(kit);
     if (!mcp) throw new Error("MCP did not start.");
+    const placement = await startPlacement(kit, given.hub);
     const management = await startManagement(kit, {
-      providers: { mcp },
+      providers: { mcp, agents: placement.id },
       templates: [],
       capabilityTemplates: [],
     });
     if (!management) throw new Error("Management did not start.");
     // Check the person's actual route to management before reporting readiness.
     await kit.call("agents", "list");
-    return { management, mcp, close };
+    return { management, mcp, placement, close };
   } catch (error) {
     await close();
     throw error;

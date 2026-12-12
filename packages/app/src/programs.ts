@@ -7,7 +7,13 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { startAgents } from "@agentorg/agent-provider";
 import { startComputerProvider } from "@agentorg/computer-sdk/connector";
-import { hubBinding, programKit, startManagement, startMcp } from "@agentorg/coordinator";
+import {
+  hubBinding,
+  programKit,
+  startManagement,
+  startMcp,
+  startPlacement,
+} from "@agentorg/coordinator";
 import type { PersonCalls } from "@agentorg/gateway";
 import type { CapabilityDefinition } from "@agentorg/interfaces";
 import type { ManagerOptions } from "@agentorg/manager";
@@ -15,6 +21,7 @@ import type { AgentPlugin } from "assistant/plugins";
 import type { z } from "zod";
 
 export interface ProgramsOptions {
+  hub: import("@agentorg/hub").Hub;
   home: string;
   hubUrl: string;
   /** Where the first run says what it couldn't do. */
@@ -52,7 +59,8 @@ export interface ProgramsOptions {
 export interface Programs {
   /** The Actors running now, by program. */
   chatgpt?: string;
-  agents?: string;
+  placement: string;
+  executor?: string;
   mcp?: string;
   computer?: string;
   management?: string;
@@ -148,11 +156,14 @@ export async function startPrograms(
   const { call, programLog, dirOf, identity, closers, attempt } = kit;
 
   // ChatGPT, then the agent provider: the agent provider module's start, with the same kit.
-  const { chatgpt, agents } = await startAgents(kit, {
+  const { chatgpt, executor } = await startAgents(kit, {
     fetch: options.fetch,
     carried: options.carried,
   });
 
+  const control = await startPlacement(kit, options.hub);
+  const agents = control.id;
+  if (executor) await control.register(executor);
   const mcp = await startMcp(kit);
 
   let computerProvider: Awaited<ReturnType<typeof startComputerProvider>> | undefined;
@@ -243,7 +254,7 @@ export async function startPrograms(
   const firstAssistant = async (first: boolean) => {
     const kept = keptNow();
     if (!options.assistant) return;
-    if (!agents || !computer || !management || !computerProvider) return;
+    if (!executor || !computer || !management || !computerProvider) return;
     const provider = computerProvider;
     const switchOn = async () => {
       for (const part of await provider.switchOn(FIRST_PARTS))
@@ -472,7 +483,8 @@ export async function startPrograms(
 
   return {
     ...(chatgpt ? { chatgpt } : {}),
-    ...(agents ? { agents } : {}),
+    placement: agents,
+    ...(executor ? { executor } : {}),
     ...(mcp ? { mcp } : {}),
     ...(computer ? { computer } : {}),
     ...(management ? { management } : {}),

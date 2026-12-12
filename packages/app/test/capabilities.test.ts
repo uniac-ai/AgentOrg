@@ -180,7 +180,8 @@ test("the app's notes are its own file, and the person's store answers from it",
   assert.deepEqual(await person.call("store", "get", { key: "a" }), { value: { b: 1 } });
   assert.deepEqual(JSON.parse(readFileSync(join(s.home, "app-notes.json"), "utf8")).a, { b: 1 });
   assert.equal(statSync(join(s.home, "app-notes.json")).mode & 0o777, 0o600);
-  assert.ok(existsSync(join(s.home, "programs", "agents")));
+  assert.equal(statSync(join(s.home, "programs", "agent-state.db")).mode & 0o777, 0o600);
+  assert(!existsSync(join(s.home, "programs", "agents")));
   await assert.rejects(person.call("store", "nothing"), refused("invalid"));
 });
 
@@ -694,7 +695,7 @@ test("an agent holding control, with memory mounted beside it, is told the saved
     return fake.handle(request);
   });
   const { person, ran } = await s.start();
-  const { agents: executor } = ran as NonNullable<typeof ran>;
+  const { placement: executor } = ran as NonNullable<typeof ran>;
   const { authorizeUrl } = await person.call<{ authorizeUrl: string }>("login", "start", {
     redirectUri: "http://127.0.0.1:4321/oauth/chatgpt",
   });
@@ -869,7 +870,7 @@ test("the person, the agent itself and another program each mount memory on a ru
     return fake.handle(request);
   });
   let { person, app, ran } = await s.start();
-  const { agents: executor, management } = ran as NonNullable<typeof ran>;
+  const { placement: executor, management } = ran as NonNullable<typeof ran>;
   assert.ok(executor && management);
   const { authorizeUrl } = await person.call<{ authorizeUrl: string }>("login", "start", {
     redirectUri: "http://127.0.0.1:4321/oauth/chatgpt",
@@ -1077,7 +1078,7 @@ test("the person's get and the agent's capability_list give one tree of what the
     { carried },
   );
   const { person, ran } = await s.start();
-  const { agents: executor } = ran as NonNullable<typeof ran>;
+  const { placement: executor } = ran as NonNullable<typeof ran>;
   const { authorizeUrl } = await person.call<{ authorizeUrl: string }>("login", "start", {
     redirectUri: "http://127.0.0.1:4321/oauth/chatgpt",
   });

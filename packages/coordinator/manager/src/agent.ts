@@ -1,9 +1,9 @@
 /**
- * Management's agent end: what it does through the agent providers exposed to it, `agent.provider`
+ * Management's agent end: what it does through the agent providers exposed to it, `agent.control`
  * of the provider set, with its records and nothing more. It takes nothing of management's other
  * parts: what it calls of them, the hub end's calls and what is on offer, it is handed.
  *
- * Each agent's provider is given what is mounted on the agent, in `agent.provider@2`'s `mounted`:
+ * Each agent's provider is given what is mounted on the agent, in `agent.control@1`'s `mounted`:
  * the tree of what is mounted on it, worked out from its record each time, so nothing new is kept.
  *
  * - `instructions` and `skills` are management's own: the words it is told of itself, and the
@@ -15,7 +15,7 @@
  * - Each capability mounted on it through management, by the provider that made it.
  */
 import {
-  agentProvider,
+  agentControl,
   type ProvidedStatus,
   type SettingsRoot,
   type SkillEntry,
@@ -36,7 +36,7 @@ import {
 type TheAgent = z.infer<typeof AgentRecord>;
 type TheRecords = z.infer<typeof Records>;
 type Root = z.infer<typeof SettingsRoot>;
-type Agents = Slot<typeof agentProvider>["call"];
+type Agents = Slot<typeof agentControl>["call"];
 type StackBase = StackInput["base"];
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -198,7 +198,7 @@ export function createAgentEnd(parts: AgentEndParts) {
     offersRead,
   } = parts;
 
-  const agentProviders = () => exposed<Agents>(agentProvider);
+  const agentProviders = () => exposed<Agents>(agentControl);
   const named = <T extends { actor: string }>(list: T[], actor: string, what: string) => {
     const found = list.find((one) => one.actor === actor);
     if (!found) throw new Refused("unknown", `${actor} isn't a connected ${what}.`);
@@ -318,7 +318,7 @@ export function createAgentEnd(parts: AgentEndParts) {
   const removeAgent = async (agent: string, provider: string) => {
     const maker = agentProviders().find((one) => one.actor === provider);
     try {
-      if (maker) return void (await maker.call.remove({ agent }));
+      if (maker) return void (await maker.call.retire({ agent }));
     } catch (error) {
       if (!alreadyGone(error)) throw error;
     }
@@ -371,7 +371,7 @@ export function createAgentEnd(parts: AgentEndParts) {
     /** How an agent stands, as its provider says; `down` when it can't be reached. */
     status: agentStatus,
     makerOf,
-    /** `agent.provider`'s `creatable` of one of `agentProviders`, made once, as given. */
+    /** `agent.control`'s `creatable` of one of `agentProviders`, made once, as given. */
     creatables: (provider: { call: Agents }) => provider.call.creatable({}),
     /** The agent's own provider's `models`, made once, as given. */
     models: (input: Parameters<Agents["models"]>[0]) => makerOf(input.agent).models(input),

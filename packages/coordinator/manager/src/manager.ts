@@ -11,7 +11,6 @@ import {
   type Template,
   type Template2,
   tools,
-  type Unit,
 } from "@agentorg/interfaces";
 import { describeInterface, type Interface, type Log, NotConnected, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
@@ -62,7 +61,7 @@ const alreadyGone = (error: unknown) => error instanceof Refused && error.code =
  * at `settings`. It keeps only what the Hub can't know. A provider is connected by exposing its
  * export to this Actor: the Hub's slots are the list of them, and what is exposed to an agent is
  * the Hub's bindings. No status is stored, and no secret reaches it to keep. Each agent's provider
- * is given what is mounted on the agent, with `agent.provider@2`'s `mounted`: when it is made,
+ * is given what is mounted on the agent, with `agent.control@1`'s `mounted`: when it is made,
  * whenever that changes, whenever the provider is there anew, and, while it hasn't taken the
  * agent's list, again at whatever shows it may take it now.
  */

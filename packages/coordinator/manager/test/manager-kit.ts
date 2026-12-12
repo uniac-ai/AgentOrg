@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type test from "node:test";
 import { Hub, listen, PERSON } from "@agentorg/hub";
 import {
-  agentProvider,
+  agentControl,
   agents,
   agents2,
   capability,
@@ -573,7 +573,7 @@ export async function setup(
     credential: agentActor.credential as string,
     slots: { actors: hubActors },
     // It makes capabilities for its agents too, as the bundled one does.
-    exports: { provider: agentProvider, capabilities: capabilityProvider },
+    exports: { provider: agentControl, capabilities: capabilityProvider },
     start(ctx) {
       ctx.exports.capabilities.implement({
         capabilities: () => ({ capabilities: [MEMORY, GITHUB, CONTROL] }),
@@ -613,7 +613,7 @@ export async function setup(
       });
       ctx.exports.provider.implement({
         creatable: () => ({ creatables: CREATABLES }),
-        async create({ name }) {
+        async allocate({ name }) {
           failing("agent");
           const { actorId, credential } = await ctx.slots.actors.call.create({ name });
           credentials.set(actorId, credential as string);
@@ -735,7 +735,7 @@ export async function setup(
           else chosen.delete(agent);
           return {};
         },
-        async remove({ agent }) {
+        async retire({ agent }) {
           failing("agent.remove");
           given.removed.push(agent);
           running.get(agent)?.close();

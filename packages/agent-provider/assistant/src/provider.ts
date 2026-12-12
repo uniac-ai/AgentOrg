@@ -1,39 +1,23 @@
-/**
- * The bundled agent provider: it offers the one creatable it is given, and runs each agent in this
- * process as its own Actor on its own channel. A stopped agent stays on its channel, so its
- * conversations can be read, and runs no turn until it is started. Each agent's conversations and model choice are kept
- * in the provider's private folder.
- *
- * Management gives it what is mounted on each agent (`agent.provider@2`'s `mounted`), and it has
- * the agent hold that, keeping only the last list of each, in memory: management gives every list
- * again when this provider is back. It is also a capability provider for its own agents
- * (`capability.provider@1`, as `capabilities`): it offers the capabilities it carries that it is
- * given definitions of. What an agent holds is what its list names: management keeps what was
- * mounted, and gives the agent its list naming it before it asks, so this provider's `mount`
- * answers from what the agent holds then. It keeps no list of its own.
- */
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
+/** An executor holds only live assignments. The coordinator lends each assignment its own
+ * revocable agent channel and a separate slot to that single agent's durable store. */
 import {
-  agentProvider,
+  agentExecution,
   type CapabilityDefinition,
   type Creatable,
   capability,
   capabilityProvider,
   chat,
   HELD_MAX,
-  hubActors,
+  kv,
   llmSession,
   type SettingsRoot,
   tools,
 } from "@agentorg/interfaces";
 import { type Log, NotConnected, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
-import { z } from "zod";
+import type { z } from "zod";
 import type { KvStore } from "./bundled.js";
 import { type AgentHub, type Channel, connector } from "./connector.js";
-import { createLocalStore } from "./local-store.js";
 import {
   type AgentContext,
   type AgentPlugin,
@@ -85,19 +69,11 @@ export interface Engine {
   settled(): Promise<void>;
 }
 
-/** What is kept of an agent between runs, in the provider's private file. */
-const Stored = z.object({ credential: z.string(), stopped: z.boolean() });
-const FILE = "agents.json";
-
-export interface AgentProviderOptions {
+export interface ExecutorOptions {
   hubUrl: string;
-  /** The provider's own Actor, bound to `hub.actors@1` at `actors` and to the model at `model`. */
+  /** The executor has a model binding and no ability to allocate agent identities. */
   actorId: string;
   credential: string;
-  /** The export its `model` slot is bound to, which each agent it makes is bound to in turn. */
-  model: { actor: string; export: string };
-  /** A private folder of the provider's, which holds each agent's credential and record. */
-  dir: string;
   /**
    * The plugins it carries, which an agent holds by name, as its settings say: none unless given.
    */
@@ -119,21 +95,23 @@ export interface AgentProviderOptions {
    */
   engine: StartAgent;
   /**
-   * The one creatable it offers, which every agent it makes is made from: its instructions are
-   * what an agent is told when management gives it no tree. The module's start hands in the
-   * assistant's own.
+   * The template advertised for new agents. Existing agents use the coordinator’s saved instructions.
    */
   creatable: z.infer<typeof Creatable>;
   log?: Log;
 }
 
-export interface AgentProvider {
-  /** Leave the Hub, every agent with it. They stay, and rejoin at the next start as each was left. */
+export interface Executor {
+  /** Drain the assignments and release all ephemeral channels. */
   close(): Promise<void>;
 }
 
 /** An agent as it stands in this process. */
 interface Held {
+  assignment: Parameters<
+    import("@agentorg/sdk").Slot<typeof agentExecution>["call"]["assign"]
+  >[0] & { owner: string };
+  storage: Channel & { slots: { state: import("@agentorg/sdk").Slot<typeof kv> } };
   state: "starting" | "running" | "stopped" | "down";
   /** Why it is down. */
   detail?: string;
@@ -151,7 +129,7 @@ interface Held {
 
 const quiet: Log = { info() {}, warn() {}, error() {} };
 
-/** What a status's detail may hold, as agent.provider@2 says. */
+/** What a status's detail may hold, as agent.execution@1 says. */
 const DETAIL_MAX = 2000;
 /**
  * What a running agent's status says of a plugin it runs without: one sentence, which and why;
@@ -180,10 +158,10 @@ export const withoutOf = (without: Without[]) => {
   return detail || undefined;
 };
 
-/** Run the bundled agent provider as an Actor exporting `agent.provider@2` as `provider`. */
-export async function startAgentProvider(options: AgentProviderOptions): Promise<AgentProvider> {
+/** Connect an executor. Only an explicit assignment starts an agent. */
+export async function startExecutor(options: ExecutorOptions): Promise<Executor> {
   const log = options.log ?? quiet;
-  const { hubUrl, dir } = options;
+  const { hubUrl } = options;
   const offers = options.offers ?? [];
   const mounts = options.mounted ?? [];
   // As it is given them: the module's start hands in the assistant's own first.
@@ -193,38 +171,11 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
     if (!carried.has(id)) throw new Error(`It offers ${id}, which it doesn't carry.`);
   /** Every agent's plugins, each agent in a context of its own. */
   const host = createPluginHost(log, plugins);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
-  const path = join(dir, FILE);
-  const folderOf = (agent: string) => join(dir, "agents", agent);
-  /** The file; one that can't be read is set aside, so the agents in it can be recovered by hand. */
-  const read = (): Record<string, z.infer<typeof Stored>> => {
-    let raw: string;
-    try {
-      raw = readFileSync(path, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-      throw error;
-    }
-    try {
-      return z.record(z.string(), Stored).parse(JSON.parse(raw));
-    } catch {
-      renameSync(path, `${path}.unreadable-${Date.now()}`);
-      log.error("The agents file can't be read: it is set aside and starts empty.");
-      return {};
-    }
-  };
-  const stored = read();
-  const save = () => {
-    writeFileSync(`${path}.tmp`, JSON.stringify(stored), { mode: 0o600, flush: true });
-    renameSync(`${path}.tmp`, path);
-  };
-
   const agents = new Map<string, Held>();
   let closing = false;
   const held = (agent: string) => {
     const found = agents.get(agent);
-    if (!found) throw new Refused("unknown", `This provider made no agent ${agent}.`);
+    if (!found) throw new Refused("unknown", `This executor has no assignment for ${agent}.`);
     return found;
   };
   /** An agent's engine, while it is on its channel: running, or stopped. */
@@ -260,10 +211,10 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
     const earlier = one.plugins;
     delete one.plugins;
     await earlier?.close();
-    const { stopped } = stored[agent] as z.infer<typeof Stored>;
+    const { stopped, credential, owner } = one.assignment;
     let engine: Held["engine"];
     let plugins: AgentPlugins | undefined;
-    const store = createLocalStore(folderOf(agent));
+    const store = one.storage.slots.state.call;
     try {
       // Its context: it holds the plugins its list names once its engine reads it.
       const context = await host.open(agent, { store, provides: ["hub", "model", "summary"] });
@@ -289,7 +240,7 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
           return given;
         },
       };
-      // Its channel to the Hub is its connector's, made with the identity kept for it here; its
+      // Its channel to the Hub is its connector's, made with its assignment; its
       // engine starts as the channel opens. What refused it is what the provider is told.
       let channel: Channel | undefined;
       let refused: unknown;
@@ -302,7 +253,7 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
         connect({
           hubUrl,
           actorId: agent,
-          credential: (stored[agent] as z.infer<typeof Stored>).credential,
+          credential,
           slots: { model: llmSession },
           exports: { chat, capability, tools },
           log,
@@ -310,9 +261,9 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
             started(ctx);
             engine = options.engine(ctx, {
               store,
-              instructions: () => options.creatable.instructions,
+              instructions: () => one.assignment.instructions,
               mounted: () => one.mounted,
-              self: options.actorId,
+              self: owner,
               ready: mounted,
               stopped,
               plugins: held,
@@ -372,32 +323,26 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
     await plugins?.close();
   };
 
-  await Promise.all(
-    Object.keys(stored).map(async (agent) => {
-      const one: Held = { state: "stopped", queue: Promise.resolve() };
-      agents.set(agent, one);
-      try {
-        await queued(one, () => open(agent, one));
-      } catch (error) {
-        log.error(`Agent ${agent} didn't rejoin the Hub: ${String(error)}`);
-        // The Hub no longer knows it: its Actor was closed while the provider was away.
-        if (error instanceof Refused && error.code === "forbidden") {
-          agents.delete(agent);
-          delete stored[agent];
-          save();
-        }
-      }
-    }),
-  );
+  const release = async (agent: string, one: Held) => {
+    try {
+      await halt(one);
+    } finally {
+      if (agents.get(agent) === one) agents.delete(agent);
+      one.storage.close();
+      await one.storage.closed;
+    }
+  };
   const haltAll = () =>
-    Promise.all([...agents.keys()].map((agent) => inTurn(agent, halt).catch(() => {})));
+    Promise.all(
+      [...agents].map(([agent, one]) => queued(one, () => release(agent, one)).catch(() => {})),
+    );
 
   const provider = await connect({
     hubUrl,
     actorId: options.actorId,
     credential: options.credential,
-    slots: { actors: hubActors, model: llmSession },
-    exports: { provider: agentProvider, capabilities: capabilityProvider },
+    slots: { model: llmSession },
+    exports: { execution: agentExecution, capabilities: capabilityProvider },
     log,
     start(ctx) {
       /**
@@ -443,33 +388,51 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
             return {};
           }),
       });
-      ctx.exports.provider.implement({
-        creatable: async () => ({ creatables: [options.creatable] }),
-        async create({ creatable, name }) {
-          if (creatable !== options.creatable.id)
-            throw new Refused("unknown", `This provider offers no ${creatable}.`);
-          // The provider is bound to the model's export, so it can give the agent that binding.
-          const { actorId: agent, credential } = await ctx.slots.actors.call.create({
-            name,
-            bindings: [
-              { slot: "model", provider: options.model.actor, export: options.model.export },
-            ],
+      ctx.exports.execution.implement({
+        describe: () => ({ creatable: options.creatable }),
+        async assign(assignment, { caller }) {
+          const { agent, store, access, mounted } = assignment;
+          if (closing || agents.has(agent))
+            throw new Refused("state", "The executor cannot take this assignment.");
+          const storage = await connect({
+            hubUrl,
+            actorId: store,
+            credential: access,
+            slots: { state: kv },
+            log,
           });
-          const one: Held = { state: "starting", queue: Promise.resolve() };
+          if (closing || agents.has(agent) || !storage.slots.state.bound) {
+            storage.close();
+            throw new Refused("state", "The assignment has no available store.");
+          }
+          const one: Held = {
+            assignment: { ...assignment, owner: caller },
+            storage,
+            state: "starting",
+            queue: Promise.resolve(),
+            ...(mounted ? { mounted } : {}),
+          };
+          agents.set(agent, one);
           try {
-            stored[agent] = { credential: credential as string, stopped: false };
             await queued(one, () => open(agent, one));
-            if (closing) throw new Refused("unavailable", "This provider is stopping.");
-            agents.set(agent, one);
-            save();
+            if (closing) throw new Refused("unavailable", "The executor is stopping.");
+            void storage.closed.then(() => {
+              if (agents.get(agent) === one)
+                void queued(one, () => release(agent, one)).catch(() => {});
+            });
           } catch (error) {
-            delete stored[agent];
-            await halt(one);
-            await ctx.slots.actors.call.close({ actorId: agent }).catch(() => {});
-            await rm(folderOf(agent), { recursive: true, force: true });
+            await release(agent, one);
             throw error;
           }
-          return { agent, chat: "chat" };
+          return {};
+        },
+        async revoke({ agent, store }, { caller }) {
+          const one = agents.get(agent);
+          if (!one) return {};
+          if (one.assignment.store !== store || one.assignment.owner !== caller)
+            throw new Refused("forbidden", "This assignment expired.");
+          await queued(one, () => release(agent, one));
+          return {};
         },
         // Kept in memory only, and held: an agent off its channel holds it when it joins again.
         mounted: ({ agent, mounted }) =>
@@ -494,8 +457,7 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
         start: ({ agent }) =>
           inTurn(agent, async (one) => {
             if (one.state === "running") return {};
-            (stored[agent] as z.infer<typeof Stored>).stopped = false;
-            save();
+            one.assignment.stopped = false;
             // One whose connection ended joins again; one that is only stopped goes on.
             if (!one.channel || !one.engine) await open(agent, one);
             else {
@@ -506,8 +468,7 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
           }),
         stop: ({ agent }) =>
           inTurn(agent, async (one) => {
-            (stored[agent] as z.infer<typeof Stored>).stopped = true;
-            save();
+            one.assignment.stopped = true;
             // One whose connection ended joins again, stopped, so that it can be read.
             if (!one.channel || !one.engine) await open(agent, one);
             else {
@@ -523,18 +484,6 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
             await ofModel(engineOf(agent).setModel(model));
             return {};
           }),
-        remove: ({ agent }) =>
-          inTurn(agent, async (one) => {
-            await halt(one);
-            one.state = "down";
-            one.detail = "It is being removed.";
-            await ctx.slots.actors.call.close({ actorId: agent });
-            agents.delete(agent);
-            delete stored[agent];
-            save();
-            await rm(folderOf(agent), { recursive: true, force: true });
-            return {};
-          }),
       });
     },
   }).catch(async (error) => {
@@ -542,6 +491,12 @@ export async function startAgentProvider(options: AgentProviderOptions): Promise
     throw error;
   });
 
+  void provider.closed.then(() => {
+    if (!closing) {
+      closing = true;
+      void haltAll();
+    }
+  });
   return {
     async close() {
       closing = true;

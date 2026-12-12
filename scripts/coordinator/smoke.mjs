@@ -77,7 +77,7 @@ try {
       const identities = readdirSync(join(home, "programs"))
         .filter((f) => f.endsWith(".identity"))
         .sort();
-      assert.deepEqual(identities, ["management.identity", "mcp.identity"]);
+      assert.deepEqual(identities, ["management.identity", "mcp.identity", "placement.identity"]);
       assert.match(app.url, /^http:\/\/127\.0\.0\.1:\d+$/);
       for (const file of ["index.html", "app.js", "app.css", "frontend.json"]) {
         const body = await page(`${app.url}/${file === "index.html" ? "" : file}`);

@@ -99,6 +99,7 @@ try {
   }
   cpSync(join(source, "LICENSE"), join(output, "LICENSE"));
   cpSync(join(source, "scripts/coordinator/start.mjs"), join(output, "start.mjs"));
+  cpSync(join(source, "scripts/coordinator/place.mjs"), join(output, "place.mjs"));
   execFileSync("tar", ["-xzf", page, "-C", output, "frontend"]);
   const frontend = read(join(output, "frontend/frontend.json"));
   if (frontend.version !== version) throw new Error("Mismatched frontend version.");

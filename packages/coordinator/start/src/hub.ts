@@ -51,6 +51,10 @@ export interface OpenHub {
 export async function openHub(options: { home: string }): Promise<OpenHub> {
   const home = resolve(options.home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (existsSync(join(home, "programs", "agents", "agents.json")))
+    throw new Error(
+      "This home contains executor-owned agents. Preserve it and start the coordinator in a new home.",
+    );
   closePackageActors(home);
   const hub = Hub.open(home, HUB_OPTIONS);
   const listener = await listen(hub, {}).catch((error) => {

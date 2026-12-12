@@ -117,7 +117,7 @@ export interface GatewayOptions<P extends Started> {
    */
   startPrograms: (
     person: PersonSide,
-    given: { home: string; hubUrl: string; log: (message: string) => void },
+    given: { hub: Hub; home: string; hubUrl: string; log: (message: string) => void },
   ) => Promise<P>;
 }
 
@@ -253,6 +253,7 @@ export async function startGateway<P extends Started>(
   // The first run, beside serving: the shell follows the person's bindings as they're made, so it
   // needn't wait. What it can't do is logged and tried at the next start.
   const ran = startPrograms(personSide, {
+    hub,
     home,
     hubUrl,
     log,

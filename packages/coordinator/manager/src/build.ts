@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  type agentProvider,
+  type agentControl,
   type CapabilityPlugin,
   type ConnectionOrigin,
   type Creatable,
@@ -100,7 +100,7 @@ type Origin = z.infer<typeof ConnectionOrigin>;
 type TheUnit = z.infer<typeof Unit>;
 type TheProblem = z.infer<typeof Problem>;
 type Values = z.infer<typeof FieldValues>;
-type Agents = Slot<typeof agentProvider>["call"];
+type Agents = Slot<typeof agentControl>["call"];
 type Units = Slot<typeof unitProvider>["call"];
 type Applied = Awaited<ReturnType<Units["apply"]>>;
 type AddInput = Parameters<AgentCalls["addUnit"]>[0];
@@ -1542,7 +1542,7 @@ export function createBuild(parts: BuildParts) {
 
         const undo: Work["undo"] = [];
         try {
-          const made = await provider.call.create({
+          const made = await provider.call.allocate({
             creatable: creatable.id,
             name: input.name,
             answers: stack.base.answers ?? {},

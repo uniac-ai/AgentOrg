@@ -37,7 +37,7 @@ test("a page with another contract is refused before opening the home", async (t
   assert(!existsSync(options.home));
 });
 
-test("the coordinator serves a page with management and MCP alone, keeping both across starts", async (t) => {
+test("the coordinator serves a page with management, placement and MCP, keeping both across starts", async (t) => {
   const options = setup(t);
   const ids = new Set<string>();
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -52,7 +52,11 @@ test("the coordinator serves a page with management and MCP alone, keeping both 
       const identities = readdirSync(join(options.home, "programs")).filter((name) =>
         name.endsWith(".identity"),
       );
-      assert.deepEqual(identities.sort(), ["management.identity", "mcp.identity"]);
+      assert.deepEqual(identities.sort(), [
+        "management.identity",
+        "mcp.identity",
+        "placement.identity",
+      ]);
     } finally {
       await app.close();
     }

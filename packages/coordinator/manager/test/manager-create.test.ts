@@ -5,7 +5,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { PERSON } from "@agentorg/hub";
-import { agentProvider, chat } from "@agentorg/interfaces";
+import { agentControl, chat } from "@agentorg/interfaces";
 import { defineInterface, method, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { z } from "zod";
@@ -456,7 +456,7 @@ test("an agent's provider is given what is mounted on it: once it is made, when 
     hubUrl: s.hubUrl,
     actorId: s.agentActor.actorId,
     credential: s.agentActor.credential as string,
-    exports: { provider: agentProvider },
+    exports: { provider: agentControl },
     start(ctx) {
       ctx.exports.provider.implement({
         mounted: (input: (typeof back)[number]) => {

@@ -2,8 +2,8 @@ import { defineInterface, method } from "@agentorg/sdk";
 import { z } from "zod";
 import { Id, SlotName } from "../base/names.js";
 import { CapabilityId, FactRow, Surface, View } from "../exposure/views.js";
-import { HeldCapability } from "./agent-provider.js";
 import { ConnectionTarget } from "./connection.js";
+import { HeldCapability } from "./execution.js";
 import { Arguments } from "./mounted.js";
 import { SKILL_FILE_MAX, SkillName, SkillPath } from "./skills.js";
 

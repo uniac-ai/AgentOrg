@@ -6,7 +6,7 @@
 //   `--prefer-offline` takes zod's tarball from npm's cache, which `npm ci` fills, and asks the
 //   registry only for zod's metadata, which `npm ci` doesn't cache: with `--offline`, npm would
 //   stop there.
-// Each install must resolve the four entry points to one sdk and make the 18 committed hashes, and
+// Each install must resolve the four entry points to one sdk and make the 20 committed hashes, and
 // a strict TypeScript consumer must type-check against the npm install. Run after
 // `npm run build`: `node --test scripts/sdk/pack.test.mjs`.
 import assert from "node:assert/strict";
@@ -144,12 +144,12 @@ test("it holds core's three packages, without the person's command line", () => 
 });
 
 for (const name of INSTALLS) {
-  test(`every contract it exports hashes to the committed hash, all 18 (${name})`, async () => {
+  test(`every contract it exports hashes to the committed hash, all 20 (${name})`, async () => {
     const { load } = installs[name];
     const committed = readJson(
       join(root, "packages", "interfaces", "test", "interface-hashes.json"),
     );
-    assert.equal(Object.keys(committed).length, 18);
+    assert.equal(Object.keys(committed).length, 20);
     const { describeInterface } = await load("@agentorg/sdk");
     const contracts = await load("@agentorg/sdk/interfaces");
     const isObject = (value) =>

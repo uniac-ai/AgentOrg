@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   type DescribedInterface,
   hashInterface,
@@ -192,7 +193,10 @@ export class Hub {
           this.#notify(binding.consumer, binding.slot, false);
         }
       },
-      closed: (actorId) => this.#connections.get(actorId)?.session.close(),
+      closed: (actorId) => {
+        this.#leases.delete(actorId);
+        this.#connections.get(actorId)?.session.close();
+      },
       exportsChanged: (changed) => actor?.exportsChanged(changed),
       actorChanged: (changed) => actor?.actorChanged(changed),
       audited: (entry) => actor?.audited(entry),
@@ -203,6 +207,33 @@ export class Hub {
   /** Open the Hub in its home. */
   static open(home: string, options: HubOptions = {}): Hub {
     return new Hub(home, options);
+  }
+
+  // A managed agent never receives its permanent credential. Only the coordinator can issue
+  // a lease, which expires on reassignment, process exit, or permanent actor closure.
+  readonly #leases = new Map<string, string>();
+
+  lease(actorId: string) {
+    this.revoke(actorId);
+    const ticket = randomBytes(32).toString("base64url");
+    this.#leases.set(actorId, ticket);
+    return ticket;
+  }
+
+  revoke(actorId: string) {
+    if (!this.#leases.delete(actorId)) return;
+    const old = this.#connections.get(actorId);
+    if (old) {
+      this.#dropped(old);
+      old.session.close();
+    }
+  }
+
+  #authorized(actorId: string, credential: string) {
+    const ticket = this.#leases.get(actorId);
+    return ticket === undefined
+      ? this.state.authenticate(actorId, credential)
+      : ticket === credential;
   }
 
   /** Whether an Actor has a channel now. */
@@ -287,9 +318,18 @@ export class Hub {
     return conn;
   }
 
+  readonly #disconnected = new Set<(actorId: string) => void>();
+
+  /** Includes a live channel being superseded by a new channel for the same Actor. */
+  onDisconnected(listener: (actorId: string) => void) {
+    this.#disconnected.add(listener);
+    return () => this.#disconnected.delete(listener);
+  }
+
   #dropped(conn: Connection) {
     if (this.#connections.get(conn.actorId) !== conn) return;
     this.#connections.delete(conn.actorId);
+    for (const listener of this.#disconnected) listener(conn.actorId);
     this.#actor.actorChanged(conn.actorId);
   }
 
@@ -304,21 +344,20 @@ export class Hub {
       const header = parseHeader(await reader.next());
       if (header.op !== "hello")
         throw new Refused("invalid", "A channel's first stream must be hello.");
-      if (
-        header.credential === undefined ||
-        !this.state.authenticate(header.actorId, header.credential)
-      )
+      if (header.credential === undefined || !this.#authorized(header.actorId, header.credential))
         throw new Refused("forbidden", "No such Actor, or the credential is wrong.");
       if (header.replace === false && this.#connections.has(header.actorId))
         throw new Refused(
           "connected",
           `${this.state.named(header.actorId)} already has a channel to this Hub; close that one first.`,
         );
-      if (header.declares !== undefined)
-        this.state.declareExternal(
-          header.actorId,
-          await this.#declares(header.actorId, header.declares),
-        );
+      if (header.declares !== undefined) {
+        const declarations = await this.#declares(header.actorId, header.declares);
+        // Validation yields. A handoff while validation runs invalidates this hello too.
+        if (!this.#authorized(header.actorId, header.credential))
+          throw new Refused("forbidden", "The assignment has ended.");
+        this.state.declareExternal(header.actorId, declarations);
+      }
       admit(header.actorId, header.replace);
       // Taken as the channel is admitted: every change after it reaches the channel as a notice.
       const mine = this.state.bindings(header.actorId).filter((b) => b.consumer === header.actorId);
@@ -434,6 +473,8 @@ export class Hub {
     const writer = stream.writable.getWriter();
     try {
       const header = parseHeader(await reader.next());
+      if (this.#connections.get(conn.actorId) !== conn)
+        throw new Refused("forbidden", "The channel has ended.");
       switch (header.op) {
         case "call":
           return await this.#call(conn, header, reader, writer);
