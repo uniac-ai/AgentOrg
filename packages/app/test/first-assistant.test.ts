@@ -189,3 +189,61 @@ test("a creation in progress at shutdown still records its result", async (t) =>
   await s.run();
   assert.deepEqual(s.progress(), { switched: true, made: true, agent: "one" });
 });
+
+for (const during of ["service", "switch", "units", "check"]) {
+  test(`an owner creating an agent during ${during} prevents the first Assistant`, async (t) => {
+    const s = setup(t);
+    const create = () => {
+      s.replies.list = () => ({ agents: [{ agent: "other" }] });
+    };
+    if (during === "service") {
+      s.options.provider.macService = async () => {
+        create();
+        return false;
+      };
+    } else if (during === "switch") {
+      s.options.provider.switchOn = async () => {
+        create();
+        return [];
+      };
+    } else {
+      s.replies[during] = () => {
+        create();
+        return during === "check" ? { problems: [] } : { units: [] };
+      };
+    }
+    await s.run();
+    assert.deepEqual(
+      s.steps.filter((step) => step === "create"),
+      [],
+    );
+    assert.deepEqual(
+      s.progress(),
+      during === "service" ? { made: false } : { switched: true, made: false },
+    );
+  });
+}
+
+for (const change of ["unit", "capability", "removal"]) {
+  test(`an owner's ${change} during pending setup prevents a second computer`, async (t) => {
+    const s = setup(t, true);
+    if (change === "unit") {
+      s.options.provider.switchOn = async () => {
+        s.replies.get = () => ({ units: [{ unit: "computer" }] });
+        return [];
+      };
+    } else {
+      s.replies.units = () => {
+        if (change === "removal") s.replies.list = () => ({ agents: [] });
+        else s.replies.get = () => ({ units: [], capabilities: [{ id: "computer" }] });
+        return { units: [] };
+      };
+    }
+    await s.run();
+    assert.deepEqual(
+      s.steps.filter((step) => step === "addUnit"),
+      [],
+    );
+    assert.deepEqual(s.progress(), { ...waiting, switched: true, computer: "not added" });
+  });
+}

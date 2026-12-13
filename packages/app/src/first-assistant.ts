@@ -211,7 +211,8 @@ export async function runFirstAssistant(options: FirstAssistantOptions) {
         if (!(await ready())) return;
       }
       const without = await noScreen();
-      if (!(await ready())) return;
+      // The owner could have removed the agent or supplied its computer during setup.
+      if (!(await ready()) || !(await stillNeeded())) return;
       try {
         await call("agents", "addUnit", { agent, unit: computerUnit(!without) });
       } catch (error) {
@@ -298,7 +299,8 @@ export async function runFirstAssistant(options: FirstAssistantOptions) {
     // A switch that fails ends the tries, as a creation that fails does.
     if (!kept.switched) {
       await switchOn();
-      mark({ switched: true });
+      kept.switched = true;
+      mark(kept);
       if (!(await ready())) return;
     }
     const without = await noScreen();
@@ -317,6 +319,8 @@ export async function runFirstAssistant(options: FirstAssistantOptions) {
       say(`First run: the Assistant isn't made yet: ${notHere}`);
       return true;
     }
+    // Switching, reading the form and checking the stack all gave the owner time to create.
+    if (!(await empty())) return;
     const { agent } = await call<{ agent: string }>("agents", "create", {
       stack,
       name: FIRST_ASSISTANT,
