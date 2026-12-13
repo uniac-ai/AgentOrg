@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { Hub, HubState, listen } from "@agentorg/hub";
 import { llmSession, PERSON } from "@agentorg/interfaces";
 import { describeInterface } from "@agentorg/sdk";
+import { homeRefusal } from "./home.js";
 
 /** A model's reply can take minutes; every other interface keeps the Hub's own limit. */
 export const HUB_OPTIONS = {
@@ -50,11 +51,9 @@ export interface OpenHub {
  */
 export async function openHub(options: { home: string }): Promise<OpenHub> {
   const home = resolve(options.home);
+  const refusal = homeRefusal(home);
+  if (refusal) throw new Error(refusal);
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  if (existsSync(join(home, "programs", "agents", "agents.json")))
-    throw new Error(
-      "This home contains executor-owned agents. Preserve it and start the coordinator in a new home.",
-    );
   closePackageActors(home);
   const hub = Hub.open(home, HUB_OPTIONS);
   const listener = await listen(hub, {}).catch((error) => {

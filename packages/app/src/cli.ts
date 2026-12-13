@@ -215,12 +215,11 @@ async function runApp() {
 }
 
 // A bare Hub bypasses the app's home check, and service setup writes before the app can check.
-function refuseExecutorHome() {
-  if (!existsSync(join(home, "programs", "agents", "agents.json"))) return;
-  write(
-    process.stderr,
-    "This home contains executor-owned agents. Preserve it and start the coordinator in a new home.",
-  );
+async function checkHome() {
+  const { homeRefusal } = await import("@agentorg/coordinator/home");
+  const refusal = homeRefusal(home);
+  if (!refusal) return;
+  write(process.stderr, refusal);
   process.exit(1);
 }
 
@@ -229,7 +228,7 @@ async function runHub() {
   const port = values.port as string | undefined;
   if (port !== undefined && (!/^\d{1,5}$/.test(port) || Number(port) > 65535))
     usage("--port takes a port number.");
-  refuseExecutorHome();
+  await checkHome();
   // The Hub is loaded only to run it: a command through it needs none of it.
   const { serve } = await import("@agentorg/hub");
   let hub: Awaited<ReturnType<typeof serve>>;
@@ -386,7 +385,7 @@ else if (["start", "stop", "status", "update", "uninstall"].includes(command)) {
   if (values.port !== undefined || values.frontend !== undefined)
     usage(`agentorg ${command} takes no --port or --frontend.`);
   if (values.yes && !values.back) usage("--yes goes with agentorg update --back.");
-  if (command === "start") refuseExecutorHome();
+  if (command === "start") await checkHome();
   await serviceCommand(command as "start" | "stop" | "status" | "update" | "uninstall");
 } else if (command === "open") await openApp(home, running());
 else if (command === "hub") await runHub();

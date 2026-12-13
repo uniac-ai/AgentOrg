@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
+    },
+    "./home": {
+      "types": "./dist/src/home.d.ts",
+      "default": "./dist/src/home.js"
     }
   },
   "files": [
