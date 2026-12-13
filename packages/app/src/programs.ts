@@ -9,6 +9,7 @@ import { startAgents } from "@agentorg/agent-provider";
 import { startComputerProvider } from "@agentorg/computer-sdk/connector";
 import {
   hubBinding,
+  type ProgramKit,
   programKit,
   startManagement,
   startMcp,
@@ -153,7 +154,30 @@ export async function startPrograms(
   chmodSync(root, 0o700);
   // The start helpers every program's start uses: the coordinator's.
   const kit = programKit(person, { hubUrl, root, log });
-  const { call, programLog, dirOf, identity, closers, attempt } = kit;
+  const close = async () => {
+    for (const stop of kit.closers) {
+      try {
+        await stop();
+      } catch (error) {
+        try {
+          log(`A program didn't stop: ${String(error)}`);
+        } catch {
+          // A broken log must not interrupt shutdown or hide the startup error.
+        }
+      }
+    }
+  };
+  try {
+    return { ...(await startBundled(kit, options)), close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
+  const { hubUrl, call, programLog, dirOf, identity, closers, attempt } = kit;
+  const log = programLog.error;
 
   // Only bootstrap a new bundled provider. A saved identity with no grants can mean the
   // owner withdrew access, even when the first registration might have been interrupted.
@@ -209,7 +233,7 @@ export async function startPrograms(
    * got, so a try or a start that didn't finish goes on from there without switching anything
    * again. A home that has agents gets none.
    */
-  const made = join(root, MADE_FILE);
+  const made = dirOf(MADE_FILE);
   const keptNow = (): FirstMade => {
     try {
       return JSON.parse(readFileSync(made, "utf8")) as FirstMade;
@@ -500,6 +524,11 @@ export async function startPrograms(
       if (stopAssisting.signal.aborted) return;
     }
   })();
+  // End the first Assistant's wait and finish any creation before its providers stop.
+  closers.unshift(async () => {
+    stopAssisting.abort();
+    await assisting;
+  });
 
   return {
     ...(chatgpt ? { chatgpt } : {}),
@@ -508,12 +537,5 @@ export async function startPrograms(
     ...(mcp ? { mcp } : {}),
     ...(computer ? { computer } : {}),
     ...(management ? { management } : {}),
-    async close() {
-      // The first Assistant's wait ends, and a creation under way finishes, before anything closes.
-      stopAssisting.abort();
-      await assisting;
-      for (const close of closers)
-        await close().catch((error: unknown) => log(`A program didn't stop: ${String(error)}`));
-    },
   };
 }
