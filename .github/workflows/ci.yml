@@ -46,6 +46,8 @@ jobs:
       # the 20 committed hashes, its exact zod, and a strict TypeScript consumer of it.
       - name: The contracts pack as @agentorg/sdk
         run: node --test scripts/sdk/pack.test.mjs
+      - name: Check standalone archive metadata and repeatability
+        run: node --test scripts/release-archive.test.mjs
       - name: Start the standalone download with its frontend and no execution provider
         run: |
           version="$(node -p 'require("./packages/app/package.json").version')"

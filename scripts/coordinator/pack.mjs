@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeWebArchive } from "../release-archive.mjs";
 
 const source = fileURLToPath(new URL("../../", import.meta.url));
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -118,13 +119,7 @@ try {
     frontend: createHash("sha256").update(readFileSync(page)).digest("hex"),
   });
   const archive = join(dir, `agentorg-coordinator-${version}.tgz`);
-  const owner =
-    process.platform === "darwin"
-      ? ["--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root"]
-      : ["--owner=0", "--group=0"];
-  execFileSync("tar", ["-czf", archive, ...owner, "-C", work, "agentorg"], {
-    env: { ...process.env, COPYFILE_DISABLE: "1" },
-  });
+  await writeWebArchive(work, "agentorg", archive);
   console.log(archive);
 } finally {
   rmSync(work, { recursive: true, force: true });

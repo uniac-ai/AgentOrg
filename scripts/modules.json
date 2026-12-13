@@ -25,6 +25,7 @@
       "packages/app/src/programs.ts",
       "packages/app/src/index.ts",
       "packages/app/scripts/pack.js",
+      "scripts/release-archive.mjs",
       "packages/app/test"
     ]
   },
