@@ -23,6 +23,7 @@
       "packages/app/src/app.ts",
       "packages/app/src/cli.ts",
       "packages/app/src/programs.ts",
+      "packages/app/src/first-assistant.ts",
       "packages/app/src/index.ts",
       "packages/app/scripts/pack.js",
       "scripts/release-archive.mjs",
