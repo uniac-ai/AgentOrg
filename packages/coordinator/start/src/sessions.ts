@@ -6,6 +6,7 @@ import { PERSON } from "@agentorg/interfaces";
 import { Refused } from "@agentorg/sdk";
 import type { AgentData, RecordOfAgent } from "./data.js";
 import { absent, type Executors } from "./executors.js";
+import { assignmentModel } from "./models.js";
 
 // One stream per agent on the shared placement channel. Leave capacity for
 // interactive calls, including the storage calls made by starting plugins.
@@ -124,33 +125,48 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
   async function place(r: RecordOfAgent, executor: string) {
     if (closing) throw absent();
     if (r.executor === executor && active(r)) return;
-    // Preflight before disturbing an existing assignment, then recheck after the drain.
-    executors.destination(r, executor);
-    await release(r);
+    const { agent, executor: source } = r;
     const { runtime, model } = executors.destination(r, executor);
-    if (closing || !records.has(r.agent)) throw absent();
-    const { agent } = r;
-    const current = state.binding(agent, "model");
-    if (current?.provider !== model.provider || current.export !== model.export) {
-      if (current) state.unbind(PERSON, agent, "model");
-      state.bind(PERSON, {
-        consumer: agent,
-        slot: "model",
-        provider: model.provider,
-        export: model.export,
-      });
+    const route = assignmentModel(hub, agent, source, model);
+    const check = () => {
+      if (
+        closing ||
+        records.get(agent) !== r ||
+        executors.destination(r, executor).runtime !== runtime
+      )
+        throw absent();
+      route.check();
+    };
+    try {
+      await release(r);
+      if (r.executor !== source) throw absent();
+      check();
+      route.transfer();
+      await assign(r, executor, runtime, check);
+    } finally {
+      route.close();
     }
+  }
+
+  async function assign(
+    r: RecordOfAgent,
+    executor: string,
+    runtime: ReturnType<Executors["destination"]>["runtime"],
+    check: () => void,
+  ) {
+    const { agent } = r;
     const scope = state.createActor(PERSON, {
       name: "Agent storage",
       bindings: [{ slot: "state", provider: id, export: "state" }],
     }).actorId;
     r.scope = scope;
-    r.executor = executor;
-    failures.delete(agent);
     try {
-      data.save(r);
+      data.save({ ...r, executor });
+      r.executor = executor;
+      failures.delete(agent);
       const session = { record: r, ready: false, handle: data.assign(agent) };
       stores.set(scope, session);
+      check();
       await runtime.run.assign({
         agent,
         instructions: r.instructions,
@@ -161,10 +177,12 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
         stopped: r.stopped,
         ...(confirmed.has(agent) && r.mounted ? { mounted: r.mounted } : {}),
       });
+      check();
+      if (r.scope !== scope || stores.get(scope) !== session) throw absent();
       session.ready = true;
-      if (!active(r) || !records.has(agent)) throw absent();
+      if (!active(r)) throw absent();
     } catch (error) {
-      fence(r);
+      if (r.scope === scope) fence(r);
       throw error;
     }
   }

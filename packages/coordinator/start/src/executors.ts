@@ -2,7 +2,7 @@
 // Remember only explicit registrations. A reconnect must still have both grants and a
 // compatible model binding, and must describe the runtime and plugins again.
 import type { Hub } from "@agentorg/hub";
-import { agentExecution, capabilityProvider, llmSession, PERSON } from "@agentorg/interfaces";
+import { agentExecution, capabilityProvider, PERSON } from "@agentorg/interfaces";
 import {
   type Context,
   describeInterface,
@@ -12,6 +12,7 @@ import {
   type Slot,
 } from "@agentorg/sdk";
 import type { AgentData, RecordOfAgent } from "./data.js";
+import { modelOf } from "./models.js";
 
 type Execution = Slot<typeof agentExecution>["call"];
 type Caps = Slot<typeof capabilityProvider>["call"];
@@ -83,18 +84,7 @@ export function createExecutors(
   const detaching = new Set<string>();
   let closing = false;
 
-  function modelOf(executor: string) {
-    const model = state.resolveCall(executor, "model");
-    const expected = describeInterface(llmSession);
-    if (
-      !model ||
-      model.binding.mismatched ||
-      model.target.iface.id !== expected.id ||
-      model.target.iface.hash !== expected.hash
-    )
-      throw new Refused("unavailable", "The executor needs a compatible model binding.");
-    return model.binding;
-  }
+  const executorModel = (executor: string) => modelOf(state, executor, "executor");
 
   function routes(executor: string) {
     return state
@@ -134,7 +124,7 @@ export function createExecutors(
     ]);
     if (signal.aborted || closing || !hub.connected(executor) || !hasGrants(executor))
       throw absent();
-    modelOf(executor);
+    executorModel(executor);
     data.register(executor, true);
     known.add(executor);
     online.set(executor, { run, plugins, definition, offers });
@@ -148,7 +138,7 @@ export function createExecutors(
     const existing = pending.get(executor);
     if (existing) return existing.ready;
     if (online.has(executor)) return sessions.restore(executor);
-    modelOf(executor);
+    executorModel(executor);
     // Check both exports before granting either. No registration by name alone.
     for (const [name, iface] of Object.entries(exportsOfExecutor)) {
       const actual = state.declaration(executor, "export", name)?.iface;
@@ -244,7 +234,7 @@ export function createExecutors(
     register,
     detach,
     connected,
-    modelOf,
+    modelOf: executorModel,
     get: (executor: string) => online.get(executor),
     list: () =>
       data.executors().map((executor) => ({
@@ -253,7 +243,8 @@ export function createExecutors(
       })),
     destination(r: RecordOfAgent, executor: string) {
       const runtime = online.get(executor);
-      if (!runtime || detaching.has(executor) || !hub.connected(executor)) throw absent();
+      if (!runtime || detaching.has(executor) || !hub.connected(executor) || !hasGrants(executor))
+        throw absent();
       if (runtime.definition.id !== r.creatable)
         throw new Refused("unavailable", "This executor lacks the agent's runtime.");
       const offered = new Set(runtime.offers.map((o) => o.id));
@@ -265,7 +256,7 @@ export function createExecutors(
           "unavailable",
           `This executor lacks the mounted plugin ${missing.capability}.`,
         );
-      const model = modelOf(executor);
+      const model = executorModel(executor);
       if (r.executor !== executor && !hub.connected(model.provider))
         throw new Refused("unavailable", "The destination's model is disconnected.");
       return { runtime, model };
