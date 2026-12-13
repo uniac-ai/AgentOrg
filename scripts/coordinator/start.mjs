@@ -1,6 +1,14 @@
 // The standalone coordinator and its matching page. No implicit home, browser or provider.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { startCoordinator } from "@agentorg/coordinator";
@@ -10,11 +18,21 @@ import { openBrowser } from "@agentorg/person-cli";
 const root = fileURLToPath(new URL(".", import.meta.url));
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 
+function insideProgram(folder) {
+  if (folder === resolve(root) || folder.startsWith(root)) return true;
+  // A missing home can still have a parent that points into the extracted program.
+  let ancestor = folder;
+  while (ancestor !== dirname(ancestor) && !lstatSync(ancestor, { throwIfNoEntry: false }))
+    ancestor = dirname(ancestor);
+  const actual = realpathSync.native(ancestor);
+  const program = realpathSync.native(resolve(root));
+  return actual === program || actual.startsWith(program + sep);
+}
+
 export async function start({ home }) {
   if (!home) throw new Error("A coordinator home is required (--home DIR).");
   const folder = resolve(home);
-  if (folder === resolve(root) || folder.startsWith(root))
-    throw new Error("Choose a home outside the program.");
+  if (insideProgram(folder)) throw new Error("Choose a home outside the program.");
   const frontend = frontendOf(join(root, "frontend"), version);
   const page = JSON.parse(readFileSync(join(frontend, "frontend.json"), "utf8"));
   if (page.version !== version) throw new Error("The frontend and coordinator versions differ.");

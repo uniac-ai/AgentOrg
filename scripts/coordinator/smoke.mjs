@@ -1,7 +1,7 @@
 // Run against the unpacked download, away from the checkout and with no extra install.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { get } from "node:http";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -64,6 +64,13 @@ try {
   execFileSync("tar", ["-xzf", resolve(values.archive), "-C", dir]);
   const { start } = await import(pathToFileURL(join(root, "start.mjs")).href);
   await assert.rejects(start({ home: dir }), /new directory/);
+  const alias = join(dir, "program-link");
+  symlinkSync(root, alias, "dir");
+  await assert.rejects(
+    start({ home: join(alias, "nested") }).then((app) => app.close()),
+    /outside the program/,
+  );
+  assert(!existsSync(join(root, "nested")));
   let saved;
   for (let i = 0; i < 2; i++) {
     const app = await start({ home });
