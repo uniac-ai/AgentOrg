@@ -101,6 +101,23 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
   async function release(r: RecordOfAgent) {
     await drain(r)?.();
   }
+  // An executor may already have started the engine when admission or a start
+  // commit fails. Finish its scoped drain even if saving the fence also fails.
+  async function discard(
+    r: RecordOfAgent,
+    scope: string,
+    error: unknown,
+    runtime?: Runtime,
+  ): Promise<never> {
+    const stop = runtime && drain(r, scope, runtime);
+    try {
+      if (r.scope === scope) fence(r);
+    } catch {
+      // Keep the original failure.
+    }
+    await stop?.().catch(() => {});
+    throw error;
+  }
   function interrupt(r: RecordOfAgent) {
     // An assignment still waiting for its reply drains within its own queue entry.
     const ready = r.scope && stores.get(r.scope)?.ready;
@@ -163,6 +180,13 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       hub.connected(r.executor)
     );
   }
+  function saveIntent(
+    r: RecordOfAgent,
+    intent: Partial<Pick<RecordOfAgent, "stopped" | "mounted">>,
+  ) {
+    data.save({ ...r, ...intent });
+    Object.assign(r, intent);
+  }
   // Only the assignment that took the request can answer it. Keep a successful
   // start's durable write in the same turn as the final check.
   async function control<T>(
@@ -172,7 +196,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
   ) {
     const { agent, executor, scope } = r;
     const runtime = executors.get(executor);
-    if (!runtime) throw absent();
+    if (!runtime || !scope) throw absent();
     const check = () => {
       if (
         record(agent) !== r ||
@@ -186,7 +210,11 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     check();
     const result = await call(runtime);
     check();
-    commit?.();
+    try {
+      commit?.();
+    } catch (error) {
+      return discard(r, scope, error, runtime);
+    }
     return result;
   }
   async function place(r: RecordOfAgent, executor: string) {
@@ -248,11 +276,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       session.ready = true;
       if (!active(r)) throw absent();
     } catch (error) {
-      // The executor can have opened its engine before the final checks fail.
-      const stop = sent ? drain(r, scope, runtime) : undefined;
-      if (r.scope === scope) fence(r);
-      await stop?.().catch(() => {});
-      throw error;
+      return discard(r, scope, error, sent ? runtime : undefined);
     }
   }
 
@@ -285,22 +309,17 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       return control(
         r,
         (m) => m.run.start({ agent: r.agent }),
-        () => {
-          r.stopped = false;
-          data.save(r);
-        },
+        () => saveIntent(r, { stopped: false }),
       );
     },
     async stop(r: RecordOfAgent) {
-      r.stopped = true;
-      data.save(r);
+      saveIntent(r, { stopped: true });
       if (active(r)) return control(r, (m) => m.run.stop({ agent: r.agent }));
       if (executors.get(r.executor)) await place(r, r.executor);
       return {};
     },
     async mounted(r: RecordOfAgent, mounted: NonNullable<RecordOfAgent["mounted"]>) {
-      r.mounted = mounted;
-      data.save(r);
+      saveIntent(r, { mounted });
       confirmed.add(r.agent);
       if (active(r)) return control(r, (m) => m.run.mounted({ agent: r.agent, mounted }));
       return {};

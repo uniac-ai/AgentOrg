@@ -163,6 +163,7 @@ function setup(t: test.TestContext, late = false) {
     sessions.serial(r.agent, (a) => sessions.place(a, a.executor));
   return {
     sessions,
+    data,
     run,
     saved,
     assigned,
@@ -367,3 +368,62 @@ test("a pending status cannot report its old runtime or a replacement", async (t
   else assert.equal(answer.reason.code, "not_connected");
   assert.equal((await f.sessions.status(a.agent)).state, "starting");
 });
+
+for (const [action, failCleanup] of [
+  ["start", false],
+  ["start", true],
+  ["stop", false],
+  ["mounted", false],
+] as const) {
+  test(`a failed ${action} save preserves previous intent${failCleanup ? " even if cleanup cannot save" : ""}`, async (t) => {
+    const f = setup(t);
+    const { sessions } = f;
+    const a = f.add("one"),
+      b = f.add("two");
+    const starting = action === "start";
+    a.stopped = starting;
+    await Promise.all([f.place(a), f.place(b)]);
+    const old = a.scope,
+      sibling = b.scope;
+    assert(old && sibling);
+    if (action === "mounted")
+      await sessions.serial(a.agent, (r) =>
+        sessions.mounted(r, [{ mounted: "prior", capability: "notes", arguments: {} }]),
+      );
+    const previous = { stopped: a.stopped, mounted: a.mounted };
+    const dispatch = t.mock.method(f.run, action);
+    const failure = new Error("intent save failed");
+    const save = f.data.save;
+    const writes: (typeof previous)[] = [];
+    f.data.save = (r) => {
+      if (r.agent === a.agent) {
+        writes.push({ stopped: r.stopped, mounted: r.mounted });
+        if (writes.length === 1) throw failure;
+        if (failCleanup && writes.length === 2) throw new Error("cleanup save failed");
+      }
+      return save(r);
+    };
+    f.drain.resume();
+    await assert.rejects(
+      sessions.serial(
+        a.agent,
+        action === "mounted" ? (r) => sessions.mounted(r, []) : sessions[action],
+      ),
+      (error) => error === failure,
+    );
+    assert.equal(dispatch.mock.callCount(), starting ? 1 : 0);
+    assert.deepEqual({ stopped: a.stopped, mounted: a.mounted }, previous);
+    assert.equal(f.saved.get(a.agent), previous.stopped);
+    assert.equal(a.scope, starting ? undefined : old);
+    if (!starting) await sessions.serial(a.agent, sessions.release);
+    assert.deepEqual(writes.slice(1), [previous]);
+    assert.deepEqual(f.closed, [old]);
+    assert.deepEqual(f.revoked, [a.agent, old]);
+    assert.deepEqual(f.events, [old, sibling, `drained ${old}`]);
+    await sessions.restore(a.executor);
+    assert(a.scope && a.scope !== old && sessions.active(a));
+    assert.deepEqual(f.assigned.get(a.scope), previous);
+    assert.equal(b.scope, sibling);
+    assert(sessions.active(b) && !b.stopped);
+  });
+}
