@@ -38,7 +38,7 @@ export function programKit(
     error: (message) => log(message),
   };
   const dirOf = (name: string) => join(root, name);
-  const identityFile = (name: string) => join(root, `${name}.identity`);
+  const first = new Set<string>();
 
   /** The program's Actor: the one kept for it unless that is closed, or a new one. */
   const identity = async (
@@ -46,11 +46,14 @@ export function programKit(
     title: string,
     bindings: { slot: string; provider: string; export: string }[],
   ): Promise<Identity> => {
+    const file = dirOf(`${name}.identity`);
+    let missing = false;
     let kept: Identity | undefined;
     try {
-      kept = JSON.parse(readFileSync(identityFile(name), "utf8")) as Identity;
+      kept = JSON.parse(readFileSync(file, "utf8")) as Identity;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      missing = true;
     }
     if (kept) {
       const { actors } = await call<{ actors: Actor[] }>("actors", "list");
@@ -59,9 +62,10 @@ export function programKit(
         return kept;
     }
     const made = await call<Identity>("actors", "create", { name: title, bindings });
-    const file = identityFile(name);
     writeFileSync(`${file}.tmp`, JSON.stringify(made), { mode: 0o600, flush: true });
     renameSync(`${file}.tmp`, file);
+    // A replacement for a closed actor also gets a new ID, but had a saved identity.
+    if (missing) first.add(made.actorId);
     return made;
   };
   /** Bind the person's `slot` to `export` of `provider`, unless it is bound already. */
@@ -89,8 +93,8 @@ export function programKit(
     call,
     programLog,
     dirOf,
-    identityFile,
     identity,
+    firstIdentity: (actorId: string) => first.has(actorId),
     personSlot,
     closers,
     attempt,

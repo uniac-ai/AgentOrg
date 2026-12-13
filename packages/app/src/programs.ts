@@ -1,7 +1,7 @@
 // The app's programs: ChatGPT, the agent provider, the MCP provider, the computer connector and management, each an Actor
 // of its own that this process runs on its own channel, with its own private folder under the home.
 // Every step reads what is there before it acts, so each start converges on the same system.
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -182,7 +182,6 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
 
   // Only bootstrap a new bundled provider. A saved identity with no grants can mean the
   // owner withdrew access, even when the first registration might have been interrupted.
-  const firstExecutor = !existsSync(kit.identityFile("executor"));
   const { chatgpt, executor } = await startAgents(kit, {
     fetch: options.fetch,
     carried: options.carried,
@@ -191,10 +190,9 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
   const control = await startPlacement(kit, options.hub);
   const agents = control.id;
   // Placement restores returning executors only while both grants remain.
-  if (executor && firstExecutor) await control.register(executor);
+  if (executor && kit.firstIdentity(executor)) await control.register(executor);
   const mcp = await startMcp(kit);
 
-  const firstComputer = !existsSync(kit.identityFile("computer"));
   let computerProvider: Awaited<ReturnType<typeof startComputerProvider>> | undefined;
   const computer = await attempt("the computer connector", async () => {
     const { actorId, credential } = await identity("computer", "Computers", [hubBinding("actors")]);
@@ -214,7 +212,9 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
   const management = await startManagement(kit, {
     providers: { agents, mcp },
     registerComputer:
-      firstComputer && computer ? (to) => registerComputer(options.hub, computer, to) : undefined,
+      computer && kit.firstIdentity(computer)
+        ? (to) => registerComputer(options.hub, computer, to)
+        : undefined,
     templates: [ASSISTANT_TEMPLATE],
     capabilityTemplates: [ASSISTANT],
     listWaitMs: options.listWaitMs,
