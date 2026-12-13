@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,4 +82,17 @@ test("a failed management start leaves no gateway or locked home", async (t) => 
   await assert.rejects(startCoordinator(options), /coordinator/i);
   for (const file of ["hub.lock", "app.json", "url", "cli-token"])
     assert(!existsSync(join(options.home, file)), file);
+});
+
+test("a home with executor-owned agents is refused without modifying its data", async (t) => {
+  const options = setup(t);
+  const folder = join(options.home, "programs", "agents");
+  mkdirSync(folder, { recursive: true });
+  const registry = join(folder, "agents.json");
+  const original = JSON.stringify({ agent: "old" });
+  writeFileSync(registry, original);
+  await assert.rejects(startCoordinator(options), /executor-owned agents/);
+  assert.deepEqual(readdirSync(options.home), ["programs"]);
+  assert.deepEqual(readdirSync(join(options.home, "programs")), ["agents"]);
+  assert.equal(readFileSync(registry, "utf8"), original);
 });

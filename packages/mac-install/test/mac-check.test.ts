@@ -28,8 +28,8 @@ const core = `agentorg-core-${version}.tgz`;
  * install.sh, `launchctl`, `gh` and Apple's tools. `gh release list` answers `releases`, and `gh
  * release view` the release's `assets`, each a line. `ditto` unpacks an AgentOrg.app, `spctl`
  * says `spctl`'s lines, a notarized app's assessment until changed, and `codesign`, `spctl` or
- * `xcrun` fails when `fails` names it. Nothing here passes as a GitHub-hosted runner, so nothing
- * installs into an account. `env` is added to the script's environment.
+ * `xcrun` fails when `fails` names it. Even on the simulated runner only the stand-in for `bash`
+ * handles installs. `env` is added to the script's environment.
  */
 function checking(t: test.TestContext, env: Record<string, string> = {}) {
   const at = mkdtempSync(join(tmpdir(), "agentorg-mac-check-"));
@@ -73,7 +73,14 @@ esac`,
         "/bin/bash",
         [script, ...args],
         {
-          env: { HOME: account, PATH: `${bin}:/usr/bin:/bin`, GITHUB_OUTPUT: output, ...env },
+          env: {
+            HOME: account,
+            PATH: `${bin}:/usr/bin:/bin`,
+            GITHUB_OUTPUT: output,
+            RUNNER_TEMP: at,
+            AGENTORG_APP_DIR: join(account, "Applications"),
+            ...env,
+          },
           timeout: 30_000,
         },
         (error, stdout, stderr) =>
@@ -91,6 +98,8 @@ esac`,
   const lines = (name: string, names: string[]) =>
     writeFileSync(join(at, name), names.map((one) => `${one}\n`).join(""));
   return {
+    standIn,
+    updateHome: join(at, "agentorg-update-home"),
     from,
     run,
     calls,
@@ -283,6 +292,57 @@ test("with FROM_BEFORE, a release before that carries no Mac app is installed wi
   assert.match(given.stderr, /^update installs AgentOrg into this account, so it runs only on/);
   assert.equal(given.output, "");
   assert.ok(!check.calls().some((call) => call.startsWith("gh release download")));
+});
+
+test("the rehearsal requires an explicit refusal and an unchanged executor-owned home and install", async (t) => {
+  for (const fault of ["none", "wrong error", "changed registry", "changed channel"]) {
+    const check = checking(t, { RUNNER_ENVIRONMENT: "github-hosted", FAULT: fault });
+    check.made(zip, core);
+    check.releases(["v0.0.30"]);
+    check.assets(["install.sh", "agentorg-core-0.0.30.tgz", "AgentOrg-0.0.30-mac-arm64.zip"]);
+    check.standIn("uname", "echo Darwin");
+    check.standIn("launchctl", "exit 1");
+    check.standIn(
+      "agentorg",
+      `export AGENTORG_HUB_HOME="\${AGENTORG_HUB_HOME:-${check.updateHome}}"
+case "$1" in
+  status) echo 'AgentOrg 0.0.30 is running.' ;;
+  uninstall) cd "$RUNNER_TEMP/account" && mv .agentorg .local Library Applications/AgentOrg.app .. ;;
+  *) exit 1 ;;
+esac`,
+    );
+    check.standIn(
+      "bash",
+      `set -eu
+registry="$AGENTORG_HUB_HOME/programs/agents/agents.json"
+if [ "$2" = --update ]; then
+  case "$FAULT" in
+    "wrong error") echo 'download failed' >&2; exit 1 ;;
+    "changed registry") echo changed > "$registry" ;;
+    "changed channel") echo next > "$HOME/.agentorg/channel" ;;
+  esac
+  echo 'This home contains executor-owned agents. Preserve it and start the coordinator in a new home.' >&2
+  exit 1
+fi
+record="$HOME/Library/Application Support/AgentOrg/computer"
+mkdir -p "$record" "$AGENTORG_APP_DIR/AgentOrg.app" "$HOME/.local/bin" "$HOME/.agentorg/app" "$(dirname "$registry")"
+echo '{"pid":${process.pid}}' > "$record/server.json"
+cp "$(command -v agentorg)" "$HOME/.local/bin/agentorg"
+ln -s 0.0.30 "$HOME/.agentorg/app/current"
+echo latest > "$HOME/.agentorg/channel"
+touch "$AGENTORG_HUB_HOME/hub.db" "$AGENTORG_HUB_HOME/app.json" "$registry"`,
+    );
+    const result = await check.run("update", version, check.from);
+    assert.equal(result.code, fault === "none" ? 0 : 1, `${fault}: ${result.stderr}`);
+    assert.ok(check.calls().some((call) => call.includes(" --update ")));
+    assert.ok(!check.calls().some((call) => call.includes(" --back ")));
+    assert.equal(check.calls().includes("agentorg uninstall"), fault === "none");
+    if (fault === "none") {
+      assert.equal(result.output, "updated=false\n");
+      assert.match(result.stdout, /executor-owned/);
+      assert.equal(readFileSync(join(check.updateHome, "programs/agents/agents.json"), "utf8"), "");
+    }
+  }
 });
 
 test("each of Apple's checks on the Mac app must pass: its signature, Gatekeeper's assessment and its notarization ticket", async (t) => {

@@ -544,6 +544,14 @@ fi
 if [ "$going_back" = true ] && [ ! -L "$ROOT/app/current" ]; then
   die "AgentOrg isn't installed here by this script, so there is no release to go back to."
 fi
+# Check before recording the channel or stopping a service. An interrupted update can
+# leave a home in update-backup, which update would restore or clear. --back uses its own core.
+if [ "$going_back" = false ]; then
+  registry="programs/agents/agents.json"
+  if [ -e "$home/$registry" ] || { [ -L "$ROOT/app/current" ] && [ -e "$ROOT/update-backup/home/$registry" ]; }; then
+    die "This home contains executor-owned agents. Preserve it and start the coordinator in a new home."
+  fi
+fi
 mkdir -p "$ROOT"
 chmod 700 "$ROOT"
 # The channel agentorg update and get.sh follow from now on.
