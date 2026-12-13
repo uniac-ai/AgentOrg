@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { BindingRecord, Hub } from "@agentorg/hub";
 import { capabilityProvider, PERSON, unitProvider } from "@agentorg/interfaces";
 import { type DescribedInterface, describeInterface } from "@agentorg/sdk";
-import { registerComputer } from "../src/computer.ts";
+import { computerReady, registerComputer } from "../src/computer.ts";
 
 // Only the local registration boundary. No provider or Hub process is needed.
 function fixture() {
@@ -32,6 +33,57 @@ test("registration requires a connected computer and a management ID", () => {
   const { hub, pairs } = fixture();
   assert.throws(() => registerComputer(hub, "offline", "management"), { code: "not_connected" });
   assert.throws(() => registerComputer(hub, "computer", ""), { code: "not_connected" });
+  assert.deepEqual(pairs, []);
+});
+
+test("computer readiness reads only management's live, compatible pair without repairing it", () => {
+  const { hub, declarations, pairs } = fixture();
+  const connected = new Set(["management", "computer"]);
+  const bindings: BindingRecord[] = [];
+  const owner = {
+    connected: (actor: string) => connected.has(actor),
+    state: { ...hub.state, bindings: () => bindings },
+  } as Hub;
+  const ready = () => computerReady(owner, "computer", "management");
+  assert(!ready());
+  for (const [name, iface] of declarations)
+    bindings.push({
+      consumer: "management",
+      provider: "computer",
+      slot: name,
+      export: name,
+      interface: iface.id,
+      exposed: true,
+      madeBy: PERSON,
+      at: "now",
+    });
+  assert(ready());
+  for (const actor of ["management", "computer"]) {
+    connected.delete(actor);
+    assert(!ready());
+    connected.add(actor);
+  }
+  for (const [index, route] of bindings.entries()) {
+    for (const change of [
+      { consumer: "agent" },
+      { provider: "peer" },
+      { export: "other" },
+      { exposed: undefined },
+      { mismatched: true as const },
+    ]) {
+      bindings[index] = { ...route, ...change };
+      assert(!ready());
+    }
+    bindings[index] = route;
+    const iface = declarations.get(route.export);
+    assert(iface);
+    declarations.set(route.export, { ...iface, hash: "different" });
+    assert(!ready());
+    declarations.set(route.export, iface);
+    assert(ready());
+  }
+  bindings.pop();
+  assert(!ready());
   assert.deepEqual(pairs, []);
 });
 

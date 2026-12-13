@@ -13,6 +13,7 @@ import {
 } from "@agentorg/sdk";
 import type { AgentData, RecordOfAgent } from "./data.js";
 import { modelOf } from "./models.js";
+import { roleBindings } from "./roles.js";
 
 type Execution = Slot<typeof agentExecution>["call"];
 type Caps = Slot<typeof capabilityProvider>["call"];
@@ -23,11 +24,15 @@ type Runtime = {
   offers: Awaited<ReturnType<Caps["capabilities"]>>["capabilities"];
 };
 type Exposures = Pick<Context<InterfaceMap, InterfaceMap>, "exposed" | "onExposed">;
-const exportsOfExecutor = { execution: agentExecution, capabilities: capabilityProvider };
+const exportsOfExecutor = {
+  execution: describeInterface(agentExecution),
+  capabilities: describeInterface(capabilityProvider),
+};
+const names = Object.keys(exportsOfExecutor);
 export const absent = () => new Refused("not_connected", "Connect an execution provider first.");
 
 function matches(slot: ExposedSlot, name: keyof typeof exportsOfExecutor) {
-  const { id, hash } = describeInterface(exportsOfExecutor[name]);
+  const { id, hash } = exportsOfExecutor[name];
   return slot.provider.export === name && slot.described.id === id && slot.described.hash === hash;
 }
 
@@ -79,30 +84,30 @@ export function createExecutors(
   const online = new Map<string, Runtime>();
   const pending = new Map<
     string,
-    { cancel: AbortController; ready: Promise<void>; added: Set<string> }
+    {
+      cancel: AbortController;
+      ready: Promise<void>;
+      added: Set<string>;
+      published: Promise<void>;
+      publish(): void;
+    }
   >();
   const detaching = new Set<string>();
   let closing = false;
 
   const executorModel = (executor: string) => modelOf(state, executor, "executor");
 
-  function routes(executor: string) {
-    return state
-      .bindings(id)
-      .filter(
-        (b) =>
-          b.consumer === id &&
-          b.provider === executor &&
-          b.exposed &&
-          Object.hasOwn(exportsOfExecutor, b.export),
-      );
+  function compatible(executor: string) {
+    return Object.entries(exportsOfExecutor).every(([name, expected]) => {
+      const actual = state.declaration(executor, "export", name)?.iface;
+      return actual?.id === expected.id && actual.hash === expected.hash;
+    });
   }
-  function hasGrants(executor: string) {
-    const held = routes(executor);
-    return Object.keys(exportsOfExecutor).every((name) => held.some((b) => b.export === name));
+  function grants(executor: string) {
+    return roleBindings(state.bindings(id), id, executor, names);
   }
   function revokeRoutes(executor: string, only?: Set<string>) {
-    for (const b of routes(executor))
+    for (const b of grants(executor).routes)
       if (!only || only.has(b.slot)) state.unexpose(PERSON, id, b.slot);
   }
 
@@ -111,25 +116,51 @@ export function createExecutors(
     if (!current) return;
     pending.delete(executor);
     current.cancel.abort();
+    current.publish();
     // Discovery can be interrupted even after the first grant succeeded.
     if (!online.has(executor) && current.added.size) revokeRoutes(executor, current.added);
   }
 
-  async function discover(executor: string, signal: AbortSignal) {
+  async function discover(executor: string, signal: AbortSignal, publish: () => void) {
     const { run, plugins } = await waitForSlots(ctx, executor, signal);
     if (signal.aborted) throw absent();
     const [{ creatable: definition }, { capabilities: offers }] = await Promise.all([
       run.describe({}),
       plugins.capabilities({}),
     ]);
-    if (signal.aborted || closing || !hub.connected(executor) || !hasGrants(executor))
+    if (signal.aborted || closing || !hub.connected(executor) || !grants(executor).complete)
       throw absent();
     executorModel(executor);
     data.register(executor, true);
     known.add(executor);
     online.set(executor, { run, plugins, definition, offers });
     sessions.offersChanged();
+    publish();
     await sessions.restore(executor);
+  }
+
+  async function ready(executor: string): Promise<boolean> {
+    if (!known.has(executor)) return false;
+    // Follow only an existing discovery up to publication or cancellation, never restoration.
+    const starting = pending.get(executor);
+    if (starting && !online.has(executor)) await starting.published;
+    if (
+      closing ||
+      !known.has(executor) ||
+      !online.has(executor) ||
+      detaching.has(executor) ||
+      !hub.connected(id) ||
+      !hub.connected(executor) ||
+      !compatible(executor) ||
+      !grants(executor).complete
+    )
+      return false;
+    try {
+      return hub.connected(executorModel(executor).provider);
+    } catch (error) {
+      if (error instanceof Refused) return false;
+      throw error;
+    }
   }
 
   async function register(executor: string, automatic = false) {
@@ -140,21 +171,17 @@ export function createExecutors(
     if (online.has(executor)) return sessions.restore(executor);
     executorModel(executor);
     // Check both exports before granting either. No registration by name alone.
-    for (const [name, iface] of Object.entries(exportsOfExecutor)) {
-      const actual = state.declaration(executor, "export", name)?.iface;
-      const expected = describeInterface(iface);
-      if (actual?.id !== expected.id || actual.hash !== expected.hash)
-        throw new Refused(
-          "version_mismatch",
-          "This executor does not offer the required interfaces.",
-        );
-    }
-    if (automatic && !hasGrants(executor)) return;
+    if (!compatible(executor))
+      throw new Refused(
+        "version_mismatch",
+        "This executor does not offer the required interfaces.",
+      );
+    if (automatic && !grants(executor).complete) return;
     const added = new Set<string>();
     if (!automatic) {
-      const before = routes(executor);
+      const { routes: before } = grants(executor);
       try {
-        for (const name of Object.keys(exportsOfExecutor)) {
+        for (const name of names) {
           if (before.some((b) => b.export === name)) continue;
           added.add(state.expose(PERSON, { provider: executor, export: name, to: id }).slot);
         }
@@ -164,8 +191,12 @@ export function createExecutors(
       }
     }
     const cancel = new AbortController();
-    const ready = discover(executor, cancel.signal);
-    pending.set(executor, { cancel, ready, added });
+    let publish = () => {};
+    const published = new Promise<void>((resolve) => {
+      publish = resolve;
+    });
+    const ready = discover(executor, cancel.signal, publish);
+    pending.set(executor, { cancel, ready, added, published, publish });
     try {
       await ready;
     } finally {
@@ -225,13 +256,14 @@ export function createExecutors(
   });
   const offClosed = state.onActorClosed(forget);
   const offExposed = ctx.onExposed(() => {
-    for (const executor of online.keys()) if (!hasGrants(executor)) lost(executor);
+    for (const executor of online.keys()) if (!grants(executor).complete) lost(executor);
   });
   const connected = () =>
     [...online].filter(([actor]) => hub.connected(actor) && !detaching.has(actor));
 
   return {
     register,
+    ready,
     detach,
     connected,
     modelOf: executorModel,
@@ -243,7 +275,12 @@ export function createExecutors(
       })),
     destination(r: RecordOfAgent, executor: string) {
       const runtime = online.get(executor);
-      if (!runtime || detaching.has(executor) || !hub.connected(executor) || !hasGrants(executor))
+      if (
+        !runtime ||
+        detaching.has(executor) ||
+        !hub.connected(executor) ||
+        !grants(executor).complete
+      )
         throw absent();
       if (runtime.definition.id !== r.creatable)
         throw new Refused("unavailable", "This executor lacks the agent's runtime.");

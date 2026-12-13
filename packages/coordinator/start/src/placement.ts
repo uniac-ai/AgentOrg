@@ -181,5 +181,10 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
     }
   });
   state.expose(PERSON, { provider: id, export: "placement", to: PERSON, as: "placement" });
-  return { id, data, register: (executor: string) => executors.register(executor) };
+  return {
+    id,
+    data,
+    register: (executor: string) => executors.register(executor),
+    ready: (executor: string) => executors.ready(executor),
+  };
 }
