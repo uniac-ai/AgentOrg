@@ -313,13 +313,14 @@ export async function startExecutor(options: ExecutorOptions): Promise<Executor>
    */
   const halt = async (one: Held) => {
     const { channel, engine, plugins } = one;
+    // The channel may already be gone. Storage loss and revoke can both queue this drain.
     delete one.channel;
+    delete one.engine;
     delete one.plugins;
-    if (!channel || !engine) return void (await plugins?.close());
-    await engine.close();
-    channel.close();
-    await channel.closed;
-    await engine.settled();
+    await engine?.close();
+    channel?.close();
+    await channel?.closed;
+    await engine?.settled();
     await plugins?.close();
   };
 

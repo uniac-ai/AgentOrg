@@ -55,10 +55,10 @@ test("a new assignment invalidates every operation of the previous handle, inclu
   const resumed = reopen();
   await assert.rejects(back.get({ key }), /expired/);
   assert.deepEqual(resumed.agents(), [record]);
-  assert.deepEqual(resumed.computers(), [executor]);
+  assert.deepEqual(resumed.executors(), [executor]);
   assert.deepEqual(await resumed.assign(agent).get({ key }), { value: ["hi"] });
   resumed.register(executor, false);
-  assert.deepEqual(resumed.computers(), []);
+  assert.deepEqual(resumed.executors(), []);
 });
 test("a plugin prefix is literal, paging is exclusive and retirement affects only its agent", async (t) => {
   const { data } = setup(t);

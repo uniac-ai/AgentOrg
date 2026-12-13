@@ -1258,3 +1258,65 @@ test("compiling never runs an Actor's patternProperties regex against its proper
   );
   await validators.prepare("a", hostile);
 });
+
+test("a second connection cannot supersede the live holder of an assignment", async (t) => {
+  const { hub, url, actor, bind } = await setup(t);
+  const provider = notesProvider();
+  const p = await actor("provider", { exports: { notes } }, provider.serve);
+  const { actorId } = hub.state.createActor(PERSON, { name: "Agent" });
+  const credential = hub.lease(actorId);
+  const first = await connect(url, { actorId, credential, declares: { slots: { notes } } });
+  await bind(actorId, "notes", p.id, "notes");
+  const second = await connect(url, { actorId, credential, declares: {} });
+  try {
+    assert(first.admitted.result);
+    assert.equal(second.admitted.error?.code, "connected");
+    assert(hub.state.declaration(actorId, "slot", "notes"));
+    await first.call("notes", "write", { text: "still open" });
+    assert.deepEqual(provider.calls, [{ caller: actorId, input: { text: "still open" } }]);
+  } finally {
+    second.close();
+    first.close();
+  }
+});
+
+test("a call still being validated cannot follow an agent into a replacement session", async (t) => {
+  const { hub, url, actor, bind } = await setup(t);
+  const provider = notesProvider();
+  const p = await actor("provider", { exports: { notes } }, provider.serve);
+  const { actorId } = hub.state.createActor(PERSON, { name: "Agent" });
+  const join = () =>
+    connect(url, { actorId, credential: hub.lease(actorId), declares: { slots: { notes } } });
+  const first = await join();
+  await bind(actorId, "notes", p.id, "notes");
+  let started = () => {},
+    resume = () => {};
+  const checking = new Promise<void>((done) => {
+    started = done;
+  });
+  const resumed = new Promise<void>((done) => {
+    resume = done;
+  });
+  const check = Validators.prototype.check;
+  t.mock.method(
+    Validators.prototype,
+    "check",
+    async function (this: Validators, ...args: Parameters<typeof check>) {
+      await check.apply(this, args);
+      if (args[0] === actorId && args[4] === "invalid") {
+        started();
+        await resumed;
+      }
+    },
+  );
+  const pending = first.call("notes", "write", { text: "from the old assignment" }).catch(() => {});
+  await checking;
+  const second = await join();
+  resume();
+  await pending;
+  await second.call("notes", "write", { text: "from the new assignment" });
+  assert.deepEqual(provider.calls, [
+    { caller: actorId, input: { text: "from the new assignment" } },
+  ]);
+  second.close();
+});

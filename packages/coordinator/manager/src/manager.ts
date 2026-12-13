@@ -46,6 +46,8 @@ export interface ManagerOptions {
 }
 
 export interface Manager {
+  /** A local provider changed its catalog without changing its Hub identity. */
+  refreshOffers(): void;
   /** Leave the Hub. What it keeps stays. */
   close(): Promise<void>;
 }
@@ -86,6 +88,8 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
   const library = createSkills(join(dir, "skills"));
   const activity = createActivity(join(dir, ACTIVITY));
 
+  let refreshOffers = () => {};
+  let cleanup: Promise<void> | undefined;
   const client = await connect({
     hubUrl: options.hubUrl,
     actorId: options.actorId,
@@ -149,6 +153,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         nameOf: hubEnd.nameOf,
       });
       const { unitProviders, capabilityProviders, readOffers, removeConnection } = capabilityEnd;
+      refreshOffers = readOffers;
       const agentEnd = createAgentEnd({
         self: options.actorId,
         exposed,
@@ -359,11 +364,18 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       ctx.slots.grants.onBind(() => holding());
       // An agent reaches management's agents@1 no more: what a release before exposed goes as
       // management starts, once it can both read and take off what is exposed.
-      const unreaching = () =>
-        void hubEnd.unreachManagement().catch((error) => {
-          if (!(error instanceof NotConnected))
-            log.warn(`Taking management's agents@1 off agents: ${messageOf(error)}`);
-        });
+      const unreaching = () => {
+        if (!ctx.slots.grants.bound || !ctx.slots.bindings.bound || cleanup) return;
+        cleanup = hubEnd
+          .unreachManagement()
+          .catch((error) => {
+            if (!(error instanceof NotConnected))
+              log.warn(`Taking management's agents@1 off agents: ${messageOf(error)}`);
+          })
+          .finally(() => {
+            cleanup = undefined;
+          });
+      };
       ctx.slots.grants.onBind(unreaching);
       ctx.slots.bindings.onBind(unreaching);
       // An agent provider exposed to it says what its agents hold of themselves: an agent made
@@ -461,7 +473,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
   });
 
   return {
+    refreshOffers,
     async close() {
+      // The grants and bindings notices may arrive together during restart. Finish
+      // the one cleanup already in flight before dropping its reply.
+      await cleanup;
       client.close();
       await client.closed;
     },

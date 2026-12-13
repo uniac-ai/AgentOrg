@@ -1,7 +1,7 @@
 // The app's programs: ChatGPT, the agent provider, the MCP provider, the computer connector and management, each an Actor
 // of its own that this process runs on its own channel, with its own private folder under the home.
 // Every step reads what is there before it acts, so each start converges on the same system.
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -155,7 +155,9 @@ export async function startPrograms(
   const kit = programKit(person, { hubUrl, root, log });
   const { call, programLog, dirOf, identity, closers, attempt } = kit;
 
-  // ChatGPT, then the agent provider: the agent provider module's start, with the same kit.
+  // Only bootstrap a new bundled provider. A saved identity with no grants can mean the
+  // owner withdrew access, even when the first registration might have been interrupted.
+  const firstExecutor = !existsSync(kit.identityFile("executor"));
   const { chatgpt, executor } = await startAgents(kit, {
     fetch: options.fetch,
     carried: options.carried,
@@ -163,9 +165,11 @@ export async function startPrograms(
 
   const control = await startPlacement(kit, options.hub);
   const agents = control.id;
-  if (executor) await control.register(executor);
+  // Placement restores returning executors only while both grants remain.
+  if (executor && firstExecutor) await control.register(executor);
   const mcp = await startMcp(kit);
 
+  const firstComputer = !existsSync(kit.identityFile("computer"));
   let computerProvider: Awaited<ReturnType<typeof startComputerProvider>> | undefined;
   const computer = await attempt("the computer connector", async () => {
     const { actorId, credential } = await identity("computer", "Computers", [hubBinding("actors")]);
@@ -183,7 +187,7 @@ export async function startPrograms(
   });
 
   const management = await startManagement(kit, {
-    providers: { agents, mcp, computer },
+    providers: { agents, mcp, computer: firstComputer ? computer : undefined },
     templates: [ASSISTANT_TEMPLATE],
     capabilityTemplates: [ASSISTANT],
     listWaitMs: options.listWaitMs,
@@ -255,6 +259,17 @@ export async function startPrograms(
     const kept = keptNow();
     if (!options.assistant) return;
     if (!executor || !computer || !management || !computerProvider) return;
+    // A pending first Assistant cannot authorize computer setup. Recheck after waiting
+    // for a service or management, since either grant may have been withdrawn meanwhile.
+    const granted = () => {
+      const routes = options.hub.state
+        .bindings(management)
+        .filter(
+          (b) => b.consumer === management && b.provider === computer && b.exposed && !b.mismatched,
+        );
+      return ["provider", "capabilities"].every((name) => routes.some((b) => b.export === name));
+    };
+    if (!granted()) return;
     const provider = computerProvider;
     const switchOn = async () => {
       for (const part of await provider.switchOn(FIRST_PARTS))
@@ -337,6 +352,7 @@ export async function startPrograms(
       };
       try {
         const not = await notToAdd(agent);
+        if (!granted()) return;
         if (not) return await notAdded(not);
         if (!switched) {
           try {
@@ -354,6 +370,7 @@ export async function startPrograms(
         }
         if (stopAssisting.signal.aborted) return;
         const without = await noScreen();
+        if (!granted()) return;
         try {
           await call("agents", "addUnit", { agent, unit: computerUnit(!without) });
         } catch (error) {
@@ -415,6 +432,7 @@ export async function startPrograms(
     if (!by) return true;
     // The person may have made one meanwhile.
     if (await someThere()) return none();
+    if (!granted()) return;
 
     if (!answered) {
       // AgentOrg Mac hasn't answered, or this machine has none: it is made without a computer.
@@ -446,6 +464,7 @@ export async function startPrograms(
     }
     if (stopAssisting.signal.aborted) return;
     const without = await noScreen();
+    if (!granted()) return;
     const stack = stackOf([computerUnit(!without), ...rest()]);
     // Why this computer can't be had now, if it can't: its unit's check says.
     const { problems } = await call<{ problems: { unit?: number; message: string }[] }>(
@@ -459,6 +478,7 @@ export async function startPrograms(
       say(`First run: the Assistant isn't made yet: ${notHere}`);
       return true;
     }
+    if (!granted()) return;
     const { agent } = await call<{ agent: string }>("agents", "create", {
       stack,
       name: FIRST_ASSISTANT,

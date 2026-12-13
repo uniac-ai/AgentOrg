@@ -61,7 +61,7 @@ export class AgentData {
       .run(record.agent, JSON.stringify(record));
   }
 
-  computers() {
+  executors() {
     return this.#db
       .prepare("SELECT id FROM executors ORDER BY id")
       .all()

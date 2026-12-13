@@ -212,12 +212,12 @@ test("its zod is its own dependency, exactly the version the workspace installs"
 });
 
 /**
- * A strict consumer of the four entry points. Each `@ts-expect-error` must meet its error: the
- * wire is not to be reached, and kv@1's types are its own, not `any`.
+ * A strict consumer of the four entry points. Each `@ts-expect-error` must meet its error
+ * so the wire stays private and the contract types stay specific.
  */
-const CONSUMER = `import { defineActor, describeInterface, Refused } from "@agentorg/sdk";
+const CONSUMER = `import { defineActor, describeInterface, Refused, type Slot } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
-import { kv } from "@agentorg/sdk/interfaces";
+import { agentControl, agentExecution, kv, placement } from "@agentorg/sdk/interfaces";
 import { createTestContext } from "@agentorg/sdk/testing";
 // @ts-expect-error: the wire is the package's own, not one of its entry points.
 import type {} from "@agentorg/sdk/wire";
@@ -247,6 +247,33 @@ export async function provide(hubUrl: string, actorId: string, credential: strin
         list: async () => ({ keys: [...store.keys()], next: null }),
       }),
   });
+}
+
+export async function allocateAndMove(
+  control: Slot<typeof agentControl>,
+  owner: Slot<typeof placement>,
+  executor: string,
+) {
+  const { agent } = await control.call.allocate({
+    creatable: "assistant", name: "First", answers: {},
+  });
+  await owner.call.move({ agent, executor });
+  return (await owner.call.list({})).assignments.find((a) => a.agent === agent);
+}
+
+export async function assignAndRevoke(
+  worker: Slot<typeof agentExecution>,
+  agent: string,
+  store: string,
+  credential: string,
+  access: string,
+) {
+  await worker.call.assign({
+    agent, store, credential, access, instructions: "", answers: {}, stopped: false,
+  });
+  await worker.call.revoke({ agent, store });
+  // @ts-expect-error: revocation must name the assignment's store.
+  await worker.call.revoke({ agent });
 }
 
 export const id: string = describeInterface(kv).id;

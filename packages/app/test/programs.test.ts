@@ -9,7 +9,14 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { openHub } from "@agentorg/coordinator";
+import { startAgents } from "@agentorg/agent-provider";
+import {
+  hubBinding,
+  openHub,
+  programKit,
+  registerComputer,
+  startPlacement,
+} from "@agentorg/coordinator";
 import { startGateway } from "@agentorg/gateway";
 import { HubState, PERSON } from "@agentorg/hub";
 import {
@@ -99,6 +106,177 @@ test("an agent is made through agents, and the person reaches its chat, across a
     "Scout",
   );
 });
+
+const grantsTo = (app: App, provider: string, to: string) =>
+  app.hub.state
+    .bindings(to)
+    .filter((b) => b.consumer === to && b.provider === provider && b.exposed);
+
+for (const removed of ["detach", "execution", "capabilities"]) {
+  test(`restarting the combined app respects the owner's executor change (${removed})`, async (t) => {
+    const s = await open(t);
+    const { app, person, ran } = await s.start();
+    assert(ran?.executor);
+    const { placement, executor } = ran;
+    const agent = await createAssistant(person, "Scout");
+    const routes = (app: App) => grantsTo(app, executor, placement);
+    assert.equal(routes(app).length, 2);
+    if (removed === "detach") await person.call("placement", "detach", { executor });
+    else {
+      const grant = routes(app).find((b) => b.export === removed);
+      assert(grant);
+      await person.call("grants", "unexpose", { to: placement, slot: grant.slot });
+    }
+    await until(() => !app.hub.connected(agent), "the assignment to end");
+    const retained = routes(app);
+    await s.stop();
+
+    const again = await s.start(true);
+    assert.equal(again.ran?.executor, executor);
+    assert.equal(again.ran?.placement, placement);
+    assert.deepEqual(routes(again.app), retained);
+    assert.deepEqual(await again.person.call("placement", "list"), {
+      executors: removed === "detach" ? [] : [{ executor, connected: false }],
+      assignments: [{ agent, executor, stopped: false, active: false }],
+    });
+    assert(!again.app.hub.connected(agent));
+    assert.deepEqual(await again.person.call("agents", "creatable"), { creatables: [] });
+
+    await again.person.call("placement", "register", { executor });
+    assert.equal(routes(again.app).length, 2);
+    assert(again.app.hub.connected(agent));
+    await s.stop();
+
+    const back = await s.start(true);
+    await until(async () => {
+      const { assignments } = await back.person.call<{ assignments: { active: boolean }[] }>(
+        "placement",
+        "list",
+      );
+      return assignments.some((a) => a.active);
+    }, "the registered executor to resume the agent");
+    assert(back.app.hub.connected(agent));
+    assert.deepEqual(await back.person.call("placement", "list"), {
+      executors: [{ executor, connected: true }],
+      assignments: [{ agent, executor, stopped: false, active: true }],
+    });
+  });
+}
+
+test("a returning executor without its model leaves management available", async (t) => {
+  const s = await open(t);
+  const { app, person, ran } = await s.start();
+  assert(ran?.executor && ran.management);
+  const agent = await createAssistant(person, "Scout");
+  app.hub.state.unbind(PERSON, ran.executor, "model");
+  await s.stop();
+
+  const again = await s.start(true);
+  assert.equal(again.ran?.management, ran.management);
+  assert.equal(again.ran?.executor, ran.executor);
+  assert(!again.app.hub.connected(agent));
+  assert.deepEqual(await again.person.call("agents", "creatable"), { creatables: [] });
+  await assert.rejects(again.person.call("placement", "register", { executor: ran.executor }), {
+    code: "unavailable",
+  });
+});
+
+test("saved provider identities with interrupted first registrations need the owner's grants", async (t) => {
+  const s = await open(t);
+  const app = await startGateway({
+    home: s.home,
+    ...(await openHub({ home: s.home })),
+    defaultPort: 0,
+    version: "0.0.0-test",
+    async startPrograms(person, given) {
+      const root = join(s.home, "programs");
+      mkdirSync(root);
+      const kit = programKit(person, { ...given, root, log: () => {} });
+      const { executor } = await startAgents(kit);
+      const placement = await startPlacement(kit, given.hub);
+      const computer = await kit.identity("computer", "Computers", [hubBinding("actors")]);
+      return {
+        executor,
+        placement: placement.id,
+        computer: computer.actorId,
+        async close() {
+          for (const close of kit.closers) await close();
+        },
+      };
+    },
+  });
+  const before = await app.firstRun;
+  await app.close();
+  assert(before?.executor);
+  const { person, ran, app: again } = await s.start();
+  assert(ran?.management);
+  assert.equal(ran?.executor, before.executor);
+  assert.equal(ran?.placement, before.placement);
+  assert.equal(ran.computer, before.computer);
+  assert.equal(grantsTo(again, before.computer, ran.management).length, 0);
+  assert.deepEqual(await person.call("agents", "creatable"), { creatables: [] });
+  await person.call("placement", "register", { executor: before.executor });
+  assert.equal(grantsTo(again, before.computer, ran.management).length, 0);
+  await registerComputer(person, before.computer);
+  assert.equal(grantsTo(again, before.computer, ran.management).length, 2);
+  assert(await createAssistant(person, "Scout"));
+});
+
+for (const removed of ["provider", "capabilities", "both"]) {
+  test(`restarting the combined app respects withdrawn computer grants (${removed})`, async (t) => {
+    const s = await open(t);
+    const { app, person, ran } = await s.start();
+    assert(ran?.computer && ran.management);
+    const { computer, management } = ran;
+    const grants = (app: App) => grantsTo(app, computer, management);
+    assert.equal(grants(app).length, 2);
+    for (const grant of grants(app))
+      if (removed === "both" || grant.export === removed)
+        await person.call("grants", "unexpose", { to: management, slot: grant.slot });
+    const retained = grants(app);
+    await s.stop();
+
+    // A waiting first Assistant would switch on the computer as soon as it answers.
+    const root = newFolder("agentorg-revoked-");
+    const mac = await macStandIn(t, root);
+    const file = join(s.home, "programs", "assistant.json");
+    const waiting = JSON.stringify({ made: true, agent: "act_stand_in", computer: "waiting" });
+    writeFileSync(file, waiting);
+    let added = 0;
+    const again = await firstStart(
+      s.home,
+      root,
+      mac.record,
+      () => {},
+      (slot, method) => {
+        if (slot !== "agents") return;
+        if (method === "list") return Promise.resolve({ agents: [{ agent: "act_stand_in" }] });
+        if (method === "get") return Promise.resolve({ units: [] });
+        if (method === "addUnit") {
+          added++;
+          return Promise.resolve({});
+        }
+      },
+    );
+    const owner = personOf(again, s.home);
+    try {
+      const back = await again.firstRun;
+      assert.equal(back?.computer, computer);
+      assert.equal(back?.management, management);
+      assert.deepEqual(grants(again), retained);
+      assert(await createAssistant(owner, "Scout"));
+    } finally {
+      await owner.close();
+      await again.close();
+    }
+    assert.deepEqual([mac.count("PUT /v1/setup/"), added], [0, 0]);
+    assert.equal(readFileSync(file, "utf8"), waiting);
+
+    const explicit = await s.start();
+    await registerComputer(explicit.person, computer);
+    assert.equal(grants(explicit.app).length, 2);
+  });
+}
 
 test("on a home whose providers are no longer exposed to management, as after an upgrade, management's first answer has its agents' provider", async (t) => {
   const s = await open(t);

@@ -7,6 +7,7 @@ import type { PersonCalls } from "@agentorg/gateway";
 import { type ManagerOptions, startManager } from "@agentorg/manager";
 import { startMcpProvider } from "@agentorg/mcp";
 import type { Log } from "@agentorg/sdk";
+import { registerComputer } from "./computer.js";
 
 /** The Hub's exports each program holds. */
 export const hubBinding = (name: string) => ({ slot: name, provider: "hub", export: name });
@@ -83,7 +84,18 @@ export function programKit(
       return undefined;
     }
   };
-  return { hubUrl, call, programLog, dirOf, identityFile, identity, personSlot, closers, attempt };
+  return {
+    offersChanged: () => {},
+    hubUrl,
+    call,
+    programLog,
+    dirOf,
+    identityFile,
+    identity,
+    personSlot,
+    closers,
+    attempt,
+  };
 }
 
 /** Start the MCP provider: its Actor, or none if it didn't start. */
@@ -128,18 +140,23 @@ export function startManagement(
     // Each provider is connected to management before management starts, so it has them from its
     // first moment: on the first start after a provider's export changed its contract, the Hub
     // has dropped what was exposed of it. One still there is given back as it is.
-    for (const provider of [agents, mcp, computer])
+    for (const provider of [agents, mcp])
       if (provider)
         await attempt("connecting a provider to management", () =>
           call("grants", "expose", { provider, export: "provider", to: actorId }),
         );
-    // The agents' executor, the computer connector and the MCP provider make capabilities too:
-    // management mounts them through each.
-    for (const provider of [agents, computer, mcp])
-      if (provider)
+    // Management mounts both local execution plugins and remote capabilities.
+    for (const provider of [agents, computer, mcp]) {
+      if (!provider) continue;
+      if (provider === computer)
+        await attempt("connecting the computer to management", () =>
+          registerComputer(kit, provider, actorId),
+        );
+      else
         await attempt("connecting a provider's capabilities to management", () =>
           call("grants", "expose", { provider, export: "capabilities", to: actorId }),
         );
+    }
     // Management outlasts the providers at the end.
     const running = await startManager({
       hubUrl,
@@ -151,6 +168,9 @@ export function startManagement(
       capabilityTemplates,
       ...(options.listWaitMs === undefined ? {} : { listWaitMs: options.listWaitMs }),
     });
+    // Placement aggregates several executors behind one capability provider. Re-read
+    // its offers even when that provider itself never went away.
+    kit.offersChanged = running.refreshOffers;
     closers.push(() => running.close());
     for (const [slot, exported] of [
       ["agents", "agents"],

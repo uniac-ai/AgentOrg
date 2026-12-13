@@ -258,20 +258,13 @@ export class Hub {
         else if (helloSeen) stream.reset();
         else {
           helloSeen = true;
-          void this.#hello(stream, session, (actorId, replace) => {
+          void this.#hello(stream, session, (actorId) => {
             if (ended) throw new NotConnected("The channel");
             // Closed while its hello was on the way: a closed Actor is never admitted.
             if (this.state.actor(actorId).state === "closed")
               throw new Refused(
                 "state",
                 `${this.state.named(actorId)} is closed for good; make another.`,
-              );
-            // Checked again as the channel is admitted: one may have connected while declares
-            // were checked.
-            if (replace === false && this.#connections.has(actorId))
-              throw new Refused(
-                "connected",
-                `${this.state.named(actorId)} already has a channel to this Hub; close that one first.`,
               );
             conn = this.#admit(actorId, session);
             options.maxStreams = MAX_STREAMS;
@@ -318,6 +311,14 @@ export class Hub {
     return conn;
   }
 
+  readonly #connected = new Set<(actorId: string) => void>();
+
+  /** A new authenticated channel is ready, including a replacement for a lost one. */
+  onConnected(listener: (actorId: string) => void) {
+    this.#connected.add(listener);
+    return () => this.#connected.delete(listener);
+  }
+
   readonly #disconnected = new Set<(actorId: string) => void>();
 
   /** Includes a live channel being superseded by a new channel for the same Actor. */
@@ -333,32 +334,33 @@ export class Hub {
     this.#actor.actorChanged(conn.actorId);
   }
 
-  async #hello(
-    stream: YamuxStream,
-    session: Session,
-    admit: (actorId: string, replace?: false) => void,
-  ) {
+  async #hello(stream: YamuxStream, session: Session, admit: (actorId: string) => void) {
     const reader = new FrameReader(stream.readable);
     const writer = stream.writable.getWriter();
     try {
       const header = parseHeader(await reader.next());
       if (header.op !== "hello")
         throw new Refused("invalid", "A channel's first stream must be hello.");
-      if (header.credential === undefined || !this.#authorized(header.actorId, header.credential))
-        throw new Refused("forbidden", "No such Actor, or the credential is wrong.");
-      if (header.replace === false && this.#connections.has(header.actorId))
-        throw new Refused(
-          "connected",
-          `${this.state.named(header.actorId)} already has a channel to this Hub; close that one first.`,
-        );
+      const { actorId, credential, replace } = header;
+      // A lease is for one open channel. Replacing it would revoke the very
+      // assignment that authorized the new connection.
+      const check = () => {
+        if (credential === undefined || !this.#authorized(actorId, credential))
+          throw new Refused("forbidden", "No such Actor, or the credential is wrong.");
+        if ((replace === false || this.#leases.has(actorId)) && this.#connections.has(actorId))
+          throw new Refused(
+            "connected",
+            `${this.state.named(actorId)} already has a channel to this Hub; close that one first.`,
+          );
+      };
+      check();
       if (header.declares !== undefined) {
-        const declarations = await this.#declares(header.actorId, header.declares);
-        // Validation yields. A handoff while validation runs invalidates this hello too.
-        if (!this.#authorized(header.actorId, header.credential))
-          throw new Refused("forbidden", "The assignment has ended.");
-        this.state.declareExternal(header.actorId, declarations);
+        const declarations = await this.#declares(actorId, header.declares);
+        // Validation yields. Recheck before touching any declarations.
+        check();
+        this.state.declareExternal(actorId, declarations);
       }
-      admit(header.actorId, header.replace);
+      admit(actorId);
       // Taken as the channel is admitted: every change after it reaches the channel as a notice.
       const mine = this.state.bindings(header.actorId).filter((b) => b.consumer === header.actorId);
       const bound = mine.map((b) => b.slot);
@@ -366,6 +368,8 @@ export class Hub {
       // Each slot made at run time follows as its own notice, with its interface: one frame
       // each, however many there are.
       for (const b of mine) if (b.exposed) this.#notify(header.actorId, b.slot, true);
+      if (this.#connections.get(header.actorId)?.session === session)
+        for (const listener of this.#connected) listener(header.actorId);
     } catch (error) {
       await answer(writer, errorBody(error));
       session.close(GO_AWAY.protocolError);
@@ -544,7 +548,7 @@ export class Hub {
   ) {
     // Once the input is read, this watches the rest of the caller's stream (and so drains it).
     let cancelled: Promise<void> | undefined;
-    const { frame } = await this.#invoke(conn.actorId, header.slot, header.method, async () => {
+    const { frame } = await this.#invoke(conn, header.slot, header.method, async () => {
       const body = parseBody(await reader.next());
       cancelled = whenReset(reader);
       if (!("input" in body)) throw new Refused("invalid", "A call's body is {input}.");
@@ -560,11 +564,12 @@ export class Hub {
    * the slot is known to have the method.
    */
   async #invoke(
-    caller: string,
+    conn: Connection,
     slot: string,
     method: string,
     input: () => Promise<{ value: unknown; cancelled: Promise<void> }>,
   ): Promise<{ body: Body; frame: Uint8Array }> {
+    const caller = conn.actorId;
     let binding: BindingRecord | undefined;
     let reply: Body;
     let outcome: CallOutcome = "ok";
@@ -577,6 +582,18 @@ export class Hub {
         throw new Refused("invalid", `${iface.id} has no method ${method}.`);
       const { value, cancelled } = await input();
       await this.#validators.check(caller, iface, part, value, "invalid");
+      // Validation yields. A new assignment may now use the same agent id. Only the
+      // original, still-authorized channel can dispatch this call to a tool or the Hub.
+      if (this.#connections.get(caller) !== conn)
+        throw new Refused("forbidden", "The channel has ended.");
+      const current = this.#resolve(caller, slot);
+      if (
+        current.provider !== provider ||
+        current.binding.provider !== binding.provider ||
+        current.binding.export !== binding.export ||
+        current.iface.hash !== iface.hash
+      )
+        throw new NotConnected(slot);
       reply = provider
         ? await this.#forward(provider, binding, caller, method, value, cancelled)
         : await this.#builtinCall(binding, method, caller, value);
