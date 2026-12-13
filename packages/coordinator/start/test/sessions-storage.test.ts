@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { BindingRecord, Hub } from "@agentorg/hub";
-import { kv, llmSession } from "@agentorg/interfaces";
-import { describeInterface } from "@agentorg/sdk";
+import { agentExecution, capabilityProvider, kv, llmSession, PERSON } from "@agentorg/interfaces";
+import { describeInterface, type ExposedSlot } from "@agentorg/sdk";
 import type { AgentData, RecordOfAgent } from "../src/data.ts";
-import type { Executors } from "../src/executors.ts";
+import { createExecutors, type Executors } from "../src/executors.ts";
 import { createSessions } from "../src/sessions.ts";
 
 function pause() {
@@ -134,12 +134,12 @@ function setup(t: test.TestContext, late = false) {
   const executors = {
     get: () => runtime,
     destination: () => ({ runtime, model: model("worker") }),
-  };
+  } as unknown as Executors;
   const sessions = createSessions(
     hub as unknown as Hub,
     "placement",
     data as unknown as AgentData,
-    executors as unknown as Executors,
+    executors,
   );
   t.after(async () => {
     admission.resume();
@@ -163,6 +163,9 @@ function setup(t: test.TestContext, late = false) {
     sessions.serial(r.agent, (a) => sessions.place(a, a.executor));
   return {
     sessions,
+    executors,
+    hub,
+    disconnected,
     data,
     run,
     saved,
@@ -425,5 +428,130 @@ for (const [action, failCleanup] of [
     assert.deepEqual(f.assigned.get(a.scope), previous);
     assert.equal(b.scope, sibling);
     assert(sessions.active(b) && !b.stopped);
+  });
+}
+
+// Feed the real executor loss callbacks from the same in-memory stores and channels.
+async function workers(t: test.TestContext, f: ReturnType<typeof setup>) {
+  const roles = {
+    execution: describeInterface(agentExecution),
+    capabilities: describeInterface(capabilityProvider),
+  };
+  const exposed = event<void>();
+  const offers = t.mock.fn();
+  const grants: BindingRecord[] = [],
+    slots: ExposedSlot[] = [];
+  function add(actor: string, name: keyof typeof roles) {
+    const slot = actor + name,
+      described = roles[name];
+    const meta = { consumer: "placement", interface: described.id, madeBy: PERSON, at: "0" };
+    grants.push({ ...meta, slot, provider: actor, export: name, exposed: true });
+    const provider = { actor, export: name };
+    const call =
+      name === "execution"
+        ? { ...f.run, describe: async () => ({ creatable: { id: "unit" } }) }
+        : { capabilities: async () => ({ capabilities: [] }) };
+    slots.push({ slot, described, provider, call } as unknown as ExposedSlot);
+  }
+  const state = {
+    ...f.hub.state,
+    bindings: () => grants,
+    declaration: (_actor: string, _side: string, name: keyof typeof roles) => ({
+      iface: roles[name],
+    }),
+  };
+  const adapter = createExecutors(
+    { ...f.hub, state } as unknown as Hub,
+    "placement",
+    { executors: () => [], register() {} } as unknown as AgentData,
+    { exposed: () => slots, onExposed: exposed.on },
+    {
+      restore: f.sessions.restore,
+      release: f.sessions.detach,
+      lost: f.sessions.lost,
+      offersChanged: offers,
+    },
+  );
+  t.after(() => adapter.close());
+  f.executors.get = adapter.get;
+  f.executors.destination = adapter.destination;
+  for (const actor of ["worker", "other"]) {
+    add(actor, "execution");
+    add(actor, "capabilities");
+    await adapter.register(actor);
+  }
+  offers.mock.resetCalls();
+  function withdraw() {
+    f.removed.send(grants.splice(0, 1));
+    slots.shift();
+    exposed.send();
+  }
+  return { adapter, offers, withdraw, restore: () => add("worker", "execution") };
+}
+
+for (const [loss, count, notifications] of [
+  ["selected grant", 2, 1],
+  ["placement", 3, 2],
+  ["two stores", 2, 0],
+] as const) {
+  test(`cleanup save failure during loss of ${loss}`, async (t) => {
+    const f = setup(t),
+      { sessions } = f;
+    const { adapter, offers, withdraw, restore } = await workers(t, f);
+    const a = f.add("one"),
+      b = f.add("two"),
+      peer = f.add("peer");
+    a.stopped = true;
+    peer.executor = "other";
+    const agents = [a, b, peer];
+    await Promise.all(agents.map(f.place));
+    await sessions.serial(b.agent, (r) => sessions.mounted(r, []));
+    const peerScope = peer.scope;
+    const affected = agents.slice(0, count).map((r) => {
+      const { scope, stopped, mounted } = r;
+      assert(scope && sessions.active(r));
+      return { r, scope, handle: sessions.store(scope), intent: { stopped, mounted } };
+    });
+    const scopes = affected.map((x) => x.scope);
+    let saves = 0;
+    const save = f.data.save;
+    f.data.save = (r) => {
+      if (++saves === 1) throw new Error("cleanup save failed");
+      return save(r);
+    };
+    f.drain.resume();
+    if (loss === "placement") f.disconnected.send("placement");
+    else if (loss === "selected grant") withdraw();
+    else
+      f.removed.send(
+        scopes.map((scope) => {
+          const grant = f.grants.get(scope);
+          assert(grant);
+          f.grants.delete(scope);
+          return grant;
+        }),
+      );
+    assert.equal(saves, count);
+    assert.equal(offers.mock.callCount(), notifications);
+    assert.deepEqual(f.closed, scopes);
+    const leases = affected.flatMap(({ r, scope }) => [r.agent, scope]);
+    assert.deepEqual(f.revoked, leases);
+    assert.equal((await sessions.status(a.agent)).detail, "Its session is disconnected.");
+    for (const { r, scope, handle } of affected) {
+      assert.equal(r.scope, undefined);
+      assert.throws(() => sessions.store(scope), { code: "forbidden" });
+      await assert.rejects(handle.get({ key: "k" }), /stale/);
+      await sessions.serial(r.agent, async () => {});
+    }
+    const drains = loss === "two stores" ? scopes.map((scope) => `drained ${scope}`) : [];
+    assert.deepEqual(f.events.slice(3), drains);
+    if (loss === "selected grant") restore();
+    await adapter.register("worker");
+    if (loss === "placement") await adapter.register("other");
+    for (const { r, scope, intent } of affected) {
+      assert(r.scope && r.scope !== scope && sessions.active(r));
+      assert.deepEqual(f.assigned.get(r.scope), intent);
+    }
+    if (loss !== "placement") assert(peer.scope === peerScope && sessions.active(peer));
   });
 }
