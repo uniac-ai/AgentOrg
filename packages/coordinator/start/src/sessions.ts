@@ -2,11 +2,13 @@
 // executor's control channel, the agent's channel and a fresh storage channel. A loss
 // of authority on any of them must end only the affected sessions.
 import type { Hub } from "@agentorg/hub";
-import { PERSON } from "@agentorg/interfaces";
-import { Refused } from "@agentorg/sdk";
+import { kv, PERSON } from "@agentorg/interfaces";
+import { describeInterface, Refused } from "@agentorg/sdk";
 import type { AgentData, RecordOfAgent } from "./data.js";
 import { absent, type Executors } from "./executors.js";
 import { assignmentModel } from "./models.js";
+
+const storage = describeInterface(kv);
 
 // One stream per agent on the shared placement channel. Leave capacity for
 // interactive calls, including the storage calls made by starting plugins.
@@ -28,7 +30,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
   const queues = new Map<string, Promise<unknown>>();
   // Saved roots are for preflight only. Management confirms grants on each coordinator start.
   const confirmed = new Set<string>();
-  const draining = new Set<string>();
+  const drains = new Map<string, () => Promise<void>>();
   const failures = new Map<string, string>();
   let closing = false;
 
@@ -37,15 +39,18 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     if (!value) throw new Refused("unknown", "Unknown agent.");
     return value;
   }
-  function serial<T>(agent: string, op: (r: RecordOfAgent) => Promise<T>) {
-    if (closing) return Promise.reject<T>(absent());
-    const task = (queues.get(agent) ?? Promise.resolve()).then(() => op(record(agent)));
+  function enqueue<T>(agent: string, op: () => Promise<T>) {
+    const task = (queues.get(agent) ?? Promise.resolve()).then(op);
     const settled = task.catch(() => {});
     queues.set(agent, settled);
     void settled.then(() => {
       if (queues.get(agent) === settled) queues.delete(agent);
     });
     return task;
+  }
+  function serial<T>(agent: string, op: (r: RecordOfAgent) => Promise<T>) {
+    if (closing) return Promise.reject<T>(absent());
+    return enqueue(agent, () => op(record(agent)));
   }
   function fence(r: RecordOfAgent) {
     const scope = r.scope;
@@ -57,7 +62,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     hub.revoke(r.agent);
     hub.revoke(scope);
     state.closeActor(PERSON, scope);
-    if (records.has(r.agent)) data.save(r);
+    if (records.get(r.agent) === r) data.save(r);
   }
   function retire(agent: string) {
     const r = records.get(agent);
@@ -65,7 +70,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     records.delete(agent);
     confirmed.delete(agent);
     failures.delete(agent);
-    fence(r);
+    interrupt(r);
     data.remove(agent);
   }
   for (const r of records.values()) {
@@ -73,20 +78,74 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     else fence(r);
   }
 
-  function disconnected(actor: string) {
-    const r = records.get(actor) ?? stores.get(actor)?.record;
-    if (!r?.scope || draining.has(r.scope)) return;
-    const store = r.scope;
-    const runtime = executors.get(r.executor);
-    fence(r);
-    // The interrupted executor may still have a Cordis context. Drain that particular
-    // assignment before any retry on this executor. It no longer has storage access.
-    if (runtime && !closing)
-      void serial(r.agent, async () => {
-        if (executors.get(r.executor) === runtime)
-          await runtime.run.revoke({ agent: r.agent, store });
-      }).catch(() => {});
+  // Capture the runtime and scope at loss. A retry already in the queue must run
+  // this same drain first. A later queued copy cannot touch its successor.
+  function drain(r: RecordOfAgent, scope = r.scope, runtime = executors.get(r.executor)) {
+    const { agent, executor } = r;
+    const prior = drains.get(agent);
+    if (prior || !scope) return prior;
+    const stop = async () => {
+      if (drains.get(agent) !== stop) return;
+      try {
+        if (runtime && executors.get(executor) === runtime && hub.connected(executor))
+          await runtime.run.revoke({ agent, store: scope });
+      } finally {
+        if (drains.get(agent) === stop) drains.delete(agent);
+        if (r.scope === scope) fence(r);
+      }
+    };
+    drains.set(agent, stop);
+    return stop;
   }
+  async function release(r: RecordOfAgent) {
+    await drain(r)?.();
+  }
+  function interrupt(r: RecordOfAgent) {
+    // An assignment still waiting for its reply drains within its own queue entry.
+    const ready = r.scope && stores.get(r.scope)?.ready;
+    const stop = ready && !drains.has(r.agent) ? drain(r) : undefined;
+    fence(r);
+    // A permanent closure can retire the record before this job runs.
+    if (stop && !closing) void enqueue(r.agent, stop).catch(() => {});
+  }
+  function current(scope: string) {
+    const session = stores.get(scope);
+    const r = session?.record;
+    if (r?.scope === scope && records.get(r.agent) === r) return session;
+  }
+  function authorized(scope: string) {
+    const session = current(scope);
+    if (!session) return;
+    const route = state.resolveCall(scope, "state");
+    if (
+      route &&
+      !route.binding.exposed &&
+      !route.binding.mismatched &&
+      route.binding.provider === id &&
+      route.binding.export === "state" &&
+      route.target.iface.id === storage.id &&
+      route.target.iface.hash === storage.hash
+    )
+      return session;
+  }
+  function disconnected(actor: string) {
+    const r = records.get(actor) ?? current(actor)?.record;
+    // A planned drain can still write after the agent channel closes.
+    if (r?.scope && !drains.has(r.agent)) interrupt(r);
+  }
+  const stopRemoved = state.onBindingsRemoved((bindings) => {
+    for (const b of bindings) {
+      if (b.slot !== "state" || b.provider !== id || b.export !== "state" || b.exposed) continue;
+      const session = current(b.consumer);
+      // Withdrawal ends even a planned drain's access, including an immediate regrant.
+      if (session) interrupt(session.record);
+    }
+  });
+  // A hello can retain a binding whose declaration has become incompatible.
+  const stopConnected = hub.onConnected((actor) => {
+    const session = current(actor);
+    if (session && !authorized(actor)) interrupt(session.record);
+  });
   const stopWatching = state.onActorClosed((actor) => {
     if (records.has(actor)) retire(actor);
     else disconnected(actor);
@@ -96,8 +155,8 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
   function active(r: RecordOfAgent) {
     return (
       !!r.scope &&
-      !draining.has(r.scope) &&
-      stores.get(r.scope)?.ready === true &&
+      !drains.has(r.agent) &&
+      authorized(r.scope)?.ready === true &&
       hub.connected(r.scope) &&
       hub.connected(r.agent) &&
       hub.connected(r.executor)
@@ -107,20 +166,6 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     const m = executors.get(r.executor);
     if (!m || !active(r)) throw absent();
     return m;
-  }
-  async function release(r: RecordOfAgent) {
-    const scope = r.scope;
-    if (!scope) return;
-    // An intentional drain can write its final state after closing the agent channel.
-    draining.add(scope);
-    try {
-      const current = executors.get(r.executor);
-      if (current && hub.connected(r.executor))
-        await current.run.revoke({ agent: r.agent, store: scope });
-    } finally {
-      draining.delete(scope);
-      if (r.scope === scope) fence(r);
-    }
   }
   async function place(r: RecordOfAgent, executor: string) {
     if (closing) throw absent();
@@ -160,6 +205,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       bindings: [{ slot: "state", provider: id, export: "state" }],
     }).actorId;
     r.scope = scope;
+    let sent = false;
     try {
       data.save({ ...r, executor });
       r.executor = executor;
@@ -167,7 +213,8 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       const session = { record: r, ready: false, handle: data.assign(agent) };
       stores.set(scope, session);
       check();
-      await runtime.run.assign({
+      if (authorized(scope) !== session) throw absent();
+      const assignment = {
         agent,
         instructions: r.instructions,
         answers: r.answers,
@@ -176,13 +223,18 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
         access: hub.lease(scope),
         stopped: r.stopped,
         ...(confirmed.has(agent) && r.mounted ? { mounted: r.mounted } : {}),
-      });
+      };
+      sent = true;
+      await runtime.run.assign(assignment);
       check();
-      if (r.scope !== scope || stores.get(scope) !== session) throw absent();
+      if (authorized(scope) !== session) throw absent();
       session.ready = true;
       if (!active(r)) throw absent();
     } catch (error) {
+      // The executor can have opened its engine before the final checks fail.
+      const stop = sent ? drain(r, scope, runtime) : undefined;
       if (r.scope === scope) fence(r);
+      await stop?.().catch(() => {});
       throw error;
     }
   }
@@ -206,7 +258,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     active,
     machine,
     store(caller: string) {
-      const store = stores.get(caller);
+      const store = authorized(caller);
       if (!store) throw new Refused("forbidden", "The assignment has ended.");
       return store.handle;
     },
@@ -266,6 +318,10 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       closing = true;
       await Promise.allSettled([...queues.values()]);
       await each([...records.values()], release);
+      // Retirements during shutdown can leave a drain without a live record.
+      await Promise.allSettled([...drains.values()].map((stop) => stop()));
+      stopRemoved();
+      stopConnected();
       stopWatching();
       stopDisconnect();
     },
