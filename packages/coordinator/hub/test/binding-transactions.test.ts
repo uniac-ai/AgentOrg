@@ -142,3 +142,53 @@ test("closing a provider delivers one batch including declared and exposed bindi
   assert.equal(batches.length, 1);
   assert.deepEqual(new Set(batches[0]), new Set(before));
 });
+
+function boundSlots(t: test.TestContext) {
+  const routed: BindingRecord[] = [];
+  const removed: BindingRecord[] = [];
+  const { state, pair } = fixture(t, { unbound: (rows) => routed.push(...rows) });
+  const { provider, to } = pair;
+  state.declareExternal(to, { slots: { fixed: endpoint, old: endpoint }, exports: {} });
+  for (const slot of ["fixed", "old"])
+    state.bind(PERSON, { consumer: to, slot, provider, export: "first" });
+  state.expose(PERSON, { provider, to, export: "first", as: "shared" });
+  // Keep one real mismatch alongside a matching slot and an exposure.
+  const next = describeInterface(
+    defineInterface({ name: "notes", major: 2, kind: "rpc", methods: {} }),
+  );
+  state.declareExternal(to, { slots: { fixed: endpoint, old: next }, exports: {} });
+  assert.equal(state.binding(to, "old")?.mismatched, true);
+  state.onBindingsRemoved((rows) => removed.push(...rows));
+  return { state, provider, to, routed, removed, before: state.bindings(to) };
+}
+
+for (const side of ["slot", "export"]) {
+  test(`dropping the ${side} reports the original binding records to both listeners`, (t) => {
+    const { state, provider, to, routed, removed, before } = boundSlots(t);
+    if (side === "slot") {
+      state.declareExternal(to, { slots: { shared: endpoint }, exports: {} });
+      assert.equal(state.declaration(to, "slot", "shared")?.dynamic, false);
+      assert.equal(state.slotCount(to), 1);
+    } else {
+      state.declareExternal(provider, { slots: {}, exports: { second: endpoint } });
+      assert.equal(state.declaration(to, "slot", "shared"), undefined);
+      assert.equal(state.slotCount(to), 2);
+    }
+    assert.deepEqual(state.bindings(to), []);
+    for (const rows of [routed, removed]) {
+      assert.equal(rows.length, before.length);
+      assert.deepEqual(new Set(rows), new Set(before));
+    }
+  });
+}
+
+test("an invalid export rolls back the preceding slot removals without notices", (t) => {
+  const { state, to, routed, removed, before } = boundSlots(t);
+  assert.throws(
+    () => state.declareExternal(to, { slots: { shared: endpoint }, exports: { Bad: endpoint } }),
+    { code: "invalid" },
+  );
+  assert.deepEqual(state.bindings(to), before);
+  assert.deepEqual(routed, []);
+  assert.deepEqual(removed, []);
+});

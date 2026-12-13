@@ -702,13 +702,13 @@ export class HubState {
     });
   }
 
-  /** A declaration gone, and the bindings through it. */
+  /** The exposed and mismatched flags need both declarations until the bindings are read. */
   #drop(actor: string, side: "slot" | "export", name: string) {
+    const where = side === "slot" ? "consumer = ? AND slot = ?" : "provider = ? AND export = ?";
+    this.#removeBindings(where, actor, name);
     this.#db
       .prepare("DELETE FROM declarations WHERE actor = ? AND side = ? AND name = ?")
       .run(actor, side, name);
-    const where = side === "slot" ? "consumer = ? AND slot = ?" : "provider = ? AND export = ?";
-    this.#removeBindings(where, actor, name);
   }
 
   exports(actor?: string): {
