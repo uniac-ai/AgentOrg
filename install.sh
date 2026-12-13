@@ -544,13 +544,38 @@ fi
 if [ "$going_back" = true ] && [ ! -L "$ROOT/app/current" ]; then
   die "AgentOrg isn't installed here by this script, so there is no release to go back to."
 fi
+
+# Bash file tests hide lookup errors. Preserve links and confirm absence with
+# a physical lookup in a subshell. Keep its diagnostic private.
+missing_entry() {
+  local reason
+  [ ! -L "$1" ] && [ ! -e "$1" ] || return 1
+  reason="$(LC_ALL=C CDPATH='' builtin cd -P -- "$1" 2>&1)" && return 1
+  [ "${reason##*: }" = "No such file or directory" ]
+}
+
+# A missing registry can also mean a broken parent link. Its nearest existing
+# ancestor must resolve to a directory we can search.
+check_home() {
+  local dir="$1/programs/agents"
+  if missing_entry "$dir/agents.json"; then
+    while missing_entry "$dir"; do
+      case "$dir" in
+      / | .) break ;;
+      */*) dir="${dir%/*}"; dir="${dir:-/}" ;;
+      *) dir=. ;;
+      esac
+    done
+    if [ -d "$dir" ] && [ -x "$dir" ]; then return 0; fi
+  fi
+  die "This home contains executor-owned agents. Preserve it and start the coordinator in a new home."
+}
+
 # Check before recording the channel or stopping a service. An interrupted update can
 # leave a home in update-backup, which update would restore or clear. --back uses its own core.
 if [ "$going_back" = false ]; then
-  registry="programs/agents/agents.json"
-  if [ -e "$home/$registry" ] || { [ -L "$ROOT/app/current" ] && [ -e "$ROOT/update-backup/home/$registry" ]; }; then
-    die "This home contains executor-owned agents. Preserve it and start the coordinator in a new home."
-  fi
+  check_home "$home"
+  if [ -L "$ROOT/app/current" ]; then check_home "$ROOT/update-backup/home"; fi
 fi
 mkdir -p "$ROOT"
 chmod 700 "$ROOT"
