@@ -957,14 +957,9 @@ export class HubState {
     caller: string,
     input: { provider: string; to: string; exports: readonly [string, string] },
   ): void {
-    const {
-      provider,
-      to,
-      exports: [first, second],
-    } = input;
+    const { provider, to, exports } = input;
     this.#transaction(() => {
-      this.expose(caller, { provider, to, export: first });
-      this.expose(caller, { provider, to, export: second });
+      for (const name of exports) this.expose(caller, { provider, to, export: name });
     });
   }
 

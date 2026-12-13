@@ -11,6 +11,7 @@ import {
   hubBinding,
   type ProgramKit,
   programKit,
+  registerComputer,
   startManagement,
   startMcp,
   startPlacement,
@@ -211,7 +212,9 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
   });
 
   const management = await startManagement(kit, {
-    providers: { agents, mcp, computer: firstComputer ? computer : undefined },
+    providers: { agents, mcp },
+    registerComputer:
+      firstComputer && computer ? (to) => registerComputer(options.hub, computer, to) : undefined,
     templates: [ASSISTANT_TEMPLATE],
     capabilityTemplates: [ASSISTANT],
     listWaitMs: options.listWaitMs,

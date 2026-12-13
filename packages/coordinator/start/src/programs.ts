@@ -7,7 +7,6 @@ import type { PersonCalls } from "@agentorg/gateway";
 import { type ManagerOptions, startManager } from "@agentorg/manager";
 import { startMcpProvider } from "@agentorg/mcp";
 import type { Log } from "@agentorg/sdk";
-import { registerComputer } from "./computer.js";
 
 /** The Hub's exports each program holds. */
 export const hubBinding = (name: string) => ({ slot: name, provider: "hub", export: name });
@@ -122,15 +121,16 @@ export function startMcp(kit: ProgramKit): Promise<string | undefined> {
 export function startManagement(
   kit: ProgramKit,
   options: {
-    providers: { agents?: string; mcp?: string; computer?: string };
+    providers: { agents?: string; mcp?: string };
+    registerComputer?: (management: string) => void;
     templates: NonNullable<ManagerOptions["templates"]>;
     capabilityTemplates: NonNullable<ManagerOptions["capabilityTemplates"]>;
     listWaitMs?: number;
   },
 ): Promise<string | undefined> {
   const { hubUrl, call, programLog, dirOf, identity, personSlot, closers, attempt } = kit;
-  const { agents, mcp, computer } = options.providers;
-  const { templates, capabilityTemplates } = options;
+  const { agents, mcp } = options.providers;
+  const { registerComputer, templates, capabilityTemplates } = options;
   return attempt("management", async () => {
     const { actorId, credential } = await identity("management", "Management", [
       hubBinding("actors"),
@@ -146,17 +146,14 @@ export function startManagement(
           call("grants", "expose", { provider, export: "provider", to: actorId }),
         );
     // Management mounts both local execution plugins and remote capabilities.
-    for (const provider of [agents, computer, mcp]) {
-      if (!provider) continue;
-      if (provider === computer)
-        await attempt("connecting the computer to management", () =>
-          registerComputer(kit, provider, actorId),
-        );
-      else
-        await attempt("connecting a provider's capabilities to management", () =>
-          call("grants", "expose", { provider, export: "capabilities", to: actorId }),
-        );
-    }
+    const exposeCapabilities = (provider: string) =>
+      attempt("connecting a provider's capabilities to management", () =>
+        call("grants", "expose", { provider, export: "capabilities", to: actorId }),
+      );
+    if (agents) await exposeCapabilities(agents);
+    if (registerComputer)
+      await attempt("connecting the computer to management", async () => registerComputer(actorId));
+    if (mcp) await exposeCapabilities(mcp);
     // Management outlasts the providers at the end.
     const running = await startManager({
       hubUrl,

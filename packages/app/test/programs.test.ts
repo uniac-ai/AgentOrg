@@ -217,7 +217,7 @@ test("saved provider identities with interrupted first registrations need the ow
   assert.deepEqual(await person.call("agents", "creatable"), { creatables: [] });
   await person.call("placement", "register", { executor: before.executor });
   assert.equal(grantsTo(again, before.computer, ran.management).length, 0);
-  await registerComputer(person, before.computer);
+  registerComputer(again.hub, before.computer, ran.management);
   assert.equal(grantsTo(again, before.computer, ran.management).length, 2);
   assert(await createAssistant(person, "Scout"));
 });
@@ -273,7 +273,8 @@ for (const removed of ["provider", "capabilities", "both"]) {
     assert.equal(readFileSync(file, "utf8"), waiting);
 
     const explicit = await s.start();
-    await registerComputer(explicit.person, computer);
+    assert(explicit.ran?.management);
+    registerComputer(explicit.app.hub, computer, explicit.ran.management);
     assert.equal(grants(explicit.app).length, 2);
   });
 }

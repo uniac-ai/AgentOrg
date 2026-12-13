@@ -44,7 +44,9 @@ test("a standalone coordinator restores a stopped agent, its Cordis mounts and s
           capability: "memory",
           arguments: {},
         });
-        await assert.rejects(registerComputer(kit, executor), { code: "version_mismatch" });
+        assert.throws(() => registerComputer(app.hub, executor, programs.management), {
+          code: "version_mismatch",
+        });
       }
       const read = () =>
         owner.call<{
@@ -92,24 +94,11 @@ test("a standalone coordinator restores a stopped agent, its Cordis mounts and s
       });
       if (!restart) {
         assert.deepEqual(await offered(), []);
-        // The second grant fails after the first was made. Roll back the first one.
-        const interrupted = {
-          call<T>(slot: string, method: string, input: unknown) {
-            if (
-              slot === "grants" &&
-              method === "expose" &&
-              (input as { export: string }).export === "capabilities"
-            )
-              return Promise.reject<T>(new Error("Interrupted"));
-            return connector.call<T>(slot, method, input);
-          },
-        };
-        await assert.rejects(registerComputer(interrupted, identity.actorId), /Interrupted/);
         assert(
           !app.hub.state.bindings(programs.management).some((b) => b.provider === identity.actorId),
         );
-        await registerComputer(connector, identity.actorId);
-        await registerComputer(connector, identity.actorId);
+        registerComputer(app.hub, identity.actorId, programs.management);
+        registerComputer(app.hub, identity.actorId, programs.management);
       }
       await until(async () => (await offered()).includes("computer"), "computer capabilities");
       assert.deepEqual(await offered(), ["computer", "web"]);
