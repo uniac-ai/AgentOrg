@@ -1,24 +1,15 @@
 import fs from "node:fs";
 import { dirname, join } from "node:path";
 
-function missing(path: string) {
-  try {
-    fs.lstatSync(path);
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return true;
-  }
-}
-
 /** Even a damaged executor registry must be preserved. Earlier homes without one can start. */
 export function homeRefusal(home: string): string | undefined {
   const registry = join(home, "programs", "agents", "agents.json");
   try {
-    if (missing(registry)) {
+    if (!fs.lstatSync(registry, { throwIfNoEntry: false })) {
       // ENOENT can also mean a dangling link higher up. Follow the nearest existing entry.
       let parent = dirname(registry);
-      while (parent !== dirname(parent) && missing(parent)) parent = dirname(parent);
+      while (parent !== dirname(parent) && !fs.lstatSync(parent, { throwIfNoEntry: false }))
+        parent = dirname(parent);
       if (fs.statSync(parent).isDirectory()) return;
     }
   } catch {
