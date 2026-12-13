@@ -9,6 +9,7 @@ import { absent, type Executors } from "./executors.js";
 import { assignmentModel } from "./models.js";
 
 const storage = describeInterface(kv);
+type Runtime = ReturnType<Executors["destination"]>["runtime"];
 
 // One stream per agent on the shared placement channel. Leave capacity for
 // interactive calls, including the storage calls made by starting plugins.
@@ -162,10 +163,31 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       hub.connected(r.executor)
     );
   }
-  function machine(r: RecordOfAgent) {
-    const m = executors.get(r.executor);
-    if (!m || !active(r)) throw absent();
-    return m;
+  // Only the assignment that took the request can answer it. Keep a successful
+  // start's durable write in the same turn as the final check.
+  async function control<T>(
+    r: RecordOfAgent,
+    call: (runtime: Runtime) => Promise<T>,
+    commit?: () => void,
+  ) {
+    const { agent, executor, scope } = r;
+    const runtime = executors.get(executor);
+    if (!runtime) throw absent();
+    const check = () => {
+      if (
+        record(agent) !== r ||
+        r.executor !== executor ||
+        r.scope !== scope ||
+        executors.get(executor) !== runtime ||
+        !active(r)
+      )
+        throw absent();
+    };
+    check();
+    const result = await call(runtime);
+    check();
+    commit?.();
+    return result;
   }
   async function place(r: RecordOfAgent, executor: string) {
     if (closing) throw absent();
@@ -193,12 +215,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     }
   }
 
-  async function assign(
-    r: RecordOfAgent,
-    executor: string,
-    runtime: ReturnType<Executors["destination"]>["runtime"],
-    check: () => void,
-  ) {
+  async function assign(r: RecordOfAgent, executor: string, runtime: Runtime, check: () => void) {
     const { agent } = r;
     const scope = state.createActor(PERSON, {
       name: "Agent storage",
@@ -256,17 +273,36 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     release,
     place,
     active,
-    machine,
+    control,
     store(caller: string) {
       const store = authorized(caller);
       if (!store) throw new Refused("forbidden", "The assignment has ended.");
       return store.handle;
     },
+    async start(r: RecordOfAgent) {
+      if (!active(r)) await place(r, r.executor);
+      if (!r.stopped) return {};
+      return control(
+        r,
+        (m) => m.run.start({ agent: r.agent }),
+        () => {
+          r.stopped = false;
+          data.save(r);
+        },
+      );
+    },
+    async stop(r: RecordOfAgent) {
+      r.stopped = true;
+      data.save(r);
+      if (active(r)) return control(r, (m) => m.run.stop({ agent: r.agent }));
+      if (executors.get(r.executor)) await place(r, r.executor);
+      return {};
+    },
     async mounted(r: RecordOfAgent, mounted: NonNullable<RecordOfAgent["mounted"]>) {
       r.mounted = mounted;
       data.save(r);
       confirmed.add(r.agent);
-      if (active(r)) await machine(r).run.mounted({ agent: r.agent, mounted });
+      if (active(r)) return control(r, (m) => m.run.mounted({ agent: r.agent, mounted }));
       return {};
     },
     removed(r: RecordOfAgent, capability: string) {
@@ -287,7 +323,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
               ? "Its session is disconnected."
               : "Its executor is disconnected."),
         };
-      return machine(r).run.status({ agent });
+      return control(r, (m) => m.run.status({ agent }));
     },
     restore(executor: string) {
       const runtime = executors.get(executor);

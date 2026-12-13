@@ -33,7 +33,7 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
         offersChanged: () => kit.offersChanged(),
       });
       sessions = createSessions(hub, id, data, executors);
-      const { records, record, serial, active, place, machine, release, store } = sessions;
+      const { records, record, serial, active, place, control, release, store } = sessions;
       const person = (caller: string) => {
         if (caller !== PERSON)
           throw new Refused("forbidden", "Only the person can choose placement.");
@@ -115,28 +115,10 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
         },
         mounted: ({ agent, mounted }) => serial(agent, (r) => sessions.mounted(r, mounted)),
         status: ({ agent }) => sessions.status(agent),
-        start: ({ agent }) =>
-          serial(agent, async (r) => {
-            // A refused start must never arm a stopped agent for an unattended restart.
-            if (!active(r)) await place(r, r.executor);
-            if (r.stopped) {
-              await machine(r).run.start({ agent });
-              if (!records.has(agent)) throw new Refused("unknown", "Unknown agent.");
-              r.stopped = false;
-              data.save(r);
-            }
-            return {};
-          }),
-        stop: ({ agent }) =>
-          serial(agent, async (r) => {
-            r.stopped = true;
-            data.save(r);
-            if (active(r)) await machine(r).run.stop({ agent });
-            else if (executors.get(r.executor)) await place(r, r.executor);
-            return {};
-          }),
-        models: ({ agent }) => machine(record(agent)).run.models({ agent }),
-        setModel: (input) => serial(input.agent, (r) => machine(r).run.setModel(input)),
+        start: ({ agent }) => serial(agent, sessions.start),
+        stop: ({ agent }) => serial(agent, sessions.stop),
+        models: ({ agent }) => control(record(agent), (m) => m.run.models({ agent })),
+        setModel: (input) => serial(input.agent, (r) => control(r, (m) => m.run.setModel(input))),
         retire: ({ agent }) =>
           serial(agent, async (r) => {
             await release(r);
@@ -152,15 +134,15 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
             ).values(),
           ],
         }),
-        mount: (input) => serial(input.agent, (r) => machine(r).plugins.mount(input)),
+        mount: (input) => serial(input.agent, (r) => control(r, (m) => m.plugins.mount(input))),
         unmount: (input) =>
           serial(input.agent, async (r) => {
             // Execution plugins live only in the assigned Cordis context. With no
             // assignment, removal from the confirmed tree is already sufficient.
             if (sessions.removed(r, input.mounted)) return {};
-            return machine(r).plugins.unmount(input);
+            return control(r, (m) => m.plugins.unmount(input));
           }),
-        status: (input) => machine(record(input.agent)).plugins.status(input),
+        status: (input) => control(record(input.agent), (m) => m.plugins.status(input)),
         skill: () => {
           throw new Refused("unknown", "Execution plugins supply no skill files.");
         },

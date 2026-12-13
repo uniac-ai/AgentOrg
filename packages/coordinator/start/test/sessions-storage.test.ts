@@ -43,6 +43,9 @@ function event<T>() {
 function setup(t: test.TestContext, late = false) {
   const grants = new Map<string, BindingRecord>();
   const handles = new Map<string, symbol>();
+  const saved = new Map<string, boolean>();
+  type Intent = Pick<RecordOfAgent, "stopped" | "mounted">;
+  const assigned = new Map<string, Intent>();
   const revoked: string[] = [],
     closed: string[] = [],
     events: string[] = [];
@@ -98,7 +101,7 @@ function setup(t: test.TestContext, late = false) {
   };
   const data = {
     agents: () => [],
-    save: () => {},
+    save: ({ agent, stopped }: RecordOfAgent) => saved.set(agent, stopped),
     remove: (agent: string) => handles.delete(agent),
     revoke: (agent: string) => handles.delete(agent),
     assign(agent: string) {
@@ -113,8 +116,12 @@ function setup(t: test.TestContext, late = false) {
     },
   };
   const run = {
+    start: async () => ({}),
+    stop: async () => ({}),
+    mounted: async () => ({}),
     status: async () => ({ state: "idle" }),
-    assign({ store }: { store: string }) {
+    assign({ store, stopped, mounted }: { store: string } & Intent) {
+      assigned.set(store, { stopped, mounted });
       events.push(store);
       return admission.run();
     },
@@ -156,6 +163,9 @@ function setup(t: test.TestContext, late = false) {
     sessions.serial(r.agent, (a) => sessions.place(a, a.executor));
   return {
     sessions,
+    run,
+    saved,
+    assigned,
     add,
     place,
     withdraw,
@@ -291,4 +301,69 @@ test("retiring the agent immediately after withdrawal still drains the old scope
   await assert.rejects(f.place(a), { code: "unknown" });
   assert.deepEqual(f.events, [old, `drained ${old}`]);
   assert.deepEqual(f.closed, [old]);
+});
+
+for (const action of ["start", "stop", "mounted"] as const) {
+  test(`a late ${action} reply cannot acknowledge a lost assignment or change recovery`, async (t) => {
+    const f = setup(t);
+    const a = f.add("one"),
+      b = f.add("two");
+    a.stopped = action === "start";
+    await Promise.all([f.place(a), f.place(b)]);
+    const old = a.scope,
+      sibling = b.scope;
+    assert(old && sibling);
+
+    const reply = pause();
+    f.run[action] = async () => {
+      await reply.run();
+      return {};
+    };
+    const { sessions } = f;
+    const pending = sessions.serial(
+      a.agent,
+      action === "mounted" ? (r) => sessions.mounted(r, []) : sessions[action],
+    );
+    await reply.entered;
+    f.withdraw(old);
+    reply.resume();
+    f.drain.resume();
+    const [answer] = await Promise.allSettled([pending]);
+    const saved = f.saved.get(a.agent);
+    await sessions.restore(a.executor);
+
+    assert(a.scope && a.scope !== old && sessions.active(a));
+    const stopped = action !== "mounted";
+    assert.equal(saved, stopped);
+    assert.equal(a.stopped, stopped);
+    assert.deepEqual(f.assigned.get(a.scope), { stopped, mounted: stopped ? undefined : [] });
+    assert.equal(b.scope, sibling);
+    assert(sessions.active(b) && !b.stopped);
+    assert.equal(answer.status, "rejected");
+  });
+}
+
+test("a pending status cannot report its old runtime or a replacement", async (t) => {
+  const f = setup(t);
+  const a = f.add("one");
+  await f.place(a);
+  const old = a.scope;
+  assert(old);
+  const reply = pause();
+  f.run.status = async () => {
+    await reply.run();
+    return { state: "running" };
+  };
+  const pending = f.sessions.status(a.agent);
+  await reply.entered;
+  f.withdraw(old);
+  f.drain.resume();
+  await f.place(a);
+  assert(a.scope !== old && f.sessions.active(a));
+  f.run.status = async () => ({ state: "starting" });
+  reply.resume();
+  const [answer] = await Promise.allSettled([pending]);
+  if (answer.status === "fulfilled") assert.equal(answer.value.state, "down");
+  else assert.equal(answer.reason.code, "not_connected");
+  assert.equal((await f.sessions.status(a.agent)).state, "starting");
 });
