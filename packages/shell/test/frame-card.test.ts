@@ -199,7 +199,7 @@ test(
     // The conversation is as it is beside its list: it has no way back to one.
     assert.equal(await button("All chats").count(), 0);
     // Search still opens from its key.
-    await page.keyboard.press("Control+k");
+    await page.keyboard.press("ControlOrMeta+k");
     await page.getByRole("dialog", { name: "Search" }).waitFor();
     await page.keyboard.press("Escape");
     await page.getByRole("dialog", { name: "Search" }).waitFor({ state: "detached" });
