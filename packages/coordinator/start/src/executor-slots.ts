@@ -19,6 +19,7 @@ const expected = {
 const names = ["execution", "capabilities"] as const;
 type Role = keyof typeof expected;
 type Handles = Record<Role, ExposedSlot>;
+type Retirement = { count: number; visible?: ExposedSlot; leaving?: ExposedSlot };
 const sameSlot = (a: BindingRecord, b: BindingRecord) => a.slot === b.slot && a.export === b.export;
 const matches = (s: ExposedSlot, b: BindingRecord) =>
   s.slot === b.slot && s.provider.actor === b.provider && s.provider.export === b.export;
@@ -27,7 +28,23 @@ export const absent = () => new Refused("not_connected", "Connect an execution p
 export function executorSlots(state: HubState, id: string, ctx: Exposures) {
   // Removal commits ahead of ordered SDK notices. Even a handle that hasn't
   // arrived yet must appear and disappear before its slot can be used again.
-  const retiring = new Map<string, { count: number; visible: boolean }>();
+  const retiring = new Map<string, Retirement>();
+
+  function finishRemoval(entry: Retirement, old: ExposedSlot) {
+    if (retiring.get(old.slot) !== entry || entry.leaving !== old) return;
+    entry.leaving = undefined;
+    const next = entry.visible;
+    if (
+      next &&
+      next.provider.actor === old.provider.actor &&
+      next.provider.export === old.provider.export &&
+      next.described.id === old.described.id &&
+      next.described.hash !== old.described.hash
+    )
+      return;
+    if (--entry.count === 0) retiring.delete(old.slot);
+  }
+
   const grants = (provider: string) => roleBindings(state.bindings(id), id, provider, names);
   function compatible(provider: string) {
     return names.every((name) => {
@@ -132,19 +149,21 @@ export function executorSlots(state: HubState, id: string, ctx: Exposures) {
       const prior = retiring.get(b.slot);
       if (prior) prior.count++;
       else
-        retiring.set(b.slot, { count: 1, visible: ctx.exposed().some((s) => s.slot === b.slot) });
+        retiring.set(b.slot, { count: 1, visible: ctx.exposed().find((s) => s.slot === b.slot) });
       return true;
     },
     changed() {
       if (!retiring.size) return;
-      const visible = new Set(ctx.exposed().map((s) => s.slot));
+      const visible = new Map(ctx.exposed().map((s) => [s.slot, s]));
       for (const [slot, entry] of retiring) {
-        const here = visible.has(slot);
-        if (entry.visible && !here) {
-          entry.count--;
-          if (!entry.count) retiring.delete(slot);
-        }
-        entry.visible = here;
+        const old = entry.visible;
+        entry.visible = visible.get(slot);
+        if (old && !entry.visible) {
+          // One retained schema update removes and replaces a handle inline.
+          // Separate slot headers run in ordered promise jobs in the SDK client.
+          entry.leaving = old;
+          queueMicrotask(() => finishRemoval(entry, old));
+        } else if (entry.visible && entry.leaving) finishRemoval(entry, entry.leaving);
       }
     },
     reset: () => retiring.clear(),

@@ -23,7 +23,7 @@ async function fixture(t: test.TestContext, hold?: () => Promise<void>) {
   const exposed = new Set<() => void>();
   const connected = new Set<(actor: string) => void>();
   const disconnected = new Set<(actor: string) => void>();
-  const notices: (() => void)[] = [];
+  const notices: (() => boolean)[] = [];
   const registered = new Set<string>();
   const lost: string[] = [];
   let placed = true;
@@ -34,13 +34,13 @@ async function fixture(t: test.TestContext, hold?: () => Promise<void>) {
   const write = () => {
     writes++;
   };
-  const flush = (count = notices.length) => {
-    for (const notify of notices.splice(0, count)) {
-      notify();
-      for (const fn of [...exposed]) fn();
-    }
+  const changed = () => {
+    for (const fn of [...exposed]) fn();
   };
-  function add(actor: string, role: Role, as?: string) {
+  const flush = (count = notices.length) => {
+    for (const notify of notices.splice(0, count)) if (notify()) changed();
+  };
+  function add(actor: string, role: Role, as?: string, hash?: string) {
     const existing = [...grants.values()].find((b) => b.provider === actor && b.export === role);
     if (existing && (!as || as === existing.slot)) return { slot: existing.slot, exposed: true };
     const slot = as ?? slotOf(actor, role);
@@ -57,13 +57,13 @@ async function fixture(t: test.TestContext, hold?: () => Promise<void>) {
       madeBy: PERSON,
       at: "same",
     });
-    announce(actor, role, slot);
+    announce(actor, role, slot, hash);
     return { slot, exposed: true };
   }
-  function announce(actor: string, role: Role, slot: string) {
+  function announce(actor: string, role: Role, slot: string, hash = roles[role].hash) {
     const handle: ExposedSlot = {
       slot,
-      described: roles[role],
+      described: { ...roles[role], hash },
       provider: { actor, export: role },
       on: () => () => {},
       call: {
@@ -77,7 +77,20 @@ async function fixture(t: test.TestContext, hold?: () => Promise<void>) {
         },
       },
     };
-    notices.push(() => slots.set(slot, handle));
+    notices.push(() => {
+      const here = slots.get(slot);
+      if (
+        here &&
+        here.provider.actor === actor &&
+        here.provider.export === role &&
+        here.described.hash === hash
+      )
+        return false;
+      // One bound notice can retire the previous handle and issue its replacement inline.
+      if (slots.delete(slot)) changed();
+      slots.set(slot, handle);
+      return true;
+    });
   }
   function remove(slot: string) {
     const row = grants.get(slot);
@@ -194,6 +207,7 @@ async function fixture(t: test.TestContext, hold?: () => Promise<void>) {
     lost,
     register,
     add,
+    announce,
     remove,
     flush,
     ready,
@@ -340,6 +354,52 @@ async function assertCurrent(f: Fixture) {
 }
 
 for (const role of ["execution", "capabilities"] as const) {
+  const other = role === "execution" ? "capabilities" : "execution";
+  for (const [change, actor, previous, update, batched] of [
+    ["retained update", "a", role, true, false],
+    ["ordered regrant", "a", role, false, false],
+    ["batched actor change", "c", role, false, true],
+    ["batched export change", "a", other, false, true],
+  ] as const) {
+    test(`discovery waits for the actual ${role} unbind (${change})`, async (t) => {
+      const f = await fixture(t);
+      const slot = slotOf("a", role);
+      f.add("a", other);
+      f.add(actor, previous, slot, "earlier");
+      f.flush();
+      assert.equal(f.slots.get(slot)?.described.hash, "earlier");
+
+      // The compatible update, if any, precedes the withdrawal in the SDK queue.
+      if (update) f.announce("a", role, slot);
+      f.remove(slot);
+      f.add("a", role);
+      const discovery = f.executors.register("a", true);
+      if (update) {
+        f.flush(1);
+        assert.equal(f.slots.get(slot)?.described.hash, roles[role].hash);
+        await setImmediate();
+        assert.deepEqual(
+          [f.descriptions(), f.inventories(), !!f.executors.get("a")],
+          [0, 0, false],
+        );
+      }
+      if (!batched) {
+        f.flush(1);
+        assert(!f.slots.has(slot));
+        await Promise.resolve(); // Separate channel headers dispatch in separate promise jobs.
+      }
+      f.flush();
+      await discovery;
+      const current = f.executors.get("a");
+      assert(current && (await f.ready()));
+      f.announce("a", role, slot); // The same schema returning keeps this handle.
+      f.flush();
+      assert.equal(f.executors.get("a"), current);
+      assert.equal(role === "execution" ? current.run : current.plugins, f.slots.get(slot)?.call);
+      assert.deepEqual([f.descriptions(), f.inventories(), f.lost], [1, 1, []]);
+    });
+  }
+
   for (const count of [1, 2]) {
     test(`early retry skips retired ${role} handles (withdrawals: ${count})`, async (t) => {
       const f = await fixture(t);
