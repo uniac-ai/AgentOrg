@@ -242,6 +242,7 @@ export class HubState {
   readonly #db: DatabaseSync;
   readonly #events: StateEvents;
   readonly #closedListeners = new Set<(id: string) => void>();
+  readonly #removedListeners = new Set<(bindings: readonly BindingRecord[]) => void>();
   /** Events waiting for the transaction they belong to; sent after it commits. */
   #outbox?: (() => void)[];
 
@@ -736,6 +737,12 @@ export class HubState {
 
   // ── Bindings: a binding is the grant ────────────────────────────────────────
 
+  /** Observe the bindings removed by each committed change, including redeclaration and closure. */
+  onBindingsRemoved(listener: (bindings: readonly BindingRecord[]) => void): () => void {
+    this.#removedListeners.add(listener);
+    return () => void this.#removedListeners.delete(listener);
+  }
+
   binding(consumer: string, slot: string): BindingRecord | undefined {
     const row = this.#db
       .prepare(`SELECT ${BINDING} FROM bindings b WHERE consumer = ? AND slot = ?`)
@@ -854,6 +861,7 @@ export class HubState {
     for (const binding of removed)
       if (binding.exposed) dropExposed.run(binding.consumer, binding.slot);
     this.#emit(() => this.#events.unbound?.(removed));
+    for (const listener of this.#removedListeners) this.#emit(() => listener(removed));
   }
 
   /** Bind a slot to an export: the caller must hold both ends. */
@@ -942,6 +950,22 @@ export class HubState {
       this.#audit(caller, "expose", { ...wiring });
     });
     return { exposed: true, slot };
+  }
+
+  /** Apply both exposures with the caller's authority, publishing neither until both succeed. */
+  exposePair(
+    caller: string,
+    input: { provider: string; to: string; exports: readonly [string, string] },
+  ): void {
+    const {
+      provider,
+      to,
+      exports: [first, second],
+    } = input;
+    this.#transaction(() => {
+      this.expose(caller, { provider, to, export: first });
+      this.expose(caller, { provider, to, export: second });
+    });
   }
 
   /** A name free on `to`: `base`, else `base_2`, `base_3`…, each within the longest name. */
