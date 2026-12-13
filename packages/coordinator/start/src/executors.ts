@@ -163,10 +163,10 @@ export function createExecutors(
   async function detach(executor: string) {
     if (detaching.has(executor))
       throw new Refused("state", "This executor is already disconnecting.");
-    detaching.add(executor);
-    // Persist the owner's decision before asking a possibly unreachable executor to drain.
-    known.delete(executor);
+    // A failed save must leave the executor available for another detach attempt.
     data.register(executor, false);
+    detaching.add(executor);
+    known.delete(executor);
     finish(executor);
     try {
       await sessions.release(executor);

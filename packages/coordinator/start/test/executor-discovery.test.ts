@@ -187,6 +187,7 @@ async function fixture(t: test.TestContext, hold?: () => Promise<void>) {
     assert.equal(exposed.size + removed.size + connected.size + disconnected.size, 0);
   });
   return {
+    data,
     executors,
     grants,
     slots,
@@ -424,3 +425,44 @@ for (const role of ["execution", "capabilities"] as const) {
     assert.equal(f.inventories(), 1);
   });
 }
+
+async function failedDetach(t: test.TestContext) {
+  const f = await fixture(t);
+  await f.register("a");
+  const original = f.executors.get("a");
+  assert(original);
+  const grants = new Map(f.grants);
+  const failure = new Error("Could not save the registration");
+  t.mock.method(
+    f.data,
+    "register",
+    () => {
+      throw failure;
+    },
+    { times: 1 },
+  );
+  await assert.rejects(f.executors.detach("a"), (error) => error === failure);
+  assert.equal(f.executors.get("a"), original);
+  assert.deepEqual(f.grants, grants);
+  assert.deepEqual(f.lost, []);
+  return f;
+}
+
+test("a failed detach save leaves the registered executor ready", async (t) => {
+  const f = await failedDetach(t);
+  assert(await f.ready());
+  assert(f.executors.list().some((entry) => entry.executor === "a" && entry.connected));
+});
+
+test("retrying a failed detach removes only the selected executor", async (t) => {
+  const f = await failedDetach(t);
+  await f.executors.detach("a");
+  f.flush();
+  assert.equal(f.executors.get("a"), undefined);
+  assert.deepEqual(f.executors.list(), [{ executor: "b", connected: true }]);
+  assert.deepEqual(f.lost, ["a"]);
+  for (const role of ["execution", "capabilities"] as const) {
+    assert(!f.grants.has(slotOf("a", role)));
+    assert(f.grants.has(slotOf("b", role)));
+  }
+});
