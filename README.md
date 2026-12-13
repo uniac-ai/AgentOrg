@@ -2,6 +2,8 @@
 
 ## Install
 
+If an earlier version stored agents on an executor, keep that home and use its original version to reopen it. Start this version with a new home. Existing agents and conversations are not imported.
+
 ```sh
 npx @agentorg/cli@next
 ```
@@ -16,7 +18,7 @@ Extract the coordinator archive and run `node agentorg/start.mjs --home ./agento
 
 The coordinator owns agent IDs, instructions, desired run state, plugin configuration and grants. Its database in `programs/agent-state.db` stores assignments, chat, work, model choices and plugin data. A worker can use only its assigned agent’s store. Moving that agent revokes the prior sessions. The destination needs a compatible runtime and the required plugins. The current page needs a connected executor to open a conversation.
 
-Run `node agentorg/place.mjs --home ./agentorg-data` to see executors and assignments. Add `--agent AGENT_ID --executor EXECUTOR_ID` to move one agent. The coordinator checks the destination before releasing the current assignment. It never copies a computer’s files, virtual machine or model credentials. Use a fresh home for this protocol. There is no importer for older data.
+Run `node agentorg/place.mjs --home ./agentorg-data` to see executors and assignments. Add `--agent AGENT_ID --executor EXECUTOR_ID` to move one agent. The coordinator checks the destination before releasing the current assignment. It never copies a computer’s files, virtual machine or model credentials.
 
 ## Packages
 
