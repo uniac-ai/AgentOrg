@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { frontendOf, type GatewayOptions, startGateway } from "@agentorg/gateway";
 import { openHub } from "./hub.js";
 import { startPlacement } from "./placement.js";
-import { programKit, startManagement, startMcp } from "./programs.js";
+import { type ProgramKit, programKit, startManagement, startMcp } from "./programs.js";
 
 interface Programs {
   management: string;
@@ -14,19 +14,35 @@ interface Programs {
   close(): Promise<void>;
 }
 
-const startPrograms: GatewayOptions<Programs>["startPrograms"] = async (person, given) => {
+type StartProvider = (kit: ProgramKit, placement: Programs["placement"]) => Promise<void>;
+type Startup = GatewayOptions<Programs>["startPrograms"];
+
+async function startPrograms(
+  person: Parameters<Startup>[0],
+  given: Parameters<Startup>[1],
+  startProvider?: StartProvider,
+) {
   const root = join(given.home, "programs");
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
   const kit = programKit(person, { ...given, root });
   const close = async () => {
-    for (const stop of kit.closers) await stop();
+    for (const stop of kit.closers) {
+      try {
+        await stop();
+      } catch {
+        // Keep the original error and let every remaining program finish.
+      }
+    }
   };
   try {
     const mcp = await startMcp(kit);
     if (!mcp) throw new Error("MCP did not start.");
-    const placement = await startPlacement(kit, given.hub);
+    const placement = await startPlacement(kit, given.hub, { managed: true });
+    given.providePlacement?.(placement);
+    await startProvider?.(kit, placement);
     const management = await startManagement(kit, {
+      authority: placement.authority,
       providers: { mcp, agents: placement.id },
       templates: [],
       capabilityTemplates: [],
@@ -39,14 +55,17 @@ const startPrograms: GatewayOptions<Programs>["startPrograms"] = async (person, 
     await close();
     throw error;
   }
-};
+}
 
-/** Start on loopback. A missing page or management service is a failed start, even on a new home. */
+/** The coordinator can also serve a separate frontend through its Gateway. */
 export async function startCoordinator(options: {
   home: string;
-  frontend: string;
+  frontend?: string;
   version: string;
   port?: number;
+  publicOrigin?: string;
+  enrollment?: boolean;
+  startProvider?: StartProvider;
 }) {
   const { home, frontend, version, port } = options;
   frontendOf(frontend, version);
@@ -57,8 +76,10 @@ export async function startCoordinator(options: {
     frontend,
     version,
     port,
+    publicOrigin: options.publicOrigin,
+    enrollment: options.enrollment,
     defaultPort: 0,
-    startPrograms,
+    startPrograms: (person, given) => startPrograms(person, given, options.startProvider),
   });
   if (!(await app.firstRun)) {
     await app.close();

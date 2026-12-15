@@ -15,6 +15,7 @@ import {
   type agents2,
   type ConnectionOrigin,
   connections,
+  type creation,
   type FieldValues,
   type HeldCapability,
   type LiveSurface,
@@ -27,6 +28,7 @@ import {
 } from "@agentorg/interfaces";
 import { type Export, type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
+import type { BaseOffer, Choice } from "./agent.js";
 import { schemaOf, secretsSchemaOf, settle, slotFieldOf } from "./form.js";
 import {
   type Activity,
@@ -63,6 +65,7 @@ type In<M extends keyof Methods> = z.output<Methods[M]["input"]>;
 type Out<M extends keyof Methods> = z.input<Methods[M]["output"]>;
 type AgentHandlers = Parameters<Export<typeof agents>["implement"]>[0];
 type Agents2Handlers = Parameters<Export<typeof agents2>["implement"]>[0];
+type CreationHandlers = Parameters<Export<typeof creation>["implement"]>[0];
 type ConnectionsHandlers = Parameters<Export<typeof connections>["implement"]>[0];
 type SkillsHandlers = Parameters<Export<typeof skills>["implement"]>[0];
 type Json = z.infer<typeof Arguments>[string];
@@ -205,9 +208,7 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
     /** The agent providers exposed to management now. */
     agentProviders(): A[];
     /** What one of them offers to create, as it says. */
-    creatables: (
-      provider: A,
-    ) => Promise<{ creatables: Omit<Out<"creatable">["creatables"][number], "provider">[] }>;
+    creatables: (provider: A) => Promise<{ creatables: BaseOffer[] }>;
     /** How an agent stands, as its provider says; `down` when it can't be reached. */
     status(
       agent: string,
@@ -221,7 +222,7 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
     /** What is mounted on the agent changed: give its provider its list. Settles once answered. */
     changed(agent: string): Promise<void>;
     /** A stack's base: what its provider offers to create, as it says. */
-    baseOf(base: StackInput["base"]): Promise<{ creatable: { capability?: { id: string } } }>;
+    baseOf(base: StackInput["base"], choice?: Choice): Promise<{ creatable: BaseOffer }>;
     /** The agent provider of that name on the Hub. */
     baseProviderNamed(name: string): Promise<string>;
   };
@@ -288,7 +289,12 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
     ): Promise<{ problems: TheProblem[] }>;
     /** Keep what a unit says one of its instances is today; one that fails is logged. */
     keep(agent: string, unit: TheUnitRecord, now: NonNullable<Stands["now"]>): Promise<void>;
-    create(input: In<"create">, caller: string): Promise<Out<"create">>;
+    create(
+      input: In<"create">,
+      caller: string,
+      child?: undefined,
+      choice?: Choice,
+    ): Promise<Out<"create">>;
     /** One change to an agent at a time. */
     serial<T>(agent: string, work: () => T | Promise<T>): Promise<T>;
     addUnit(input: In<"addUnit">, caller: string): Promise<Out<"addUnit">>;
@@ -416,13 +422,15 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
    * Those who call management: the person, or another program. An agent comes through its
    * control's tools instead, which call these as it.
    */
-  const personOnly = <H>(name: keyof typeof personHandlers, handlers: H): H => {
+  const personOnly = <H>(name: keyof typeof personHandlers | "creation", handlers: H): H => {
     const held = handlers as Record<string, Handler>;
-    personHandlers[name] = held;
+    if (name !== "creation") personHandlers[name] = held;
     return Object.fromEntries(
       Object.entries(held).map(([method, handler]) => [
         method,
         async (input: unknown, context: { caller: string }) => {
+          if (name === "creation" && context.caller !== PERSON_CALLER)
+            throw new Refused("forbidden", "Only the person can choose an execution provider.");
           if (
             !byControl.has(context) &&
             (records.agents[context.caller] || creating.has(context.caller))
@@ -430,8 +438,13 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
             throw new Refused("forbidden", "An agent reaches this through its control unit.");
           // The person's own change to an agent is kept in the control log, as control's
           // are; control's own calls reach these handlers directly, and are logged there.
-          const asked = input as Record<string, unknown>;
-          const tool = name === "agents" ? changeOf(method, asked) : undefined;
+          const asked = (
+            name === "creation" && method === "create"
+              ? (input as { request: unknown }).request
+              : input
+          ) as Record<string, unknown>;
+          const tool =
+            name === "agents" || name === "creation" ? changeOf(method, asked) : undefined;
           if (!tool) return handler(input, context);
           const about = typeof asked.agent === "string" ? asked.agent : undefined;
           const { caller } = context;
@@ -592,20 +605,32 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     return { units, tools, instanceOfSkill, instanceOfSlot, capabilities };
   };
 
+  const available = async () =>
+    (
+      await fromEach(agentProviders(), async (provider) =>
+        (
+          await agentEnd.creatables(provider)
+        ).creatables.map((one) => ({ ...one, provider: provider.actor })),
+      )
+    ).flat();
+  // Published interfaces show the first definition of each maker/runtime, without the choice.
+  const defaults = async () => {
+    const seen = new Set<string>();
+    return (await available()).flatMap(({ choice: _, ...base }) => {
+      const key = `${base.provider}/${base.id}`;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [base];
+    });
+  };
   const units = async () => {
-    const [bases, offers] = await Promise.all([
-      parts.fromEach(agentEnd.agentProviders(), async (provider) => {
-        const providerName = await hubEnd.nameOf(provider.actor);
-        return (await agentEnd.creatables(provider)).creatables.map((one) => ({
-          ...one,
-          provider: provider.actor,
-          providerName,
-        }));
-      }),
-      catalog(),
-    ]);
+    const [bases, offers] = await Promise.all([defaults(), catalog()]);
+    const actors = await hubEnd.openActors();
     return {
-      bases: bases.flat(),
+      bases: bases.flatMap((base) => {
+        const maker = actors.get(base.provider);
+        return maker ? [{ ...base, providerName: maker.name }] : [];
+      }),
       // What the MCP unit stands for isn't listed apart from it.
       units: offers
         .filter(({ unit, provider }) =>
@@ -673,33 +698,46 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     return {};
   };
 
-  const check = async (input: CheckInput) => {
+  const check = async (input: CheckInput, choice?: Choice) => {
     const problems: (TheProblem & { unit?: number })[] = [];
     if ("stack" in input) {
-      const based = await baseOf(input.stack.base).catch((error) => {
+      const based = await baseOf(input.stack.base, choice).catch((error) => {
         problems.push({ message: messageOf(error).slice(0, MAX_MESSAGE) });
         return undefined;
       });
       const own = based?.creatable.capability?.id;
+      if (
+        choice &&
+        based?.creatable.asks.some(
+          (ask) => !ask.optional && !Object.hasOwn(input.stack.base.answers ?? {}, ask.id),
+        )
+      )
+        problems.push({ message: "A required answer is missing." });
       problems.push(...(await plan(input.stack.units, undefined, own)).problems);
     } else problems.push(...(await placeOnAgent(input)).problems);
     return { problems: problems.slice(0, MAX_PROBLEMS) };
   };
 
+  const creationAnswering = personOnly<CreationHandlers>("creation", {
+    async catalog() {
+      const rows = await available();
+      const actors = await hubEnd.openActors();
+      return {
+        bases: rows.flatMap((row) => {
+          const maker = actors.get(row.provider);
+          const executor = actors.get(row.choice.executor);
+          return maker && executor
+            ? [{ ...row, providerName: maker.name, executorName: executor.name }]
+            : [];
+        }),
+      };
+    },
+    check: ({ choice, stack }) => check({ stack }, choice),
+    create: ({ choice, request }, { caller }) => build.create(request, caller, undefined, choice),
+  });
   const agentsAnswering = personOnly<AgentHandlers>("agents", {
     capabilities: async () => ({ capabilities: await withControl(await offered()) }),
-    creatable: async () => ({
-      creatables: (
-        await fromEach(agentProviders(), async (provider) =>
-          (
-            await agentEnd.creatables(provider)
-          ).creatables.map((one) => ({
-            ...one,
-            provider: provider.actor,
-          })),
-        )
-      ).flat(),
-    }),
+    creatable: async () => ({ creatables: await defaults() }),
     providers: async () => ({
       providers: await Promise.all(
         agentProviders().map(async ({ actor }) => ({
@@ -927,11 +965,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
   const agents2Answering: Agents2Handlers = {
     async create({ name, purpose, avatar }, { caller }) {
       // On the agents' executor: what every agent holds, and nothing mounted.
-      const [base] = (
-        (await handlerOf("creatable")({}, { caller })) as {
-          creatables: { provider: string; id: string }[];
-        }
-      ).creatables;
+      const [base] = await available();
       if (!base) throw new Refused("not_connected", "No agent provider is connected.");
       return build.create(
         {
@@ -941,6 +975,8 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
           ...(avatar ? { avatar } : {}),
         } as never,
         caller,
+        undefined,
+        base.choice,
       );
     },
     remove: ({ agent }) => removeWhole(agent),
@@ -1280,6 +1316,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     agents: agentsAnswering,
     /** `agents@2`'s handlers. */
     agents2: agents2Answering,
+    creation: creationAnswering,
     /** `connections@1`'s handlers, through the gate. */
     connections: connectionsAnswering,
     /** `skills@1`'s handlers, through the gate. */

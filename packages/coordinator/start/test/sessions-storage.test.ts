@@ -67,6 +67,7 @@ function setup(t: test.TestContext, late = false) {
   let next = 0;
   const state = {
     onActorClosed: retired.on,
+    onBindingAdded: () => () => {},
     onBindingsRemoved: removed.on,
     binding,
     resolveCall(actor: string, slot: string) {

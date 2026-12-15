@@ -4,12 +4,18 @@ import type { Hub } from "@agentorg/hub";
 import { agentControl, capabilityProvider, kv, PERSON, placement } from "@agentorg/interfaces";
 import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
+import { allocation } from "./allocation.js";
 import { AgentData } from "./data.js";
-import { createExecutors, type Executors } from "./executors.js";
+import { type Choice, createExecutors, type Executors } from "./executors.js";
+import { type LocalProvider, startLocalProvider } from "./local-provider.js";
 import type { ProgramKit } from "./programs.js";
 import { createSessions } from "./sessions.js";
 
-export async function startPlacement(kit: ProgramKit, hub: Hub) {
+export async function startPlacement(
+  kit: ProgramKit,
+  hub: Hub,
+  options: { managed?: boolean } = {},
+) {
   const { state } = hub;
   const owner = await kit.identity("placement", "AgentOrg", []);
   const id = owner.actorId;
@@ -31,8 +37,9 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
         release: (executor) => sessions.detach(executor),
         lost: (executor) => sessions.lost(executor),
         offersChanged: () => kit.offersChanged(),
+        catalogChanged: kit.catalogChanged,
       });
-      sessions = createSessions(hub, id, data, executors);
+      sessions = createSessions(hub, id, data, executors, options.managed);
       const { records, record, serial, active, place, control, release, store } = sessions;
       const person = (caller: string) => {
         if (caller !== PERSON)
@@ -52,7 +59,7 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
               agent: r.agent,
               executor: r.executor,
               stopped: r.stopped,
-              active: active(r),
+              active: sessions.assigned(r.agent) && active(r),
             })),
           };
         },
@@ -68,51 +75,13 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
         },
       });
       ctx.exports.state.implement({
-        get: (input, { caller }) => store(caller).get(input),
+        get: (input, { caller }) => store(caller, false).get(input),
         set: (input, { caller }) => store(caller).set(input),
         delete: (input, { caller }) => store(caller).delete(input),
-        list: (input, { caller }) => store(caller).list(input),
+        list: (input, { caller }) => store(caller, false).list(input),
       });
       ctx.exports.provider.implement({
-        creatable: () => ({
-          creatables: [
-            ...new Map(
-              executors
-                .connected()
-                .reverse()
-                .map(([, m]) => [m.definition.id, m.definition]),
-            ).values(),
-          ],
-        }),
-        async allocate({ name, creatable, answers }) {
-          const found = executors.connected().find(([, m]) => m.definition.id === creatable);
-          if (!found) throw new Refused("unknown", "No executor offers that agent.");
-          const [executor, { definition }] = found;
-          if (definition.asks.some((ask) => !ask.optional && !Object.hasOwn(answers, ask.id)))
-            throw new Refused("invalid", "A required answer is missing.");
-          const model = executors.modelOf(executor);
-          const agent = state.createActor(PERSON, {
-            name,
-            bindings: [{ slot: "model", provider: model.provider, export: model.export }],
-          }).actorId;
-          const r = {
-            agent,
-            executor,
-            creatable,
-            instructions: definition.instructions,
-            answers,
-            stopped: false,
-          };
-          records.set(agent, r);
-          try {
-            data.save(r);
-            await serial(agent, (x) => place(x, executor));
-            return { agent, chat: "chat" };
-          } catch (error) {
-            state.closeActor(PERSON, agent);
-            throw error;
-          }
-        },
+        ...allocation(hub, data, executors, sessions),
         mounted: ({ agent, mounted }) => serial(agent, (r) => sessions.mounted(r, mounted)),
         status: ({ agent }) => sessions.status(agent),
         start: ({ agent }) => serial(agent, sessions.start),
@@ -166,7 +135,17 @@ export async function startPlacement(kit: ProgramKit, hub: Hub) {
   return {
     id,
     data,
+    startLocalProvider: ((local, start) => {
+      if (!options.managed) throw new Error("Local setup requires managed placement.");
+      return startLocalProvider(hub, id, data, executors, local, start);
+    }) satisfies LocalProvider,
     register: (executor: string) => executors.register(executor),
+    current: (choice: Choice) => executors.current(choice),
+    get authority() {
+      return sessions.authority;
+    },
+    leaseExecutor: (actor: string) => sessions.leaseExecutor(actor),
+    assigned: (agent: string) => sessions.assigned(agent),
     ready: (executor: string) => executors.ready(executor),
   };
 }

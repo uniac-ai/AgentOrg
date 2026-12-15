@@ -123,6 +123,7 @@ async function fixture(t: test.TestContext, hold?: () => Promise<void>) {
       removed.add(fn);
       return () => removed.delete(fn);
     },
+    onBindingAdded: () => () => {},
     onActorClosed: () => () => {},
   };
   const hub = {

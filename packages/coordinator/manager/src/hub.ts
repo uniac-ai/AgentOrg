@@ -44,6 +44,8 @@ const alreadyGone = (error: unknown) => error instanceof Refused && error.code =
 export interface HubEndParts {
   /** Management's own Actor. */
   self: string;
+  /** Its colocated maker checks the current assignment before giving the person Work. */
+  managedProvider?: string | undefined;
   /** Its three Hub slots' calls, as this Hub connection has them. */
   hub: { actors: Actors; grants: Grants; bindings: Bindings };
   records: TheRecords;
@@ -291,6 +293,8 @@ export function createHubEnd(parts: HubEndParts) {
     let changed = false;
     for (const [agent, record] of Object.entries(records.agents))
       for (const held of record.capabilities) {
+        // Managed self-views are refreshed atomically by holdOwns, including on reconnect.
+        if (record.provider === parts.managedProvider && held.from === agent) continue;
         // One with no Actor has nothing to reach.
         const { actor: its, person } = held;
         if (!its || !person) continue;

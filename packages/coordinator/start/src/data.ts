@@ -20,6 +20,14 @@ export type RecordOfAgent = {
 type Json = null | string | number | boolean | Json[] | { [key: string]: Json };
 type Page = { prefix?: string | undefined; after?: string | undefined; limit?: number | undefined };
 
+// A one-time local installation receipt. Neither this row nor its IDs are grants.
+export type LocalSetup = {
+  chatgpt: string | null;
+  executor: string | null;
+  pending: string | null;
+  phase: "preparing" | "complete";
+};
+
 export class AgentData {
   readonly #db: DatabaseSync;
   readonly #current = new Map<string, symbol>();
@@ -68,12 +76,53 @@ export class AgentData {
       .map((row) => row.id as string);
   }
 
-  register(id: string, add: boolean) {
-    this.#db
-      .prepare(
-        add ? "INSERT OR IGNORE INTO executors VALUES (?)" : "DELETE FROM executors WHERE id=?",
-      )
-      .run(id);
+  // Only the all-in-one composition opens the setup journal.
+  localSetup(): LocalSetup | undefined {
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS local_setup (
+      id INTEGER PRIMARY KEY CHECK(id = 1), chatgpt TEXT, executor TEXT, pending TEXT, phase TEXT NOT NULL
+    )`);
+    return this.#db
+      .prepare("SELECT chatgpt, executor, pending, phase FROM local_setup WHERE id=1")
+      .get() as LocalSetup | undefined;
+  }
+
+  stageLocal({ chatgpt, executor, pending, phase }: LocalSetup, before?: LocalSetup) {
+    if (!before) {
+      this.#db
+        .prepare("INSERT INTO local_setup VALUES (1, ?, ?, ?, ?)")
+        .run(chatgpt, executor, pending, phase);
+      return;
+    }
+    const change = this.#db
+      .prepare(`UPDATE local_setup SET chatgpt=?, executor=?, pending=?
+      WHERE id=1 AND phase='preparing' AND chatgpt IS ? AND executor IS ? AND pending IS ?`)
+      .run(chatgpt, executor, pending, before.chatgpt, before.executor, before.pending);
+    if (change.changes !== 1) throw new Error("The local setup changed.");
+  }
+
+  register(id: string, add: boolean, localAccount?: string) {
+    const change = this.#db.prepare(
+      add ? "INSERT OR IGNORE INTO executors VALUES (?)" : "DELETE FROM executors WHERE id=?",
+    );
+    if (localAccount === undefined) {
+      change.run(id);
+      return;
+    }
+    // An interruption cannot leave a registered executor with a reusable setup.
+    // Detach removes only the registration, never this terminal receipt.
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const done = this.#db
+        .prepare(`UPDATE local_setup SET phase='complete'
+        WHERE id=1 AND chatgpt=? AND executor=? AND pending IS NULL AND phase='preparing'`)
+        .run(localAccount, id);
+      if (!add || done.changes !== 1) throw new Error("The local setup changed.");
+      change.run(id);
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   close() {

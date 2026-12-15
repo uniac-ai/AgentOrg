@@ -4,6 +4,7 @@ import {
   agents,
   agents2,
   connections,
+  creation,
   hubActors,
   hubBindings,
   hubGrants,
@@ -18,7 +19,7 @@ import type { z } from "zod";
 import { createActivity } from "./activity.js";
 import { createAgentEnd } from "./agent.js";
 import { createAnswers } from "./answers.js";
-import { createBuild } from "./build.js";
+import { createBuild, type PlacementAuthority } from "./build.js";
 import { createControl } from "./control.js";
 import { createHubEnd } from "./hub.js";
 import { createMounts } from "./mounts.js";
@@ -30,6 +31,7 @@ import { createSkills, readSkillFolder } from "./skills.js";
 const ACTIVITY = "activity.jsonl";
 
 export interface ManagerOptions {
+  authority?: PlacementAuthority | undefined;
   hubUrl: string;
   /** Its own Actor, bound to `hub.actors@1`, `hub.grants@1` and `hub.bindings@1`, which make it a manager. */
   actorId: string;
@@ -41,6 +43,8 @@ export interface ManagerOptions {
   /** Templates of capabilities the app ships, which `agents@2` offers as capabilities. */
   capabilityTemplates?: z.infer<typeof Template2>[];
   log?: Log;
+  /** The live set of agent makers changed. */
+  catalogChanged?: () => void;
   /** How long `agents list` waits, at most, for the creations under way. For tests. */
   listWaitMs?: number;
 }
@@ -89,6 +93,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
   const activity = createActivity(join(dir, ACTIVITY));
 
   let refreshOffers = () => {};
+  let placed: ((agent: string) => void) | undefined;
   let cleanup: Promise<void> | undefined;
   const client = await connect({
     hubUrl: options.hubUrl,
@@ -99,6 +104,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       agents,
       agents2,
       connections,
+      creation,
       skills,
       tools,
       skillTools: tools,
@@ -110,7 +116,14 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         grants: ctx.slots.grants.call,
         bindings: ctx.slots.bindings.call,
       };
-      const hubEnd = createHubEnd({ self: options.actorId, hub, records, save, log });
+      const hubEnd = createHubEnd({
+        self: options.actorId,
+        managedProvider: options.authority?.provider,
+        hub,
+        records,
+        save,
+        log,
+      });
       /** The providers of an interface exposed to this Actor now. */
       const exposed = <T>(iface: Interface) => {
         const { id, hash } = describeInterface(iface);
@@ -179,6 +192,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
 
       const build = createBuild({
         self: options.actorId,
+        authority: options.authority,
         hub: hubEnd,
         records,
         save,
@@ -332,6 +346,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         });
         return refreshingNow;
       };
+      placed = build.assignmentReady;
       const holding = (actor?: string) =>
         void (async () => {
           // What a capability provider offers is read again as it comes or goes, and as
@@ -348,7 +363,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           giveAll(actor);
           giveOwed();
           await Promise.all([
-            build.holdOwns(actor),
+            build.holdOwns(actor, true),
             hubEnd.reachHeld(actor),
             hubEnd.reachControl(actor),
             hubEnd.reachSkills(actor),
@@ -387,7 +402,9 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
       ctx.onExposed(readOffers);
       // And an agent provider exposed to it anew, as at management's start, is given its agents'
       // lists; and any that didn't take a list may take it now.
-      ctx.onExposed(agentEnd.providersChanged);
+      ctx.onExposed(() => {
+        if (agentEnd.providersChanged()) options.catalogChanged?.();
+      });
       const control = createControl({
         self: options.actorId,
         records,
@@ -465,6 +482,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
 
       ctx.exports.agents.implement(answers.agents);
       ctx.exports.agents2.implement(answers.agents2);
+      ctx.exports.creation.implement(answers.creation);
 
       ctx.exports.connections.implement(answers.connections);
 
@@ -472,6 +490,14 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
     },
   });
 
+  const { authority } = options;
+  if (authority) {
+    const made = new Map<string, string>();
+    for (const [agent, record] of Object.entries(records.agents)) {
+      if (record.provider === authority.provider) made.set(agent, record.creatable);
+    }
+    authority.reconcile(options.actorId, made, placed);
+  }
   return {
     refreshOffers,
     async close() {

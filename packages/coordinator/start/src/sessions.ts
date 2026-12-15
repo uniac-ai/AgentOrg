@@ -1,11 +1,13 @@
 // The coordinator owns the agent across assignments. One assignment consists of the
 // executor's control channel, the agent's channel and a fresh storage channel. A loss
 // of authority on any of them must end only the affected sessions.
+import { randomUUID } from "node:crypto";
 import type { Hub } from "@agentorg/hub";
 import { kv, PERSON } from "@agentorg/interfaces";
 import { describeInterface, Refused } from "@agentorg/sdk";
 import type { AgentData, RecordOfAgent } from "./data.js";
-import { absent, type Executors } from "./executors.js";
+import { absent, type Choice, type Executors } from "./executors.js";
+import { managedAgents } from "./managed.js";
 import { assignmentModel } from "./models.js";
 
 const storage = describeInterface(kv);
@@ -22,23 +24,36 @@ async function each(records: RecordOfAgent[], op: (record: RecordOfAgent) => Pro
   await Promise.all(Array.from({ length: Math.min(16, records.length) }, worker));
 }
 
-export function createSessions(hub: Hub, id: string, data: AgentData, executors: Executors) {
+export function createSessions(
+  hub: Hub,
+  id: string,
+  data: AgentData,
+  executors: Executors,
+  managed = false,
+) {
   const { state } = hub;
   const records = new Map(data.agents().map((r) => [r.agent, r]));
   const stores = new Map<
     string,
-    { record: RecordOfAgent; ready: boolean; handle: ReturnType<AgentData["assign"]> }
+    {
+      record: RecordOfAgent;
+      runtime: Runtime;
+      ready: boolean;
+      handle: ReturnType<AgentData["assign"]>;
+    }
   >();
   const queues = new Map<string, Promise<unknown>>();
   // Saved roots are for preflight only. Management confirms grants on each coordinator start.
   const confirmed = new Set<string>();
+  // A setup confirmation is valid only for this agent's uninterrupted first assignment.
+  const initial = new WeakMap<RecordOfAgent, { choice: Choice; assignment: string }>();
   const drains = new Map<string, () => Promise<void>>();
   const failures = new Map<string, string>();
   let closing = false;
 
   function record(agent: string) {
     const value = records.get(agent);
-    if (!value) throw new Refused("unknown", "Unknown agent.");
+    if (!value || !committed(value)) throw new Refused("unknown", "Unknown agent.");
     return value;
   }
   function enqueue<T>(agent: string, op: () => Promise<T>) {
@@ -54,11 +69,16 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     if (closing) return Promise.reject<T>(absent());
     return enqueue(agent, () => op(record(agent)));
   }
+  function cancelNotice(scope: string) {
+    stores.get(scope)?.runtime.waitingForModel?.delete(scope);
+  }
   function revoke(r: RecordOfAgent) {
     const scope = r.scope;
     if (!scope) return;
     // Revocation can itself cause synchronous disconnect notifications.
     delete r.scope;
+    initial.delete(r);
+    cancelNotice(scope);
     stores.delete(scope);
     data.revoke(r.agent);
     hub.revoke(r.agent);
@@ -87,6 +107,10 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     if (state.actor(r.agent).state === "closed") retire(r.agent);
     else fence(r);
   }
+  const access = managed
+    ? managedAgents(hub, id, executors, records, active, restore, interrupt)
+    : undefined;
+  const committed = (r: RecordOfAgent) => !access || access.committed(r);
 
   // Capture the runtime and scope at loss. A retry already in the queue must run
   // this same drain first. A later queued copy cannot touch its successor.
@@ -178,6 +202,11 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
   const stopRemoved = state.onBindingsRemoved((bindings) => {
     const affected: RecordOfAgent[] = [];
     for (const b of bindings) {
+      if (b.slot === "model") {
+        const r = records.get(b.consumer);
+        if (r) initial.delete(r);
+        if (r?.scope) cancelNotice(r.scope);
+      }
       if (b.slot !== "state" || b.provider !== id || b.export !== "state" || b.exposed) continue;
       const session = current(b.consumer);
       // Withdrawal ends even a planned drain's access, including an immediate regrant.
@@ -243,13 +272,14 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     }
     return result;
   }
-  async function place(r: RecordOfAgent, executor: string) {
-    if (closing) throw absent();
+  async function place(r: RecordOfAgent, executor: string, admission?: () => void) {
+    if (closing || !committed(r)) throw absent();
     if (r.executor === executor && active(r)) return;
     const { agent, executor: source } = r;
     const { runtime, model } = executors.destination(r, executor);
     const route = assignmentModel(hub, agent, source, model);
     const check = () => {
+      admission?.();
       if (
         closing ||
         records.get(agent) !== r ||
@@ -269,6 +299,40 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     }
   }
 
+  function admit(r: RecordOfAgent, choice: Choice) {
+    const { agent } = r;
+    const assignment = randomUUID();
+    initial.set(r, { choice, assignment });
+    const check = () => {
+      if (
+        closing ||
+        records.get(agent) !== r ||
+        initial.get(r)?.assignment !== assignment ||
+        !executors.current(choice)
+      )
+        throw absent();
+      access?.check(r);
+    };
+    return enqueue(agent, async () => {
+      try {
+        check();
+        if (access) {
+          // Preparation opens only the two setup channels. The agent's model
+          // slot stays empty and the first mounted tree is withheld until save.
+          const { runtime } = executors.destination(r, choice.executor);
+          await assign(r, choice.executor, runtime, check);
+        } else await place(r, choice.executor, check);
+        check();
+        if (!active(r)) throw absent();
+        return assignment;
+      } catch (error) {
+        // Close before a queued restore can revive a failed provisional agent.
+        if (records.get(agent) === r) state.closeActor(PERSON, agent);
+        throw error;
+      }
+    });
+  }
+
   async function assign(r: RecordOfAgent, executor: string, runtime: Runtime, check: () => void) {
     const { agent } = r;
     const scope = state.createActor(PERSON, {
@@ -281,7 +345,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
       data.save({ ...r, executor });
       r.executor = executor;
       failures.delete(agent);
-      const session = { record: r, ready: false, handle: data.assign(agent) };
+      const session = { record: r, runtime, ready: false, handle: data.assign(agent) };
       stores.set(scope, session);
       check();
       if (authorized(scope) !== session) throw absent();
@@ -304,11 +368,21 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     } catch (error) {
       return discard(r, scope, error, sent ? runtime : undefined);
     }
+    if (!access?.committed(r)) return;
+    if (runtime.choice) return access.placed(r);
+    // A same-executor restore can finish before its model connects. Defer just
+    // this scope's placement notice until the original route becomes eligible.
+    const model = state.resolveCall(executor, "model")?.binding.provider;
+    if (!model || hub.connected(model)) return;
+    runtime.waitingForModel ??= new Map();
+    runtime.waitingForModel.set(scope, () => {
+      if (!closing && current(scope)?.runtime === runtime && active(r)) access.placed(r);
+    });
   }
 
   async function forExecutor(executor: string, op: (r: RecordOfAgent) => Promise<void>) {
     // Recheck after earlier operations, including moves and retirement, have settled.
-    const jobs = [...records.values()].filter((r) => r.executor === executor);
+    const jobs = [...records.values()].filter((r) => r.executor === executor && committed(r));
     await each(jobs, ({ agent }) =>
       serial(agent, async (r) => {
         if (r.executor === executor) await op(r);
@@ -316,17 +390,84 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     );
   }
 
+  function restore(executor: string) {
+    const runtime = executors.get(executor);
+    return forExecutor(executor, async (r) => {
+      if (!runtime || runtime !== executors.get(executor)) return;
+      try {
+        await place(r, executor);
+      } catch (error) {
+        if (records.has(r.agent) && runtime === executors.get(executor))
+          failures.set(
+            r.agent,
+            error instanceof Refused && error.code === "unavailable"
+              ? error.message.slice(0, 2000)
+              : "The executor could not restore this agent.",
+          );
+      }
+    });
+  }
+
   return {
     records,
+    authority: access?.authority,
+    claim(provision: string | undefined, caller: string | undefined, choice: Choice) {
+      if (!access && provision !== undefined) throw absent();
+      return access?.claim(provision, caller, choice);
+    },
+    assigned(agent: string) {
+      const r = records.get(agent);
+      return !!r && committed(r);
+    },
+    // Called during both agent and store hello, before assign can reply.
+    leaseExecutor(actor: string) {
+      const r = records.get(actor) ?? current(actor)?.record;
+      if (!r?.scope || closing || drains.has(r.agent)) return;
+      const session = authorized(r.scope);
+      if (
+        !session ||
+        session.record !== r ||
+        executors.get(r.executor) !== session.runtime ||
+        !hub.connected(r.executor) ||
+        !session.runtime.pair.current()
+      )
+        return;
+      if (!committed(r)) {
+        try {
+          access?.check(r);
+        } catch {
+          return;
+        }
+      }
+      return r.executor;
+    },
     record,
     serial,
     release,
     place,
+    admit,
+    confirm(agent: string, choice: Choice, assignment: string, caller?: string) {
+      const r = records.get(agent);
+      if (!r) throw absent();
+      const first = initial.get(r);
+      if (
+        !first ||
+        first.assignment !== assignment ||
+        first.choice.revision !== choice.revision ||
+        r.executor !== choice.executor ||
+        !executors.current(choice) ||
+        !active(r)
+      )
+        throw absent();
+      access?.confirm(r, assignment, caller);
+      initial.delete(r);
+    },
     active,
     control,
-    store(caller: string) {
+    store(caller: string, write = true) {
       const store = authorized(caller);
-      if (!store) throw new Refused("forbidden", "The assignment has ended.");
+      if (!store || (write && !committed(store.record)))
+        throw new Refused("forbidden", "The assignment has ended.");
       return store.handle;
     },
     async start(r: RecordOfAgent) {
@@ -368,23 +509,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
         };
       return control(r, (m) => m.run.status({ agent }));
     },
-    restore(executor: string) {
-      const runtime = executors.get(executor);
-      return forExecutor(executor, async (r) => {
-        if (!runtime || runtime !== executors.get(executor)) return;
-        try {
-          await place(r, executor);
-        } catch (error) {
-          if (records.has(r.agent) && runtime === executors.get(executor))
-            failures.set(
-              r.agent,
-              error instanceof Refused && error.code === "unavailable"
-                ? error.message.slice(0, 2000)
-                : "The executor could not restore this agent.",
-            );
-        }
-      });
-    },
+    restore,
     detach: (executor: string) => forExecutor(executor, release),
     lost(executor: string) {
       const affected = [...records.values()].filter((r) => r.executor === executor);
@@ -393,6 +518,7 @@ export function createSessions(hub: Hub, id: string, data: AgentData, executors:
     },
     async close() {
       closing = true;
+      access?.close();
       await Promise.allSettled([...queues.values()]);
       await each([...records.values()], release);
       // Retirements during shutdown can leave a drain without a live record.

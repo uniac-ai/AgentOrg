@@ -5,14 +5,11 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  type agentControl,
   type CapabilityPlugin,
   type ConnectionOrigin,
-  type Creatable,
   type FactRow,
   type FieldValues,
   type Made,
-  type OwnCapability,
   type Problem,
   SkillName,
   SlotName,
@@ -22,7 +19,7 @@ import {
 } from "@agentorg/interfaces";
 import { type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
-import type { AgentEnd } from "./agent.js";
+import type { AgentEnd, Choice } from "./agent.js";
 import {
   agentsUnit,
   SKILL as CONTROL_SKILL,
@@ -54,6 +51,7 @@ import {
   type AgentCalls,
   type AgentRecord,
   CONNECTION_UNIT,
+  CONTROL_ROOT,
   type CreateInput,
   known,
   MAX_MESSAGE,
@@ -68,6 +66,7 @@ import {
   type StackInput,
   type UnitRecord,
 } from "./records.js";
+import { createSelfWork, type WorkAuthority } from "./self-work.js";
 import type { SkillFiles, Skills } from "./skills.js";
 
 type Rows = Record<string, z.infer<typeof FactRow>[]>;
@@ -100,12 +99,10 @@ type Origin = z.infer<typeof ConnectionOrigin>;
 type TheUnit = z.infer<typeof Unit>;
 type TheProblem = z.infer<typeof Problem>;
 type Values = z.infer<typeof FieldValues>;
-type Agents = Slot<typeof agentControl>["call"];
 type Units = Slot<typeof unitProvider>["call"];
 type Applied = Awaited<ReturnType<Units["apply"]>>;
 type AddInput = Parameters<AgentCalls["addUnit"]>[0];
 type FilledUnit = StackInput["units"][number];
-type Provided<T> = { actor: string; call: T };
 
 const skillInstance = (name: string) => `skill:${name}`;
 const slotInstance = (slot: string) => `slot:${slot}`;
@@ -160,8 +157,26 @@ interface Work {
   origins: Record<string, Origin>;
 }
 
+/** Private to management and its colocated maker. Only the durable save admits an agent. */
+export interface PlacementAuthority extends WorkAuthority {
+  reconcile(
+    manager: string,
+    agents: ReadonlyMap<string, string>,
+    placed?: (agent: string) => void,
+  ): void;
+  begin(
+    caller: string,
+    choice: Choice,
+  ): {
+    provision: string;
+    commit(agent: string, assignment: string, save: () => void): void;
+    cancel(): void;
+  };
+}
+
 export interface BuildParts {
   self: string;
+  authority?: PlacementAuthority | undefined;
   hub: HubEnd;
   /** The agent end: the agent providers, and each agent's provider given its list. */
   agentEnd: AgentEnd;
@@ -587,10 +602,12 @@ export function createBuild(parts: BuildParts) {
       access: String(computer?.values.access ?? "none"),
       browser: computer?.values.browser === true || computer?.values.ownBrowser === "yours",
     };
-    for (const [position, one] of placed.entries())
-      if (isAgentsUnit(one.offer))
-        problems.push(...reachProblems(one.values, own).map((p) => ({ ...p, unit: position })));
-    return { placed, problems };
+    for (const [position, one] of placed.entries()) {
+      if (!isAgentsUnit(one.offer)) continue;
+      taken.plugins.add(CONTROL_ROOT);
+      problems.push(...reachProblems(one.values, own).map((p) => ({ ...p, unit: position })));
+    }
+    return { placed, problems, plugins: [...taken.plugins] };
   };
 
   const placeOnAgent = async (input: AddInput) => {
@@ -635,36 +652,15 @@ export function createBuild(parts: BuildParts) {
         .catch((failed) => log.error(`Undoing a creation: ${messageOf(failed)}`));
   };
 
-  /**
-   * Have the agent hold what its creatable gives it of itself: the person is connected to the
-   * agent's own `capability` and `tools`, as to a unit's capability's Actor and connections.
-   */
-  const holdOwn = async (
-    record: TheAgent,
-    agent: string,
-    own: z.infer<typeof OwnCapability>,
-    undo?: Work["undo"],
-  ) => {
-    const reach = async (exported: string) => {
-      const slot = await hub.reachPerson(agent, exported);
-      undo?.push(() => hub.unreachPerson(slot, agent));
-      return slot;
-    };
-    const capability = await reach(CAPABILITY_EXPORT);
-    const operations: Record<string, string> = {};
-    for (const slot of new Set(own.views.flatMap((view) => (view.slot ? [view.slot] : []))))
-      operations[slot] = await reach(TOOLS_EXPORT);
-    record.capabilities.push({
-      id: own.id,
-      title: own.title,
-      from: agent,
-      actor: agent,
-      slots: [],
-      surfaces: [],
-      views: own.views,
-      person: { capability, operations },
-    });
-  };
+  const { holdOwn, holdOwns, givesWork, assignmentReady } = createSelfWork({
+    placement: parts.authority,
+    agents: records.agents,
+    agentProviders: agentEnd.agentProviders,
+    hub,
+    serial,
+    save,
+    log,
+  });
   /**
    * Have each agent that manages its own reach the agents it may talk to: those it made, and with
    * "all", every other. It talks to each from itself, through that agent's `chat` exposed to it
@@ -817,47 +813,6 @@ export function createBuild(parts: BuildParts) {
       } catch (error) {
         log.warn(`A skill couldn't be brought up to date: ${messageOf(error)}`, { skill: name });
       }
-    }
-  };
-  /** Whether an agent holds Work of its own with an operation to call. */
-  const givesWork = (agent: string) =>
-    records.agents[agent]?.capabilities.some(
-      (one) => one.from === agent && Object.keys(one.person?.operations ?? {}).length > 0,
-    ) === true;
-  /**
-   * Have each agent hold what its creatable gives it of itself where it doesn't yet, as an agent
-   * made before its creatable gave one: once the agent is there to be reached. `agent` limits it
-   * to that one. Each provider is asked once.
-   */
-  const holdOwns = async (agent?: string) => {
-    const asked = new Map<string, Promise<z.infer<typeof Creatable>[]>>();
-    const creatablesOf = (provider: Provided<Agents>) => {
-      let creatables = asked.get(provider.actor);
-      if (!creatables) {
-        creatables = provider.call.creatable({}).then((one) => one.creatables);
-        asked.set(provider.actor, creatables);
-      }
-      return creatables;
-    };
-    for (const id of Object.keys(records.agents)) {
-      if (agent !== undefined && id !== agent) continue;
-      await serial(id, async () => {
-        const record = records.agents[id];
-        if (!record || record.capabilities.some((one) => one.from === id)) return;
-        const provider = agentEnd.agentProviders().find((one) => one.actor === record.provider);
-        if (!provider) return;
-        try {
-          const own = (await creatablesOf(provider)).find(
-            (one) => one.id === record.creatable,
-          )?.capability;
-          if (!own || record.capabilities.some((one) => one.id === own.id)) return;
-          await holdOwn(record, id, own);
-          save();
-        } catch (error) {
-          // Not there to be reached now: it is held when it comes back.
-          log.warn(`Holding what an agent gives itself: ${messageOf(error)}`);
-        }
-      });
     }
   };
 
@@ -1117,9 +1072,11 @@ export function createBuild(parts: BuildParts) {
 
   const keepOrigins = (work: Work) => {
     Object.assign(records.connections, work.origins);
-    work.undo.push(() => {
+    const forget = () => {
       for (const connection of Object.keys(work.origins)) delete records.connections[connection];
-    });
+    };
+    work.undo.push(forget);
+    return forget;
   };
 
   /** What a stack is, whichever way the caller said it. */
@@ -1511,6 +1468,7 @@ export function createBuild(parts: BuildParts) {
     /** Control's arguments: the JSON Schema of its AgentOrg control unit's form. */
     controlSchema: async () => schemaOf(await controlForm()),
     holdOwns,
+    assignmentReady,
     reachAgents,
     refreshSkills,
     catalog,
@@ -1524,7 +1482,7 @@ export function createBuild(parts: BuildParts) {
      * All or none: what this made is undone, last first, if a step fails. While it is under way,
      * `created` waits for it.
      */
-    async create(input: CreateInput, caller: string, child?: Child) {
+    async create(input: CreateInput, caller: string, child?: Child, choice?: Choice) {
       let ended = () => {};
       const ending = new Promise<void>((resolve) => {
         ended = resolve;
@@ -1532,8 +1490,8 @@ export function createBuild(parts: BuildParts) {
       underWay.add(ending);
       try {
         const stack = await stackOf(input);
-        const { provider, creatable } = await baseOf(stack.base);
-        const { placed, problems } = await plan(
+        const { provider, creatable } = await baseOf(stack.base, choice);
+        const { placed, problems, plugins } = await plan(
           stack.units,
           child?.reach,
           creatable.capability?.id,
@@ -1541,14 +1499,23 @@ export function createBuild(parts: BuildParts) {
         if (problems.length) throw refusal(problems);
 
         const undo: Work["undo"] = [];
+        const pending =
+          parts.authority?.provider === provider.actor
+            ? parts.authority.begin(caller, creatable.choice)
+            : undefined;
+        let committed = false;
         try {
           const made = await provider.call.allocate({
+            ...(pending && { provision: pending.provision }),
             creatable: creatable.id,
+            choice: creatable.choice,
+            plugins,
             name: input.name,
             answers: stack.base.answers ?? {},
           });
           const { agent } = made;
-          undo.push(() => hub.closing(agent, () => agentEnd.removeAgent(agent, provider.actor)));
+          if (!pending)
+            undo.push(() => hub.closing(agent, () => agentEnd.removeAgent(agent, provider.actor)));
           const record: TheAgent = {
             provider: provider.actor,
             creatable: creatable.id,
@@ -1567,8 +1534,8 @@ export function createBuild(parts: BuildParts) {
           creating.set(agent, record);
           undo.push(() => creating.delete(agent));
           await hub.reachSkillsOf(agent, true);
-          // Its provider holds what is mounted on it from its first word: the record being made.
-          await provider.call.mounted({ agent, mounted: agentEnd.listOf(agent) });
+          // A managed assignment cannot take its first tree until its record is durable.
+          if (!pending) await provider.call.mounted({ agent, mounted: agentEnd.listOf(agent) });
 
           const work: Work = { agent, name: input.name, caller, record, undo, origins: {} };
           const applied = new Map<number | string, TheUnitRecord>();
@@ -1583,13 +1550,37 @@ export function createBuild(parts: BuildParts) {
             for (const name of child.skills)
               if (library.has(name) && !record.skills.includes(name)) record.skills.push(name);
           }
-          await hub.expose({ provider: agent, export: made.chat, to: "person" });
-          if (creatable.capability) await holdOwn(record, agent, creatable.capability, undo);
+          if (!pending) await hub.expose({ provider: agent, export: made.chat, to: "person" });
+          if (!pending && creatable.capability)
+            record.capabilities.push(await holdOwn(agent, creatable.capability, undo));
+          await provider.call.confirm({
+            agent,
+            choice: creatable.choice,
+            assignment: made.assignment,
+          });
           records.agents[agent] = record;
           undo.push(() => delete records.agents[agent]);
-          keepOrigins(work);
-          save();
+          const forget = keepOrigins(work);
+          if (pending) {
+            let persisted = false;
+            try {
+              pending.commit(agent, made.assignment, () => {
+                save();
+                persisted = true;
+              });
+              committed = true;
+            } catch (error) {
+              // Remove our changes before another create can save the shared records.
+              delete records.agents[agent];
+              forget();
+              if (persisted) save();
+              throw error;
+            }
+          } else save();
           creating.delete(agent);
+          // Work exposes the agent's own capability and tools to the person.
+          // Use the same serialized, retryable pass as on reconnect, after commit.
+          if (pending && creatable.capability) await holdOwns(agent);
           // And what its units gave it, before this returns.
           await agentEnd.give(agent);
           // Its maker reaches it before this returns, as does it every other agent if it is at
@@ -1601,6 +1592,8 @@ export function createBuild(parts: BuildParts) {
           void reachAgents((reached, holder) => reached === agent && !now(reached, holder));
           return { agent };
         } catch (error) {
+          if (committed) throw error;
+          pending?.cancel();
           await unwind(undo);
           throw error;
         }

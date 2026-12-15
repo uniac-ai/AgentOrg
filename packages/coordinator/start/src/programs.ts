@@ -4,6 +4,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PersonCalls } from "@agentorg/gateway";
+import type { BindingRecord } from "@agentorg/hub";
 import { type ManagerOptions, startManager } from "@agentorg/manager";
 import { startMcpProvider } from "@agentorg/mcp";
 import type { Log } from "@agentorg/sdk";
@@ -15,7 +16,6 @@ interface Identity {
   credential: string;
 }
 type Actor = { actorId: string; state: string };
-type Binding = { consumer: string; slot: string };
 
 /** What every program's start uses, on the person's side, for one start of the programs. */
 export type ProgramKit = ReturnType<typeof programKit>;
@@ -27,7 +27,13 @@ export type ProgramKit = ReturnType<typeof programKit>;
  */
 export function programKit(
   person: PersonCalls,
-  given: { hubUrl: string; root: string; log: (message: string) => void },
+  given: {
+    hubUrl: string;
+    root: string;
+    log: (message: string) => void;
+    catalogChanged?: () => void;
+    provideManagement?: (actorId: string) => void;
+  },
 ) {
   const { hubUrl, root, log } = given;
   const call = <T>(slot: string, method: string, input: unknown = {}) =>
@@ -68,12 +74,15 @@ export function programKit(
     if (missing) first.add(made.actorId);
     return made;
   };
-  /** Bind the person's `slot` to `export` of `provider`, unless it is bound already. */
-  const personSlot = async (slot: string, provider: string, exported: string) => {
-    const { bindings } = await call<{ bindings: Binding[] }>("bindings", "list", {
+  const personBindings = async () => {
+    const { bindings } = await call<{ bindings: BindingRecord[] }>("bindings", "list", {
       actor: "person",
     });
-    if (bindings.some((binding) => binding.consumer === "person" && binding.slot === slot)) return;
+    return bindings.filter((binding) => binding.consumer === "person");
+  };
+  /** Bind the person's `slot` to `export` of `provider`, unless it is bound already. */
+  const personSlot = async (slot: string, provider: string, exported: string) => {
+    if ((await personBindings()).some((binding) => binding.slot === slot)) return;
     await call("grants", "bind", { consumer: "person", slot, provider, export: exported });
   };
   const closers: (() => Promise<void>)[] = [];
@@ -89,6 +98,9 @@ export function programKit(
   };
   return {
     offersChanged: () => {},
+    catalogChanged: given.catalogChanged,
+    provideManagement: given.provideManagement,
+    personBindings,
     hubUrl,
     call,
     programLog,
@@ -126,6 +138,7 @@ export function startManagement(
   kit: ProgramKit,
   options: {
     providers: { agents?: string; mcp?: string };
+    authority?: ManagerOptions["authority"];
     registerComputer?: (management: string) => void;
     templates: NonNullable<ManagerOptions["templates"]>;
     capabilityTemplates: NonNullable<ManagerOptions["capabilityTemplates"]>;
@@ -160,6 +173,7 @@ export function startManagement(
     if (mcp) await exposeCapabilities(mcp);
     // Management outlasts the providers at the end.
     const running = await startManager({
+      authority: options.authority,
       hubUrl,
       actorId,
       credential,
@@ -167,6 +181,7 @@ export function startManagement(
       log: programLog,
       templates,
       capabilityTemplates,
+      catalogChanged: kit.catalogChanged,
       ...(options.listWaitMs === undefined ? {} : { listWaitMs: options.listWaitMs }),
     });
     // Placement aggregates several executors behind one capability provider. Re-read
@@ -175,6 +190,7 @@ export function startManagement(
     closers.push(() => running.close());
     for (const [slot, exported] of [
       ["agents", "agents"],
+      ["creation", "creation"],
       ["connections", "connections"],
       ["skills", "skills"],
     ] as const)
@@ -186,6 +202,21 @@ export function startManagement(
       to: "person",
       as: "agents2",
     });
+    const bindings = await kit.personBindings();
+    for (const slot of ["agents", "creation"]) {
+      const route = bindings.find((binding) => binding.slot === slot);
+      if (
+        !route ||
+        route.provider !== actorId ||
+        route.export !== slot ||
+        route.interface !== `${slot}@1` ||
+        route.exposed ||
+        route.mismatched
+      )
+        throw new Error("The person's management route conflicts with an existing grant.");
+    }
+    kit.provideManagement?.(actorId);
+    kit.catalogChanged?.();
     return actorId;
   });
 }
