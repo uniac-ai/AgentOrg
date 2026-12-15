@@ -57,6 +57,9 @@ export const Creatable = z.object({
   capability: OwnCapability.optional(),
 });
 
+/** One live offer. A new revision requires a fresh choice even on the same executor. */
+export const ExecutionChoice = z.strictObject({ executor: Id, revision: Id });
+
 const OnAgent = z.object({ agent: Id });
 
 /**
@@ -130,7 +133,7 @@ export const agentControl = defineInterface({
   methods: {
     creatable: method({
       input: z.object({}),
-      output: z.object({ creatables: z.array(Creatable) }),
+      output: z.object({ creatables: z.array(Creatable.extend({ choice: ExecutionChoice })) }),
     }),
     /**
      * Make and start an agent of a creatable, named `name`. `chat` is its export typed `chat@1`.
@@ -138,12 +141,19 @@ export const agentControl = defineInterface({
      * creatable it doesn't offer, and `invalid` when an ask with no `optional` has no answer.
      */
     allocate: method({
-      input: z.object({
+      input: z.strictObject({
         creatable: CreatableId,
         name: Title,
         answers: Answers,
+        choice: ExecutionChoice.optional(),
+        plugins: z.array(CapabilityId).max(64).optional(),
       }),
-      output: z.object({ agent: Id, chat: Name }),
+      output: z.object({ agent: Id, chat: Name, assignment: Id }),
+    }),
+    /** Before saving, check that the chosen offer still runs this exact assignment. */
+    confirm: method({
+      input: z.strictObject({ agent: Id, choice: ExecutionChoice, assignment: Id }),
+      output: z.object({}),
     }),
     /**
      * What is mounted on an agent now: every root, in order, as the agent is to hold it. Each is

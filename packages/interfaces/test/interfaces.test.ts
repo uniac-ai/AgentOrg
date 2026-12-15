@@ -15,6 +15,7 @@ import {
   capabilityProvider,
   chat,
   connections,
+  creation,
   FactRow,
   Field,
   hubActors,
@@ -26,17 +27,18 @@ import {
   llmSession,
   MESSAGE_TEXT_MAX,
   placement,
+  providerLogin,
   skills,
   tools,
   unitProvider,
 } from "../src/index.ts";
 
-const standard = [kv, chat, llmSession, accountLogin];
+const standard = [kv, chat, llmSession, accountLogin, providerLogin];
 
 test("each standard interface is named, versioned and describable", () => {
   assert.deepEqual(
     standard.map((i) => describeInterface(i).id),
-    ["kv@1", "chat@1", "llm.session@1", "account.login@1"],
+    ["kv@1", "chat@1", "llm.session@1", "account.login@1", "provider.login@1"],
   );
   for (const i of standard) assert.match(describeInterface(i).hash, /^sha256-[0-9a-f]{64}$/);
 });
@@ -69,6 +71,7 @@ const management = [
   agentExecution,
   placement,
   agents,
+  creation,
   connections,
   skills,
   unitProvider,
@@ -85,6 +88,7 @@ test("the agent management interfaces are named, versioned and compile strictly"
       "agent.execution@1",
       "agent.placement@1",
       "agents@1",
+      "creation@1",
       "connections@1",
       "skills@1",
       "unit.provider@1",
@@ -152,6 +156,7 @@ test("a connection's status can't carry extra fields, and a base holds only what
     description: "",
     instructions: "",
     asks: [{ id: "folder", title: "Folder" }],
+    choice: { executor: "east", revision: "r1" },
   };
   assert.ok(creatables({ creatables: [creatable] }));
   assert.equal(creatables({ creatables: [{ ...creatable, mcp: [] }] }), false);

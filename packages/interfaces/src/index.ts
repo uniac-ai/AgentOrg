@@ -18,6 +18,7 @@ export {
 } from "./exposure/chat.js";
 export { Item, llmSession, OutputItem, Tool } from "./exposure/llm-session.js";
 export { PICTURE_MAX, PICTURES_MAX, Picture, Pictures } from "./exposure/picture.js";
+export { ProviderLoginState, providerLogin } from "./exposure/provider-login.js";
 export { ToolEntry, tools } from "./exposure/tools.js";
 export {
   Activity,
@@ -54,6 +55,7 @@ export {
 } from "./joining/hub.js";
 export { agents2, ListedTemplate2, MountedCapability2, Template2 } from "./management/agents-2.js";
 export { ConnectionKind, ConnectionParams } from "./management/connection.js";
+export { creation } from "./management/creation.js";
 export {
   AgentCapability,
   Avatar,
@@ -94,6 +96,7 @@ export {
   agentExecution,
   Creatable,
   CreatableId,
+  ExecutionChoice,
   HELD_MAX,
   HeldCapability,
   OwnCapability,

@@ -6,7 +6,7 @@
 //   `--prefer-offline` takes zod's tarball from npm's cache, which `npm ci` fills, and asks the
 //   registry only for zod's metadata, which `npm ci` doesn't cache: with `--offline`, npm would
 //   stop there.
-// Each install must resolve the four entry points to one sdk and make the 20 committed hashes, and
+// Each install must resolve the four entry points to one sdk and make the 22 committed hashes, and
 // a strict TypeScript consumer must type-check against the npm install. Run after
 // `npm run build`: `node --test scripts/sdk/pack.test.mjs`.
 import assert from "node:assert/strict";
@@ -144,12 +144,12 @@ test("it holds core's three packages, without the person's command line", () => 
 });
 
 for (const name of INSTALLS) {
-  test(`every contract it exports hashes to the committed hash, all 20 (${name})`, async () => {
+  test(`every contract it exports hashes to the committed hash, all 22 (${name})`, async () => {
     const { load } = installs[name];
     const committed = readJson(
       join(root, "packages", "interfaces", "test", "interface-hashes.json"),
     );
-    assert.equal(Object.keys(committed).length, 20);
+    assert.equal(Object.keys(committed).length, 22);
     const { describeInterface } = await load("@agentorg/sdk");
     const contracts = await load("@agentorg/sdk/interfaces");
     const isObject = (value) =>
@@ -217,7 +217,7 @@ test("its zod is its own dependency, exactly the version the workspace installs"
  */
 const CONSUMER = `import { defineActor, describeInterface, Refused, type Slot } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
-import { agentControl, agentExecution, kv, placement } from "@agentorg/sdk/interfaces";
+import { agentControl, agentExecution, creation, kv, placement, providerLogin } from "@agentorg/sdk/interfaces";
 import { createTestContext } from "@agentorg/sdk/testing";
 // @ts-expect-error: the wire is the package's own, not one of its entry points.
 import type {} from "@agentorg/sdk/wire";
@@ -249,14 +249,38 @@ export async function provide(hubUrl: string, actorId: string, credential: strin
   });
 }
 
-export async function allocateAndMove(
-  control: Slot<typeof agentControl>,
-  owner: Slot<typeof placement>,
-  executor: string,
-) {
-  const { agent } = await control.call.allocate({
-    creatable: "assistant", name: "First", answers: {},
+export async function createOn(owner: Slot<typeof creation>, executor: string) {
+  const { bases } = await owner.call.catalog({});
+  const offer = bases.find((b) => b.choice.executor === executor && b.id === "assistant");
+  if (!offer) return;
+  const { choice, provider, id: creatable } = offer;
+  const stack = { base: { provider, creatable }, units: [] };
+  const { problems } = await owner.call.check({ choice, stack });
+  if (problems.length) return;
+  const request = { stack, name: "First" };
+  // @ts-expect-error: an explicit choice requires the revision of that offer.
+  await owner.call.create({ choice: { executor }, request });
+  return owner.call.create({ choice, request });
+}
+
+export async function allocateAndConfirm(control: Slot<typeof agentControl>) {
+  const [offer] = (await control.call.creatable({})).creatables;
+  if (!offer) return;
+  const { choice, id: creatable } = offer;
+  const { agent, assignment } = await control.call.allocate({
+    choice, creatable, plugins: ["memory"], name: "First", answers: {},
   });
+  return control.call.confirm({ agent, choice, assignment });
+}
+
+export async function planStatus(plan: Slot<typeof providerLogin>) {
+  const status = await plan.call.status({});
+  // @ts-expect-error: the provider keeps account details private.
+  const account = status.account;
+  return status.state;
+}
+
+export async function moveExisting(owner: Slot<typeof placement>, agent: string, executor: string) {
   await owner.call.move({ agent, executor });
   return (await owner.call.list({})).assignments.find((a) => a.agent === agent);
 }
