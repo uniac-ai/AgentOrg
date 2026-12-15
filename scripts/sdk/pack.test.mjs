@@ -267,9 +267,10 @@ export async function allocateAndConfirm(control: Slot<typeof agentControl>) {
   const [offer] = (await control.call.creatable({})).creatables;
   if (!offer) return;
   const { choice, id: creatable } = offer;
-  const { agent, assignment } = await control.call.allocate({
-    choice, creatable, plugins: ["memory"], name: "First", answers: {},
-  });
+  const input = { choice, creatable, plugins: ["memory"], name: "First", answers: {} };
+  // @ts-expect-error: only known allocation fields are accepted.
+  await control.call.allocate({ ...input, extra: true });
+  const { agent, assignment } = await control.call.allocate({ ...input, provision: "setup" });
   return control.call.confirm({ agent, choice, assignment });
 }
 

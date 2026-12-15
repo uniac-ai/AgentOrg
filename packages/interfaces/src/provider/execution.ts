@@ -147,6 +147,8 @@ export const agentControl = defineInterface({
         answers: Answers,
         choice: ExecutionChoice.optional(),
         plugins: z.array(CapabilityId).max(64).optional(),
+        /** Identifies provisional creation before dispatch, even if the reply is lost. */
+        provision: Id.optional(),
       }),
       output: z.object({ agent: Id, chat: Name, assignment: Id }),
     }),

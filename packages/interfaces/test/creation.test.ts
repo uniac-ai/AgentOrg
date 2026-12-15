@@ -26,6 +26,18 @@ test("confirmation requires the original assignment and revision", () => {
   assert.equal(confirm.input.safeParse(invalid).success, false);
 });
 
+test("only allocation accepts an optional provision for interrupted creation", () => {
+  const { allocate, confirm } = api.agentControl.methods;
+  const input = { creatable: "assistant", name: "Helper", answers: {}, provision: "setup" };
+  assert.deepEqual(allocate.input.parse(input), input);
+  for (const provision of ["", "x".repeat(129), 1]) {
+    assert.equal(allocate.input.safeParse({ ...input, provision }).success, false);
+  }
+  assert.equal(allocate.input.safeParse({ ...input, extra: true }).success, false);
+  const receipt = { agent: "one", choice, assignment: "first" };
+  assert.equal(confirm.input.safeParse({ ...receipt, provision: input.provision }).success, false);
+});
+
 test("the catalog preserves distinct offers for the same runtime on two executors", () => {
   const definition = {
     id: "assistant",

@@ -1,6 +1,6 @@
 {
   "account.login@1": "sha256-725bc98c9c4abf3b28fda62e6986e4c662a691fe771e9d199feb53b24daad94f",
-  "agent.control@1": "sha256-4cef6a8c8616827b08112fc102c4475ff7f1be1d63aa23daa6384ae29b17f7ae",
+  "agent.control@1": "sha256-893bbfa433d536cf7b2fe80eeca930c6c9ec83d7039e3d02a6d85a848e3c3f8d",
   "agent.execution@1": "sha256-f9cf57ed503ef88bcdd249f6af0b3dac140e37cf0024ab46a956480f9dfe264c",
   "agent.placement@1": "sha256-afb00dadb7e618b421a21bab84a45de28892b7513a972d491ea340590b02303d",
   "agents@1": "sha256-1d18ed68e2e282badf53828ac4dc4d10414fad90d582fb6e78a1ffdac31bbd48",
