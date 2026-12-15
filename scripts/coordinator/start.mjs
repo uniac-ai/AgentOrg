@@ -1,65 +1,79 @@
 // The standalone coordinator and its matching page. No implicit home, browser or provider.
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { startCoordinator } from "@agentorg/coordinator";
-import { frontendOf } from "@agentorg/gateway";
-import { openBrowser } from "@agentorg/person-cli";
+import { openBrowser } from "@agentorg/person-cli/browser";
+import { configOf, coordinatorOptions } from "./config.js";
+import { invitePipe } from "./place.mjs";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 
-function insideProgram(folder) {
-  if (folder === resolve(root) || folder.startsWith(root)) return true;
-  // A missing home can still have a parent that points into the extracted program.
-  let ancestor = folder;
-  while (ancestor !== dirname(ancestor) && !lstatSync(ancestor, { throwIfNoEntry: false }))
-    ancestor = dirname(ancestor);
-  const actual = realpathSync.native(ancestor);
-  const program = realpathSync.native(resolve(root));
-  return actual === program || actual.startsWith(program + sep);
+export async function start(options) {
+  if (typeof options?.home !== "string" || !options.home)
+    throw new Error("A coordinator home is required (--home DIR).");
+  const config = configOf({ mode: "coordinator", ...options, home: resolve(options.home) });
+  if (config.mode !== "coordinator") throw new Error("Use coordinator configuration.");
+  return startCoordinator(coordinatorOptions(config, root, version));
 }
 
-export async function start({ home }) {
-  if (!home) throw new Error("A coordinator home is required (--home DIR).");
-  const folder = resolve(home);
-  if (insideProgram(folder)) throw new Error("Choose a home outside the program.");
-  const frontend = frontendOf(join(root, "frontend"), version);
-  const page = JSON.parse(readFileSync(join(frontend, "frontend.json"), "utf8"));
-  if (page.version !== version) throw new Error("The frontend and coordinator versions differ.");
-  const marker = join(folder, ".agentorg-coordinator");
-  if (!existsSync(marker)) {
-    if (existsSync(folder) && readdirSync(folder).length)
-      throw new Error("Use a new directory or an existing coordinator home.");
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
-    writeFileSync(marker, "1\n", { flag: "wx", mode: 0o600 });
+function fromFile(path) {
+  try {
+    return configOf(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    throw new Error("Invalid AgentOrg configuration.");
   }
-  if (readFileSync(marker, "utf8") !== "1\n")
-    throw new Error("The coordinator home version is unsupported.");
-  return startCoordinator({ home: folder, frontend, version });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { values } = parseArgs({
-    options: { home: { type: "string" }, open: { type: "boolean" } },
+  const { values, tokens } = parseArgs({
+    tokens: true,
+    options: {
+      home: { type: "string" },
+      config: { type: "string" },
+      open: { type: "boolean" },
+      port: { type: "string" },
+      "public-origin": { type: "string" },
+      "no-frontend": { type: "boolean" },
+      invite: { type: "string" },
+    },
   });
-  const app = await start({ home: values.home });
+  if (
+    values.config !== undefined &&
+    ([values.home, values.port, values["public-origin"]].some((v) => v !== undefined) ||
+      tokens.filter((token) => token.kind === "option" && token.name === "config").length !== 1)
+  )
+    throw new Error("Use either --config FILE or --home DIR with startup options.");
+  if (values.port !== undefined && !/^\d+$/.test(values.port))
+    throw new Error("Use a numeric port.");
+  const options =
+    values.config !== undefined
+      ? fromFile(values.config)
+      : {
+          home: values.home,
+          port: values.port === undefined ? undefined : Number(values.port),
+          publicOrigin: values["public-origin"],
+        };
+  if (values["no-frontend"]) {
+    if (options.noFrontend === false || options.frontend)
+      throw new Error("Conflicting frontend options.");
+    options.noFrontend = true;
+  }
+  if (values.open && options.noFrontend) throw new Error("No frontend to open.");
+  const deliver = values.invite === undefined ? undefined : invitePipe(values.invite);
+  const app = await start(options);
   const stop = () => void app.close();
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  console.log(`AgentOrg at ${app.url}`);
-  if (values.open && !(await openBrowser(app.signInUrl()))) {
+  try {
+    if (deliver) deliver(app.invite(values.invite));
+    if (values.open && !(await openBrowser(app.signInUrl()))) throw new Error();
+    console.log(`AgentOrg at ${app.url}`);
+  } catch {
     await app.close();
-    throw new Error("The browser could not be opened.");
+    throw new Error("Could not hand off the coordinator.");
   }
   if ((await app.closed).lost) process.exitCode = 1;
 }

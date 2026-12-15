@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
 import WebSocket from "ws";
+import { openBrowser } from "./browser.js";
 import { waited } from "./wait.js";
 
 const write = (stream: NodeJS.WriteStream, text: string) => stream.write(`${text}\n`);
@@ -15,24 +15,6 @@ export async function answers(url: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/** Open an address in the person's browser; whether something took it. */
-export function openBrowser(url: string): Promise<boolean> {
-  const [program, args] =
-    process.platform === "darwin"
-      ? ["open", [url]]
-      : process.platform === "win32"
-        ? ["cmd", ["/c", "start", '""', url]]
-        : ["xdg-open", [url]];
-  return new Promise((done) => {
-    const child = spawn(program as string, args as string[], { stdio: "ignore", detached: true });
-    child.once("error", () => done(false));
-    child.once("spawn", () => {
-      child.unref();
-      done(true);
-    });
-  });
 }
 
 /** A fresh sign-in address from the running app, through the CLI's token. */

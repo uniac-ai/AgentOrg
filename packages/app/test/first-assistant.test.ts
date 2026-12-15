@@ -7,6 +7,8 @@ import test from "node:test";
 import { runFirstAssistant } from "../src/first-assistant.ts";
 
 const waiting = { made: true, agent: "one", computer: "waiting" };
+const choice = { executor: "bundled", revision: "current" };
+const offer = { provider: "placement", id: "assistant", choice };
 
 function setup(t: test.TestContext, saved = false) {
   const root = mkdtempSync(join(tmpdir(), "first-assistant-"));
@@ -21,7 +23,11 @@ function setup(t: test.TestContext, saved = false) {
   const granted = { executor: true, computer: true };
   const stop = new AbortController();
   const steps: string[] = [];
+  const creation: { method: string; input: unknown }[] = [];
   const replies: Record<string, () => unknown> = {
+    catalog: () => ({
+      bases: [{ ...offer, choice: { ...choice, executor: "other" } }, offer],
+    }),
     list: () => ({ agents: saved ? [{ agent: "one" }] : [] }),
     get: () => ({ units: [] }),
     units: () => ({ units: [] }),
@@ -31,6 +37,7 @@ function setup(t: test.TestContext, saved = false) {
   };
   const options: Parameters<typeof runFirstAssistant>[0] = {
     agents: "placement",
+    executor: "bundled",
     computer: "computer",
     management: "management",
     macRecord: null,
@@ -49,8 +56,9 @@ function setup(t: test.TestContext, saved = false) {
         return [];
       },
     },
-    async call<T>(slot: string, method: string) {
-      assert.equal(slot, "agents");
+    async call<T>(slot: string, method: string, input: unknown = {}) {
+      if (slot === "creation") creation.push({ method, input });
+      else assert.equal(slot, "agents");
       const reply = replies[method];
       assert(reply);
       steps.push(method);
@@ -64,6 +72,7 @@ function setup(t: test.TestContext, saved = false) {
     stop,
     progress,
     replies,
+    creation,
     run: () => runFirstAssistant(options),
   };
 }
@@ -117,8 +126,43 @@ test("a late check cannot authorize creation after withdrawal", async (t) => {
     return { problems: [] };
   };
   await s.run();
-  assert.deepEqual(s.steps, ["list", "wait", "list", "switch", "units", "check"]);
+  assert.deepEqual(s.steps, ["list", "wait", "catalog", "list", "switch", "units", "check"]);
   assert.deepEqual(s.progress(), { switched: true });
+});
+
+for (const answered of [true, false]) {
+  test(`the default CLI pins its own executor when creating ${answered ? "with" : "without"} a computer`, async (t) => {
+    const s = setup(t);
+    s.options.provider.macService = async () => answered;
+    await s.run();
+    const stack = {
+      base: { provider: "placement", creatable: "assistant" },
+      template: "assistant",
+    };
+    const created = s.creation.at(-1);
+    assert.equal(created?.method, "create");
+    const input = created?.input as { request: { stack: { units: unknown[] } } };
+    const request = { stack: { ...stack, units: input.request.stack.units }, name: "Assistant" };
+    assert.deepEqual(s.creation, [
+      { method: "catalog", input: {} },
+      ...(answered ? [{ method: "check", input: { choice, stack: request.stack } }] : []),
+      { method: "create", input: { choice, request } },
+    ]);
+  });
+}
+
+test("an absent bundled offer cannot be replaced with another executor or runtime", async (t) => {
+  const s = setup(t);
+  s.replies.catalog = () => ({
+    bases: [
+      { ...offer, choice: { ...choice, executor: "other" } },
+      { ...offer, id: "other" },
+      { ...offer, provider: "other" },
+    ],
+  });
+  await s.run();
+  assert.deepEqual(s.steps, ["list", "wait", "catalog"]);
+  assert.equal(s.progress(), undefined);
 });
 
 test("shutdown during the unit lookup prevents a late addition", async (t) => {

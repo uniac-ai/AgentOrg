@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ComputerProvider } from "@agentorg/computer-sdk/connector";
 import type { ProgramKit } from "@agentorg/coordinator";
+import type { creation } from "@agentorg/interfaces";
+import type { z } from "zod";
 
 /** The Assistant made at a home's first start, and what its file under `programs` keeps. */
 const FIRST_ASSISTANT = "Assistant";
@@ -46,6 +48,7 @@ export const FIRST_CONTROL = {
 
 interface FirstAssistantOptions {
   agents: string;
+  executor: string;
   computer: string;
   management: string;
   provider: Pick<ComputerProvider, "macService" | "switchOn">;
@@ -270,15 +273,28 @@ export async function runFirstAssistant(options: FirstAssistantOptions) {
     if (!(await ready())) return;
     const by = newAnswer();
     if (!by) return true;
-    if (!(await empty())) return;
+    // The bundled executor was checked above. Another provider can offer the same runtime.
+    const { bases } = await call<z.infer<typeof creation.methods.catalog.output>>(
+      "creation",
+      "catalog",
+    );
+    const choice = bases.find(
+      (base) =>
+        base.provider === agents &&
+        base.id === "assistant" &&
+        base.choice.executor === options.executor,
+    )?.choice;
+    if (!choice || !(await ready()) || !(await empty())) return;
+    const create = (stack: ReturnType<typeof stackOf>) =>
+      call<{ agent: string }>("creation", "create", {
+        choice,
+        request: { stack, name: FIRST_ASSISTANT },
+      });
 
     if (!answered) {
       // AgentOrg Mac hasn't answered, or this machine has none: it is made without a computer.
       const onMac = answered === undefined;
-      const { agent } = await call<{ agent: string }>("agents", "create", {
-        stack: stackOf(rest("none")),
-        name: FIRST_ASSISTANT,
-      });
+      const { agent } = await create(stackOf(rest("none")));
       mark({
         ...(kept.switched ? { switched: kept.switched } : {}),
         made: true,
@@ -308,9 +324,9 @@ export async function runFirstAssistant(options: FirstAssistantOptions) {
     const stack = stackOf([computerUnit(!without), ...rest()]);
     // Why this computer can't be had now, if it can't: its unit's check says.
     const { problems } = await call<{ problems: { unit?: number; message: string }[] }>(
-      "agents",
+      "creation",
       "check",
-      { stack },
+      { choice, stack },
     );
     if (!(await ready())) return;
     const notHere = problems.find((one) => one.unit === 0)?.message;
@@ -321,10 +337,7 @@ export async function runFirstAssistant(options: FirstAssistantOptions) {
     }
     // Switching, reading the form and checking the stack all gave the owner time to create.
     if (!(await empty())) return;
-    const { agent } = await call<{ agent: string }>("agents", "create", {
-      stack,
-      name: FIRST_ASSISTANT,
-    });
+    const { agent } = await create(stack);
     mark({ switched: true, made: true, agent });
     if (without) log(`First run: the Assistant was made without the screen: ${without}`);
   }

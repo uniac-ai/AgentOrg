@@ -33,9 +33,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { writeWebArchive } from "../../../scripts/release-archive.mjs";
 
-const root = new URL("../../..", import.meta.url).pathname;
+const root = fileURLToPath(new URL("../../..", import.meta.url));
 const BUNDLED = [
   "wire",
   "sdk",

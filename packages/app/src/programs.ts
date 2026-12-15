@@ -28,6 +28,9 @@ export interface ProgramsOptions {
   hub: import("@agentorg/hub").Hub;
   home: string;
   hubUrl: string;
+  catalogChanged?: () => void;
+  provideManagement?: (management: string) => void;
+  providePlacement?: (placement: Awaited<ReturnType<typeof startPlacement>>) => void;
   /** Where the first run says what it couldn't do. */
   log?: (message: string) => void;
   /** How ChatGPT's requests leave, instead of the network. For tests. */
@@ -117,7 +120,7 @@ export async function startPrograms(
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
   // The start helpers every program's start uses: the coordinator's.
-  const kit = programKit(person, { hubUrl, root, log });
+  const kit = programKit(person, { ...options, hubUrl, root, log });
   const close = async () => {
     for (const stop of kit.closers) {
       try {
@@ -149,7 +152,8 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
     carried: options.carried,
   });
 
-  const control = await startPlacement(kit, options.hub);
+  const control = await startPlacement(kit, options.hub, { managed: true });
+  options.providePlacement?.(control);
   const agents = control.id;
   // Placement restores returning executors only while both grants remain.
   if (executor && kit.firstIdentity(executor)) await control.register(executor);
@@ -172,6 +176,7 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
   });
 
   const management = await startManagement(kit, {
+    authority: control.authority,
     providers: { agents, mcp },
     registerComputer:
       computer && kit.firstIdentity(computer)
@@ -186,6 +191,7 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
     const stop = new AbortController();
     const assisting = runFirstAssistant({
       agents,
+      executor,
       computer,
       management,
       provider: computerProvider,

@@ -2,7 +2,6 @@
 // Assemble just the coordinator, the browser opener and this release's frontend archive.
 // The release workflow has built the workspaces and populated npm's cache from the lockfile.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -16,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeWebArchive } from "../release-archive.mjs";
+import { putCoordinator } from "./assets.mjs";
 
 const source = fileURLToPath(new URL("../../", import.meta.url));
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -98,26 +98,7 @@ try {
     if (forbidden.some((name) => key.endsWith(`node_modules/${name}`)))
       throw new Error(`Unexpected package ${key}`);
   }
-  cpSync(join(source, "LICENSE"), join(output, "LICENSE"));
-  cpSync(join(source, "scripts/coordinator/start.mjs"), join(output, "start.mjs"));
-  cpSync(join(source, "scripts/coordinator/place.mjs"), join(output, "place.mjs"));
-  execFileSync("tar", ["-xzf", page, "-C", output, "frontend"]);
-  const frontend = read(join(output, "frontend/frontend.json"));
-  if (frontend.version !== version) throw new Error("Mismatched frontend version.");
-  for (const file of [
-    "index.html",
-    "app.js",
-    "app.css",
-    "THIRD_PARTY_LICENSES.txt",
-    "LICENSE",
-    "NOTICE",
-  ])
-    if (!existsSync(join(output, "frontend", file)))
-      throw new Error(`Missing frontend file ${file}`);
-  put("coordinator.json", {
-    version,
-    frontend: createHash("sha256").update(readFileSync(page)).digest("hex"),
-  });
+  putCoordinator(output, page);
   const archive = join(dir, `agentorg-coordinator-${version}.tgz`);
   await writeWebArchive(work, "agentorg", archive);
   console.log(archive);
