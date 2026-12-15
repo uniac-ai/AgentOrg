@@ -38,12 +38,44 @@ test("refusing the second exposure rolls back declarations, grants, audit and no
   const before = state.bindings(to);
   const audit = state.audit();
   notices.length = 0;
+  const stop = state.onBindingAdded(() => notices.push("added"));
 
   assert.throws(() => state.exposePair(to, pair), { code: "forbidden", message: /second/ });
+  stop();
   assert.equal(state.slotCount(to), 1);
   assert.deepEqual(state.bindings(to), before);
   assert.deepEqual(state.audit(), audit);
   assert.deepEqual(notices, []);
+});
+
+test("a person's exposure survives an identical static declaration", (t) => {
+  const { state, pair } = fixture(t);
+  const notices: string[] = [];
+  const stop = state.onBindingAdded((binding) => notices.push(binding.slot));
+  state.expose(PERSON, { to: PERSON, provider: pair.provider, export: "first", as: "shared" });
+  stop();
+  const before = state.binding(PERSON, "shared");
+  assert(before?.exposed);
+  assert.throws(() => state.declareExternal(PERSON, { slots: { shared: endpoint }, exports: {} }), {
+    code: "conflict",
+  });
+  assert.deepEqual(state.binding(PERSON, "shared"), before);
+  assert.deepEqual(notices, ["shared"]);
+});
+
+test("a static person slot keeps its grant while both sides upgrade", (t) => {
+  const { state, pair } = fixture(t);
+  const next = describeInterface(
+    defineInterface({ name: "notes", major: 2, kind: "rpc", methods: {} }),
+  );
+  state.declareExternal(PERSON, { slots: { fixed: endpoint }, exports: {} });
+  state.bind(PERSON, { consumer: PERSON, slot: "fixed", provider: pair.provider, export: "first" });
+  state.declareExternal(PERSON, { slots: { fixed: next }, exports: {} });
+  assert.equal(state.binding(PERSON, "fixed")?.mismatched, true);
+  state.declareExternal(pair.provider, { slots: {}, exports: { first: next } });
+  const kept = state.binding(PERSON, "fixed");
+  assert.equal(kept?.provider, pair.provider);
+  assert.equal(kept?.mismatched, undefined);
 });
 
 test("both exposures are committed before the first notice and a retry adds nothing", (t) => {

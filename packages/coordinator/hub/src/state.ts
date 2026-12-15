@@ -133,6 +133,7 @@ export function exposedName(providerName: string, exportName: string): string {
 }
 const now = () => new Date().toISOString();
 const digest = (secret: string) => createHash("sha256").update(secret).digest();
+type Exposures = { provider: string; to: string; exports: readonly string[] };
 
 /** Each entry moves the home's database up one version; `user_version` records where it is. */
 const MIGRATIONS = [
@@ -242,6 +243,7 @@ export class HubState {
   readonly #db: DatabaseSync;
   readonly #events: StateEvents;
   readonly #closedListeners = new Set<(id: string) => void>();
+  readonly #addedListeners = new Set<(binding: BindingRecord) => void>();
   readonly #removedListeners = new Set<(bindings: readonly BindingRecord[]) => void>();
   /** Events waiting for the transaction they belong to; sent after it commits. */
   #outbox?: (() => void)[];
@@ -351,6 +353,12 @@ export class HubState {
             .run(described.id, PERSON, name);
       }
     });
+  }
+
+  // Nested transactions share the outbox. A callback could catch an inner failure and commit it.
+  #outerTransaction<T>(work: () => T): T {
+    if (this.#outbox) throw new Error("Cannot nest Hub transaction callbacks.");
+    return this.#transaction(work);
   }
 
   #transaction<T>(work: () => T): T {
@@ -507,6 +515,30 @@ export class HubState {
       }
     });
     return { actorId, credential };
+  }
+
+  /** Stage an unbound Actor before issuance. Only a fresh Actor can be armed for initial grants. */
+  createStagedActor(
+    caller: string,
+    input: { name: string; initialize: boolean },
+    stage: (identity: ReturnType<HubState["createActor"]>) => undefined,
+  ): ReturnType<HubState["createActor"]> {
+    return this.#outerTransaction(() => {
+      const identity = this.createActor(caller, { name: input.name });
+      if (input.initialize) {
+        // Even an older Hub inserting a binding spends the right of either pending endpoint.
+        this.#db.exec(`CREATE TABLE IF NOT EXISTS pending_exposures (
+            provider TEXT PRIMARY KEY NOT NULL REFERENCES actors(id)) WITHOUT ROWID;
+          CREATE TRIGGER IF NOT EXISTS spend_pending_exposures AFTER INSERT ON bindings BEGIN
+            DELETE FROM pending_exposures WHERE provider IN (NEW.provider, NEW.consumer);
+          END;`);
+        this.#db
+          .prepare("INSERT INTO pending_exposures (provider) VALUES (?)")
+          .run(identity.actorId);
+      }
+      stage(identity);
+      return identity;
+    });
   }
 
   /** Whether an external Actor's credential is right, compared in constant time. */
@@ -674,12 +706,15 @@ export class HubState {
           if (!NAME.test(name))
             throw new Refused("invalid", `${JSON.stringify(name)} isn't a valid name.`);
           this.#checked(iface);
-          if (side === "slot") {
-            // The Actor's own slots are its to name: an exposure under the same name yields,
-            // with its binding.
-            if (this.declaration(actorId, side, name)?.dynamic) this.#drop(actorId, side, name);
+          const previous = this.declaration(actorId, side, name);
+          if (side === "slot" && previous?.dynamic) {
+            // A program can reclaim one of its own names. The person's grants must be
+            // removed explicitly, even if the new declaration has the same interface.
+            if (actorId === PERSON)
+              throw new Refused("conflict", "The person's slot is already exposed.");
+            this.#drop(actorId, side, name);
           }
-          const known = this.declaration(actorId, side, name);
+          const known = previous?.dynamic ? undefined : previous;
           if (known && compareInterfaces(known.iface, iface) !== "same")
             this.#keepBindingsOf(actorId, side, name, iface);
           this.#declare(actorId, side, name, iface, false);
@@ -736,6 +771,12 @@ export class HubState {
   }
 
   // ── Bindings: a binding is the grant ────────────────────────────────────────
+
+  /** Observe a new route only after its transaction commits. */
+  onBindingAdded(listener: (binding: BindingRecord) => void): () => void {
+    this.#addedListeners.add(listener);
+    return () => void this.#addedListeners.delete(listener);
+  }
 
   /** Observe the bindings removed by each committed change, including redeclaration and closure. */
   onBindingsRemoved(listener: (bindings: readonly BindingRecord[]) => void): () => void {
@@ -841,6 +882,7 @@ export class HubState {
     this.#audit(madeBy, "bind", { ...wiring, interface: iface });
     const record = { ...wiring, interface: iface, madeBy, at };
     this.#emit(() => this.#events.bound?.(record));
+    for (const listener of this.#addedListeners) this.#emit(() => listener(record));
   }
 
   #removeBindings(where: string, ...params: string[]) {
@@ -957,9 +999,47 @@ export class HubState {
     caller: string,
     input: { provider: string; to: string; exports: readonly [string, string] },
   ): void {
-    const { provider, to, exports } = input;
-    this.#transaction(() => {
-      for (const name of exports) this.expose(caller, { provider, to, export: name });
+    this.withExposures(caller, input, () => undefined);
+  }
+
+  #exposureSlots(caller: string, { provider, to, exports }: Exposures) {
+    return exports.map((name) => this.expose(caller, { provider, to, export: name }).slot);
+  }
+
+  /** Apply the slots in request order, including reused ones, before any new grant is published. */
+  withExposures(
+    caller: string,
+    input: Exposures,
+    apply: (slots: readonly string[]) => undefined,
+  ): void {
+    this.#outerTransaction(() => apply(this.#exposureSlots(caller, input)));
+  }
+
+  /** Spend two distinct live rights with the grants. False never creates or restores a route. */
+  initializeExposures(
+    caller: string,
+    input: Exposures & { peer: string },
+    apply: (slots: readonly string[]) => undefined,
+  ): boolean {
+    return this.#outerTransaction(() => {
+      const { provider, peer } = input;
+      if (!provider || !peer || provider === peer || !input.exports.length) return false;
+      const table = this.#db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pending_exposures'")
+        .get();
+      if (!table) return false;
+      const pending = this.#db
+        .prepare(
+          `SELECT provider FROM pending_exposures JOIN actors ON id = provider
+           WHERE provider IN (?, ?) AND state != 'closed'`,
+        )
+        .all(provider, peer);
+      if (pending.length !== 2) return false;
+      this.#db
+        .prepare("DELETE FROM pending_exposures WHERE provider IN (?, ?)")
+        .run(provider, peer);
+      apply(this.#exposureSlots(caller, input));
+      return true;
     });
   }
 
