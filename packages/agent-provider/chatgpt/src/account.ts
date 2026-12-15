@@ -269,7 +269,7 @@ export function createAccount(options: {
       return { authorizeUrl: url.toString() };
     },
 
-    async complete({ callbackUrl }: { callbackUrl: string }) {
+    async complete({ callbackUrl }: { callbackUrl: string }, committing?: () => void) {
       const { signal } = login;
       let url: URL;
       try {
@@ -362,7 +362,10 @@ export function createAccount(options: {
           sub: claims.sub,
           ...(!held.scopes.includes(PLAN_SCOPE) ? { needsConsent: true } : {}),
         });
+        // Cancellation wins before this point. The final check and start of the store write
+        // are synchronous, so a late cancellation cannot roll back a committed credential.
         current(signal);
+        committing?.();
         generation++;
         await write("credential", held);
       } catch (error) {
@@ -375,17 +378,13 @@ export function createAccount(options: {
       return { account: accountOf(held) };
     },
 
-    async logout({ waitForRevocation = true } = {}) {
+    async logout() {
       cancel();
       // A refresh still running would write its tokens back after the sign-out.
       await refreshing?.catch(() => {});
       const held = await credential();
       if (!held) return { revoked: true };
       await clear();
-      if (!waitForRevocation) {
-        discard(held.clientId, held.refreshToken);
-        return { revoked: false };
-      }
       const revoked = await issuerOf().then(
         (found) => revoke(fetch, found, held.clientId, held.refreshToken),
         () => false,

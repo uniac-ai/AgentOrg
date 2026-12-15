@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Hub } from "@agentorg/hub";
 import { ExecutionChoice, llmSession, PERSON, providerLogin } from "@agentorg/interfaces";
 import {
@@ -21,7 +22,7 @@ export function isPlan(slot: ExposedSlot) {
 /** Availability is a notification, never authority. Re-read the selected route on every action. */
 export function catalog(hub: Hub, person: Person, placement: () => Placement | undefined) {
   const watchers = new Set<(value: unknown) => void>();
-  const plans = new Map<ExposedSlot, () => void>();
+  const plans = new Map<ExposedSlot, { stop: () => void }>();
   const changed = () => {
     for (const send of watchers) send({});
   };
@@ -34,13 +35,13 @@ export function catalog(hub: Hub, person: Person, placement: () => Placement | u
     const slots = person
       .exposed()
       .filter((slot) => isPlan(slot) && slot.described.hash === login.hash);
-    for (const [slot, stop] of plans) {
+    for (const [slot, { stop }] of plans) {
       if (slots.includes(slot)) continue;
       stop();
       plans.delete(slot);
     }
     for (const slot of slots) {
-      if (!plans.has(slot)) plans.set(slot, slot.on("changed", changed));
+      if (!plans.has(slot)) plans.set(slot, { stop: slot.on("changed", changed) });
     }
     changed();
   }
@@ -52,7 +53,12 @@ export function catalog(hub: Hub, person: Person, placement: () => Placement | u
   const stops = [
     person.onExposed(refresh),
     hub.onConnected(modelConnection),
-    hub.onDisconnected(modelConnection),
+    hub.onDisconnected((actor) => {
+      // A returning provider can reuse its slot, but never an earlier cancellation.
+      for (const [slot, { stop }] of plans)
+        if (slot.provider.actor === actor) plans.set(slot, { stop });
+      modelConnection(actor);
+    }),
     hub.state.onBindingAdded((b) => {
       if (affectsCatalog(b)) changed();
     }),
@@ -106,27 +112,54 @@ export function catalog(hub: Hub, person: Person, placement: () => Placement | u
     throw unavailable();
   }
 
-  async function call(method: string, input: unknown) {
-    if (method !== "status" && method !== "start" && method !== "logout") throw unavailable();
-    const selected = route(input);
-    if (!selected && method === "status") return { state: "unsupported" };
-    const run = selected?.call[method];
-    if (!run) throw unavailable();
-    // A provider refusal, including a third party's message, must not relay any login data.
-    try {
-      const result = await run({});
-      if (route(input) !== selected) throw unavailable();
-      return providerLogin.methods[method].output.parse(result);
-    } catch {
-      throw unavailable();
-    }
+  /** Each admitted socket gets its own set of attempts, scoped to a live grant and selection. */
+  function forOwner() {
+    const attempts = new WeakMap<object, { target: unknown; attempt: string }>();
+    return async (method: string, input: unknown) => {
+      if (method !== "status" && method !== "start" && method !== "logout" && method !== "cancel")
+        throw unavailable();
+      if (!input || typeof input !== "object" || "attempt" in input !== (method === "cancel"))
+        throw unavailable();
+      const { attempt, ...target } = input as Record<string, unknown>;
+      const slot = route(target);
+      if (!slot && method === "status") return { state: "unsupported" };
+      const grant = slot && plans.get(slot);
+      const run = slot?.call[method];
+      if (!slot || !grant || !run) throw unavailable();
+      const held = attempts.get(grant);
+      const same = held && isDeepStrictEqual(held.target, target);
+      if (method === "cancel" && (!same || held.attempt !== attempt)) throw unavailable();
+
+      // Parse provider replies locally. A refusal must never relay arbitrary provider data.
+      try {
+        const result = await run(method === "cancel" ? { attempt } : {});
+        if (route(target) !== slot || plans.get(slot) !== grant) throw unavailable();
+        const methods = providerLogin.methods;
+        if (method === "start") {
+          attempts.set(grant, { target, ...methods.start.output.parse(result) });
+          return {};
+        }
+        if (method === "status") {
+          const status = methods.status.output.parse(result);
+          if (status.state === "pending")
+            return same && held.attempt === status.attempt ? status : { state: "pending" };
+          if (held && held === attempts.get(grant)) attempts.delete(grant);
+          return status;
+        }
+        const output = methods[method].output.parse(result);
+        if (held && held === attempts.get(grant)) attempts.delete(grant);
+        return output;
+      } catch {
+        throw unavailable();
+      }
+    };
   }
 
   function close() {
     for (const stop of stops) stop();
-    for (const stop of plans.values()) stop();
+    for (const { stop } of plans.values()) stop();
     plans.clear();
     watchers.clear();
   }
-  return { changed, subscribe, call, close };
+  return { changed, subscribe, forOwner, close };
 }

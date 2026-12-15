@@ -10,7 +10,12 @@ export const ProviderLoginState = z.enum([
 ]);
 
 const Empty = z.strictObject({});
-const Status = z.strictObject({ state: ProviderLoginState });
+// Keep UUIDv4 validation in the wire pattern without requiring a Hub format plugin.
+const Attempt = z.strictObject({ attempt: z.string().regex(z.regexes.uuid4) });
+const Status = z.discriminatedUnion("state", [
+  Attempt.extend({ state: z.literal("pending") }),
+  z.strictObject({ state: ProviderLoginState.exclude(["pending"]) }),
+]);
 
 /** Only the person can request login. The provider owns the browser and completion. */
 export const providerLogin = defineInterface({
@@ -19,8 +24,9 @@ export const providerLogin = defineInterface({
   kind: "rpc",
   methods: {
     status: method({ input: Empty, output: Status }),
-    start: method({ input: Empty, output: Empty }),
+    start: method({ input: Empty, output: Attempt }),
+    cancel: method({ input: Attempt, output: Empty }),
     logout: method({ input: Empty, output: z.strictObject({ revoked: z.boolean() }) }),
   },
-  events: { changed: event(Status) },
+  events: { changed: event(z.strictObject({ state: ProviderLoginState })) },
 });

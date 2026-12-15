@@ -274,11 +274,21 @@ export async function allocateAndConfirm(control: Slot<typeof agentControl>) {
   return control.call.confirm({ agent, choice, assignment });
 }
 
-export async function planStatus(plan: Slot<typeof providerLogin>) {
+export async function cancelOwnLogin(plan: Slot<typeof providerLogin>) {
+  const { attempt } = await plan.call.start({});
   const status = await plan.call.status({});
   // @ts-expect-error: the provider keeps account details private.
   const account = status.account;
-  return status.state;
+  // @ts-expect-error: cancellation must identify one attempt.
+  await plan.call.cancel({});
+  // @ts-expect-error: cancel cannot also request logout.
+  await plan.call.cancel({ attempt, logout: true });
+  if (status.state !== "pending") {
+    // @ts-expect-error: no attempt is visible after completion.
+    return status.attempt;
+  }
+  const pending: string = status.attempt;
+  if (pending === attempt) await plan.call.cancel({ attempt });
 }
 
 export async function moveExisting(owner: Slot<typeof placement>, agent: string, executor: string) {

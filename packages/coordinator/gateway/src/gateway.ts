@@ -270,7 +270,6 @@ export async function startGateway<P extends Started>(
   const personSide: PersonSide = {
     async call(slot, method, input) {
       if (slot === "store") return notes.call(method, input);
-      if (slot === "$plan") return availability.call(method, input);
       if (slot === "$devices") return deviceCall(enrollment, method, input);
       if (slot === "creation") {
         const binding = hub.state.binding(PERSON, slot);
@@ -470,9 +469,16 @@ export async function startGateway<P extends Started>(
     sockets.handleUpgrade(request, socket, head, (ws) => {
       let served: ReturnType<typeof serveSocket> | undefined;
       const serve = () => {
+        const plan = availability.forOwner();
         served = serveSocket(
           { send: (text) => ws.send(text), close: (code, reason) => ws.close(code, reason) },
-          { person: personSide },
+          {
+            person: {
+              ...personSide,
+              call: (slot, method, input) =>
+                slot === "$plan" ? plan(method, input) : personSide.call(slot, method, input),
+            },
+          },
         );
       };
       // The CLI is in by its token; a tab says its session first, or is closed.

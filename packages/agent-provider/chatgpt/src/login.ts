@@ -7,10 +7,11 @@ import type { Browser } from "./browser.js";
 type State = z.output<typeof ProviderLoginState>;
 type Plan = Context<Record<never, Interface>, { plan: typeof providerLogin }>["exports"]["plan"];
 const unavailable = () => new Refused("unavailable", "ChatGPT sign-in is unavailable. Try again.");
+const conflict = () => new Refused("state", "The sign-in operation has changed.");
 
 export function servePlan(plan: Plan, account: Account, browser: Browser) {
-  let pending: AbortController | undefined;
-  let signingOut = false;
+  let pending: { attempt: string; controller: AbortController; saving: boolean } | undefined;
+  let changing = false;
   let failed = false;
   let stopped = false;
 
@@ -23,10 +24,25 @@ export function servePlan(plan: Plan, account: Account, browser: Browser) {
     failed = state === "failed";
     plan.emit("changed", { state }, { to: PERSON });
   }
-  function cancel() {
-    pending?.abort();
+  function retire() {
+    const active = pending;
     pending = undefined;
+    active?.controller.abort();
     account.cancel();
+  }
+  // Keep any later start behind the state restored by cancel or published by logout.
+  async function change<T>(run: () => Promise<T>) {
+    changing = true;
+    try {
+      const result = await run();
+      publish((await account.status()).state);
+      return result;
+    } catch {
+      publish("failed");
+      throw unavailable();
+    } finally {
+      changing = false;
+    }
   }
 
   plan.implement({
@@ -34,20 +50,26 @@ export function servePlan(plan: Plan, account: Account, browser: Browser) {
       owner(caller);
       try {
         const { state } = await account.status();
-        return { state: pending ? "pending" : failed ? "failed" : state };
+        if (stopped) throw unavailable();
+        if (pending) return { state: "pending", attempt: pending.attempt };
+        return { state: failed ? "failed" : state };
       } catch {
         throw unavailable();
       }
     },
     async start(_, { caller }) {
       owner(caller);
-      if (pending || signingOut) throw new Refused("state", "A sign-in change is in progress.");
-      const controller = new AbortController();
-      const { signal } = controller;
-      pending = controller;
+      if (pending || changing) throw conflict();
+      const active = {
+        attempt: crypto.randomUUID(),
+        controller: new AbortController(),
+        saving: false,
+      };
+      const { signal } = active.controller;
+      pending = active;
       const settle = (state: State) => {
-        if (pending !== controller) return;
-        cancel();
+        if (pending !== active) return;
+        retire();
         publish(state);
       };
       const timer = setTimeout(() => settle("failed"), PENDING_FOR);
@@ -64,7 +86,11 @@ export function servePlan(plan: Plan, account: Account, browser: Browser) {
             if (signal.aborted || received) return;
             received = true;
             try {
-              await account.complete({ callbackUrl: callback.href });
+              await account.complete({ callbackUrl: callback.href }, () => {
+                // A verified write in progress is no longer cancellable, even before its ack.
+                active.saving = true;
+                clearTimeout(timer);
+              });
               settle((await account.status()).state);
             } catch {
               settle("failed");
@@ -72,38 +98,33 @@ export function servePlan(plan: Plan, account: Account, browser: Browser) {
           },
           signal,
         );
-        return {};
+        return { attempt: active.attempt };
       } catch {
-        settle("failed");
+        if (!active.saving) settle("failed");
         throw unavailable();
       }
     },
+    async cancel({ attempt }, { caller }) {
+      owner(caller);
+      if (!pending || pending.attempt !== attempt || pending.saving) throw conflict();
+      return change(async () => {
+        retire();
+        return {};
+      });
+    },
     async logout(_, { caller }) {
       owner(caller);
-      if (signingOut) throw new Refused("state", "Sign-out is in progress.");
-      signingOut = true;
-      // Cancel closes the browser callback immediately, even on an ineligible account.
-      const waitForRevocation = !pending;
-      cancel();
-      try {
-        const result = await account.logout({ waitForRevocation });
-        publish("signed_out");
-        return result;
-      } catch {
-        publish("failed");
-        throw unavailable();
-      } finally {
-        signingOut = false;
-      }
+      if (pending || changing) throw conflict();
+      return change(() => account.logout());
     },
   });
   return {
     changed(state: State) {
-      if (!pending && !signingOut) publish(state);
+      if (!pending && !changing) publish(state);
     },
     stop() {
       stopped = true;
-      cancel();
+      retire();
     },
   };
 }
