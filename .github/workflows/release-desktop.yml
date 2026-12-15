@@ -1,0 +1,181 @@
+name: Desktop
+
+# PRs and main exercise the same app as the release, without retaining binaries.
+# Only a separately authorized desktop tag can reach either privileged job.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["desktop-v*"]
+
+permissions: {}
+
+jobs:
+  desktop:
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - name: Match the release tag to the merged PR and green main
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/mac-app/release-check.mjs
+      - name: Check the desktop guide, notes and attestation policy
+        env:
+          CURRENT_ATTEMPT: &current-attempt |
+            length == 1 and (.[0] | type == "array" and length > 0 and
+              all(.[]; .verificationResult.signature.certificate |
+                .sourceRepositoryDigest == $sha and .runInvocationURI == $uri))
+        run: |
+          node scripts/mac-app/release-check.mjs --files
+          # Exercise the same structured verification filter without any credentials.
+          matches() { jq -se --arg sha abc --arg uri run-5-attempt-2 "$CURRENT_ATTEMPT" >/dev/null; }
+          ok='{"verificationResult":{"signature":{"certificate":{"sourceRepositoryDigest":"abc","runInvocationURI":"run-5-attempt-2"}}}}'
+          stale="${ok/attempt-2/attempt-1}"
+          matches <<< "[$ok,$ok]"
+          for bad in '[]' '[{}]' "[$stale]" "[$ok,$stale]" "[${ok/run-5/run-6}]" "[${ok/abc/def}]"; do
+            if matches <<< "$bad"; then echo "Accepted inconsistent provenance" >&2; exit 1; fi
+          done
+      - name: Test the native launcher and lifecycle with inert inputs
+        working-directory: scripts/mac-app
+        run: |
+          xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
+            -module-cache-path "$RUNNER_TEMP/swift-cache" \
+            Sources/{Desktop,Launcher,LauncherProtocol,RuntimeSession}.swift Tests/*.swift \
+            -o "$RUNNER_TEMP/desktop-tests"
+          "$RUNNER_TEMP/desktop-tests"
+      - name: Check the packaging rules and build from the lockfile
+        run: |
+          test "$(uname -m)" = arm64
+          npm ci --no-audit --no-fund
+          npm run build
+          node --test scripts/mac-app/pack.test.mjs scripts/distribution.test.mjs scripts/coordinator/launch.test.mjs
+      - name: Verify the Node pin and assemble the desktop and standalone roles
+        run: |
+          scripts/check-node-sum.sh
+          version="$(sed -n 's/^NODE_VERSION="\(.*\)"$/\1/p' install.sh)"
+          curl --fail --silent --show-error --proto '=https' --retry 2 \
+            "https://nodejs.org/dist/v$version/node-v$version-darwin-arm64.tar.gz" \
+            -o "$RUNNER_TEMP/node.tar.gz"
+          npm_config_offline=true scripts/mac-app/build.sh "$RUNNER_TEMP/node.tar.gz" "$RUNNER_TEMP/output"
+      - name: Exercise only the extracted roles with disposable homes
+        run: |
+          mkdir "$RUNNER_TEMP/homes"
+          env -i HOME="$RUNNER_TEMP/homes" TMPDIR="$RUNNER_TEMP/homes" \
+            PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" \
+            node scripts/coordinator/distribution-smoke.mjs "$RUNNER_TEMP/output/release"
+      - &check-refs
+        name: Confirm the tag and main still name this commit
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'uniac-ai/AgentOrg'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)"
+          main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          test "$tag" = "$GITHUB_SHA"
+          test "$main" = "$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'uniac-ai/AgentOrg'
+        with:
+          name: desktop-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/output/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    needs: desktop
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'uniac-ai/AgentOrg'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ github.run_attempt }}
+          path: release
+      - name: Check the exact set and sums before attesting
+        working-directory: release
+        run: &check-sums |
+          export LC_ALL=C
+          v="${GITHUB_REF_NAME#desktop-v}"
+          files=("AgentOrg-$v-mac-arm64.zip" "agentorg-coordinator-$v.tgz" \
+            "agentorg-frontend-$v.tgz" "agentorg-provider-$v-mac-arm64.tgz")
+          test "$(find . -mindepth 1 | wc -l)" -eq 5
+          sha256sum "${files[@]}" | cmp - SHA256SUMS
+      - *check-refs
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+  publish:
+    needs: attest
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'uniac-ai/AgentOrg'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ github.run_attempt }}
+          path: release
+      - name: Check the exact set and sums before publishing
+        working-directory: release
+        run: *check-sums
+      - name: Verify every attestation and publish only this desktop release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_ATTEMPT: *current-attempt
+        run: |
+          tag="$GITHUB_REF_NAME"
+          uri="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          for file in release/*; do
+            # Check the source digest on every result. Filtering it first can hide conflicts.
+            gh attestation verify "$file" --repo "$GH_REPO" --deny-self-hosted-runners \
+              --signer-workflow "$GH_REPO/.github/workflows/release-desktop.yml" \
+              --source-ref "$GITHUB_REF" --format json > verified.json
+            jq -se --arg sha "$GITHUB_SHA" --arg uri "$uri" "$CURRENT_ATTEMPT" verified.json >/dev/null
+          done
+          gh api "repos/$GH_REPO/contents/release-notes/$tag.md?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' > notes.md
+          test -s notes.md
+      - *check-refs
+      - name: Create the draft and compare every uploaded asset
+        env: &release-env
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          gh release create "$tag" --draft --verify-tag --title "AgentOrg for Mac ${tag#desktop-v}" \
+            --notes-file notes.md release/*
+          # Public tag downloads do not address drafts. Read back each uploaded asset by ID.
+          api="repos/$GH_REPO/releases"
+          draft="$(gh api --paginate "$api?per_page=100" | jq -ser --arg tag "$tag" '
+            [.[][] | select(.tag_name == $tag)] | select(length == 1) | .[0] | select(.draft) | .id')"
+          gh api "$api/$draft/assets" > assets.json
+          jq -e 'length == 5' assets.json >/dev/null
+          for file in release/*; do
+            id="$(jq -er --arg name "${file#release/}" '
+              [.[] | select(.name == $name and .state == "uploaded")] | select(length == 1) | .[0].id
+            ' assets.json)"
+            gh api "$api/assets/$id" -H 'Accept: application/octet-stream' > uploaded
+            cmp "$file" uploaded
+          done
+      - *check-refs
+      - name: Publish the verified draft without changing latest
+        env: *release-env
+        run: gh release edit "$GITHUB_REF_NAME" --verify-tag --draft=false --prerelease=false --latest=false
