@@ -39,22 +39,20 @@
 // Nothing of this machine's account is looked at. The app, `agentorg` and the browser run with HOME
 // set to a folder of their own, the app with no AgentComputer on its PATH, and its port is any free
 // one, never the person's 7731. The sign-in address goes from the installed `agentorg open` to a
-// stand-in for the browser opener, first on that one command's PATH, which keeps it in a file only
-// its owner reads; it is never printed.
+// stand-in for the browser opener in just that command. It travels through a private pipe to this
+// process, never through a file or a real opener.
 //
 // Run after `npm run build`. With PAGE_PACKED_SHOTS=<folder>, the work folder is made in that
 // folder and a failed step leaves a picture of the page there.
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -709,39 +707,35 @@ try {
 
   let address = "";
   await step("agentorg open hands the sign-in address to the browser opener", async () => {
-    // The stand-in for `open` and `xdg-open`: it keeps what it is given, and opens nothing.
-    const bin = join(work, "opener");
-    mkdirSync(bin);
-    const opener = join(bin, process.platform === "darwin" ? "open" : "xdg-open");
-    const given = join(work, "address");
-    writeFileSync(
-      opener,
-      [
-        "#!/bin/sh",
-        "umask 077",
-        'printf \'%s\' "$1" >"$PAGE_PACKED_ADDRESS.part" &&',
-        '  mv "$PAGE_PACKED_ADDRESS.part" "$PAGE_PACKED_ADDRESS"',
-        "",
-      ].join("\n"),
-    );
-    chmodSync(opener, 0o755);
-    await run(agentorg, ["open", "--home", home], {
-      env: { ...process.env, PATH: `${bin}${delimiter}${ownPath}`, PAGE_PACKED_ADDRESS: given },
-      ms: 60_000,
+    const preload = new URL("./page-opener.mjs", import.meta.url).href;
+    const child = spawn(agentorg, ["open", "--home", home], {
+      env: {
+        ...process.env,
+        PATH: ownPath,
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${preload}`].filter(Boolean).join(" "),
+      },
+      stdio: ["ignore", "ignore", "ignore", "pipe"],
+      timeout: 60_000,
     });
-    // The opener is started and left: its file is there a moment after the command ends.
-    const until = Date.now() + WAIT;
-    while (!existsSync(given)) {
-      if (Date.now() > until) throw unmet("the opener to be given an address", "it was not");
-      await new Promise((again) => setTimeout(again, 50));
-    }
-    if ((statSync(given).mode & 0o777) !== 0o600)
-      throw unmet("the address kept in a file only its owner reads", "others can read it");
-    address = readFileSync(given, "utf8");
-    rmSync(given);
-    secrets.push(address, address.slice(address.indexOf("#") + 1));
-    if (!address.startsWith(`${app.url}/signin#`) || address.length < app.url.length + 24)
+    const pipe = child.stdio[3];
+    let failed = false;
+    const refuse = () => {
+      failed = true;
+      child.kill();
+    };
+    pipe.on("data", (chunk) => {
+      if (address.length + chunk.length > 1024) refuse();
+      else address += chunk.toString();
+    });
+    pipe.once("error", refuse);
+    const [code] = await once(child, "close");
+    if (failed || code !== 0)
+      throw unmet("agentorg open to hand off one address", "the command failed");
+    const prefix = `${app.url}/signin#`;
+    const token = address.slice(prefix.length);
+    if (!address.startsWith(prefix) || !/^[A-Za-z0-9_-]{43}$/.test(token))
       throw unmet("this app's sign-in address, with a code", "something else");
+    secrets.push(address, token);
     say("a sign-in address of this app's, kept unprinted");
   });
   clock("start", mark);
