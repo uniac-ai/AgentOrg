@@ -1,6 +1,12 @@
 # AgentOrg
 
-## Install
+## Install on Mac
+
+Check the [official releases page](https://github.com/uniac-ai/AgentOrg/releases) for the AgentOrg desktop ZIP. It requires an Apple silicon Mac running macOS 14 or later. It includes a local coordinator, a browser frontend and an execution provider. You can also connect to a coordinator you already run. See [AgentOrg on Mac](DESKTOP.md) for setup and standalone commands.
+
+## Command line
+
+The command below runs the version currently published on npm's `next` channel. Desktop builds use separate downloads.
 
 If an earlier version stored agents on an executor, keep that home and use its original version to reopen it. Start this version with a new home. Existing agents and conversations are not imported.
 
@@ -42,7 +48,9 @@ Run `node agentorg/place.mjs --home ./agentorg-data` to see executors and assign
 - `Refused` with code `unimplemented`: the export has no handler for that method yet.
 - `OutcomeUnknown`: the channel dropped mid-call. Read state before retrying.
 
-## Installing it on a Mac
+## Earlier Mac installer and computer service
+
+The Terminal installer below sets up the command-line distribution and its AgentComputer companion. Use the desktop ZIP above for the new app.
 
 One line in Terminal sets AgentOrg up for the account that runs it:
 
