@@ -66,6 +66,9 @@ export interface ChannelHandle {
   close(): void;
 }
 
+/** An optional channel restriction, applied only after the Hub authenticates the actor. */
+export type Admission = (actor: string, leased: boolean) => boolean;
+
 interface Connection {
   actorId: string;
   session: Session;
@@ -229,11 +232,16 @@ export class Hub {
     }
   }
 
-  #authorized(actorId: string, credential: string) {
+  #authorized(actorId: string, credential: string, admit?: Admission) {
     const ticket = this.#leases.get(actorId);
-    return ticket === undefined
-      ? this.state.authenticate(actorId, credential)
-      : ticket === credential;
+    const authenticated =
+      ticket === undefined ? this.state.authenticate(actorId, credential) : ticket === credential;
+    if (!authenticated || admit === undefined) return authenticated;
+    try {
+      return admit(actorId, ticket !== undefined) === true && this.#leases.get(actorId) === ticket;
+    } catch {
+      return false;
+    }
   }
 
   /** Whether an Actor has a channel now. */
@@ -246,7 +254,7 @@ export class Hub {
    * admitted. A hello carries the Actor's credential, within the hello deadline. The handle settles
    * when the channel ends, and closes it.
    */
-  accept(channel: Duplex): ChannelHandle {
+  accept(channel: Duplex, admit?: Admission): ChannelHandle {
     let conn: Connection | undefined;
     let helloSeen = false;
     let ended = false;
@@ -258,7 +266,7 @@ export class Hub {
         else if (helloSeen) stream.reset();
         else {
           helloSeen = true;
-          void this.#hello(stream, session, (actorId) => {
+          void this.#hello(stream, session, admit, (actorId) => {
             if (ended) throw new NotConnected("The channel");
             // Closed while its hello was on the way: a closed Actor is never admitted.
             if (this.state.actor(actorId).state === "closed")
@@ -334,7 +342,12 @@ export class Hub {
     this.#actor.actorChanged(conn.actorId);
   }
 
-  async #hello(stream: YamuxStream, session: Session, admit: (actorId: string) => void) {
+  async #hello(
+    stream: YamuxStream,
+    session: Session,
+    admit: Admission | undefined,
+    connect: (actorId: string) => void,
+  ) {
     const reader = new FrameReader(stream.readable);
     const writer = stream.writable.getWriter();
     try {
@@ -345,7 +358,7 @@ export class Hub {
       // A lease is for one open channel. Replacing it would revoke the very
       // assignment that authorized the new connection.
       const check = () => {
-        if (credential === undefined || !this.#authorized(actorId, credential))
+        if (credential === undefined || !this.#authorized(actorId, credential, admit))
           throw new Refused("forbidden", "No such Actor, or the credential is wrong.");
         if ((replace === false || this.#leases.has(actorId)) && this.#connections.has(actorId))
           throw new Refused(
@@ -360,7 +373,7 @@ export class Hub {
         check();
         this.state.declareExternal(actorId, declarations);
       }
-      admit(actorId);
+      connect(actorId);
       // Taken as the channel is admitted: every change after it reaches the channel as a notice.
       const mine = this.state.bindings(header.actorId).filter((b) => b.consumer === header.actorId);
       const bound = mine.map((b) => b.slot);
