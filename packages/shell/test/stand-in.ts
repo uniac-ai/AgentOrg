@@ -1,6 +1,7 @@
 // A stand-in for the gateway: it serves the built shell and speaks its `/api`, with management and
 // each agent's chat scripted. Every call and event is checked against the real interfaces, so the
 // pages can't drift from the contracts.
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -10,8 +11,10 @@ import {
   agents as agentsInterface,
   chat as chatInterface,
   connections as connectionsInterface,
+  creation as creationInterface,
   hubBindings,
   LATEST_TEXT_MAX,
+  type ProviderLoginState,
   skills as skillsInterface,
 } from "@agentorg/interfaces";
 import { type WebSocket, WebSocketServer } from "ws";
@@ -644,6 +647,21 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
     event: string;
   }>();
   let creatables = options.creatables ?? CREATABLES;
+  let executors = [{ executor: "willow", revision: "r1", name: "Willow" }];
+  const offers = () =>
+    executors.flatMap(({ name, ...choice }) =>
+      creatables.map((base) => ({ ...base, providerName: "AgentOrg", executorName: name, choice })),
+    );
+  type PlanState = z.output<typeof ProviderLoginState>;
+  const plans = new Map<string, PlanState>();
+  const attempts = new Map<
+    string,
+    { socket: WebSocket; target: string; attempt: string; previous: PlanState; ready: boolean }
+  >();
+  const planCancellations = { accepted: 0, rejected: 0 };
+  const assigned = new Map<string, string>();
+  let pairing = false;
+  const replies = new Map<string, { captured: () => void; released: Promise<void> }>();
   /**
    * The model account: how it stands, and whether its own process has connected. Signed in,
    * unless a test says otherwise; with none, there is nothing to sign in to.
@@ -780,6 +798,7 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
         s.socket.send(JSON.stringify({ sub: s.sub, payload }));
   };
   const changed = () => emit("actors", "changed", {});
+  const catalogChanged = () => emit("$catalog", "changed", {});
   const agentOf = (id: unknown): Agent => {
     const agent = agents.get(String(id));
     if (!agent) throw new Refusal("unknown", "No such agent.");
@@ -856,7 +875,37 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
   };
 
   type Input = Record<string, never> & Record<string, unknown>;
+  const executorOf = (input: Record<string, unknown>) => {
+    const { executor, revision } = input.choice as { executor: string; revision: string };
+    const request = (input.request ?? input) as Record<string, unknown>;
+    const base = (request.stack as { base: { provider: string; creatable: string } } | undefined)
+      ?.base;
+    if (
+      !offers().some(
+        (offer) =>
+          offer.choice.executor === executor &&
+          offer.choice.revision === revision &&
+          (!base || (offer.id === base.creatable && offer.provider === base.provider)),
+      )
+    )
+      throw new Refusal("unavailable", "Provider unavailable.");
+    return executor;
+  };
   const management: Record<string, Record<string, (input: Input) => unknown>> = {
+    creation: {
+      catalog: () => ({ bases: offers() }),
+      check: (input) => {
+        executorOf(input);
+        return { problems: [...problems, ...stackRefused(input.stack)] };
+      },
+      create: (input) => {
+        const executor = executorOf(input);
+        const request = input.request as unknown as Input;
+        const made = management.agents?.create?.(request) as { agent: string };
+        assigned.set(made.agent, executor);
+        return made;
+      },
+    },
     agents: {
       creatable: () => ({ creatables }),
       providers: () => ({ providers: [{ provider: "bundled", name: "AgentOrg" }] }),
@@ -1192,6 +1241,7 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
   };
   const INTERFACES: Record<string, Interface> = {
     agents: agentsInterface as unknown as Interface,
+    creation: creationInterface as unknown as Interface,
     connections: connectionsInterface as unknown as Interface,
     skills: skillsInterface as unknown as Interface,
   };
@@ -1324,7 +1374,81 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
     }
   };
 
-  const person = (slot: string, method: string, input: Record<string, unknown>): unknown => {
+  const person = (
+    socket: WebSocket,
+    slot: string,
+    method: string,
+    input: Record<string, unknown>,
+  ): unknown => {
+    if (slot === "$devices" && pairing) {
+      if (method === "list") return { devices: [] };
+      if (method === "invite" && ["desktop", "frontend", "provider"].includes(String(input.role)))
+        return { origin: "Coordinator preview", code: "••••" };
+    }
+    if (slot === "$plan") {
+      const agent = "agent" in input;
+      const keys = [agent ? "agent" : "choice"];
+      if (method === "cancel") keys.push("attempt");
+      if (Object.keys(input).length !== keys.length || !keys.every((k) => k in input))
+        throw new Refusal("invalid", "One target required.");
+      if (agent && typeof input.agent !== "string") throw new Refusal("invalid", "Invalid agent.");
+      if (!agent) {
+        const choice = input.choice;
+        if (
+          !choice ||
+          typeof choice !== "object" ||
+          Object.keys(choice).length !== 2 ||
+          !("executor" in choice && "revision" in choice)
+        )
+          throw new Refusal("invalid", "Invalid choice.");
+      }
+      const executor = agent ? assigned.get(String(input.agent)) : executorOf(input);
+      const state = executor && plans.get(executor);
+      if (!executor || !state || !executors.some((e) => e.executor === executor)) {
+        if (method === "status") return { state: "unsupported" };
+        throw new Refusal("unavailable", "No plan.");
+      }
+      const target = JSON.stringify(agent ? { agent: input.agent } : { choice: input.choice });
+      const current = attempts.get(executor);
+      const own =
+        current?.ready && current.socket === socket && current.target === target
+          ? current
+          : undefined;
+      if (method === "status")
+        return state === "pending" && own ? { state, attempt: own.attempt } : { state };
+      if (method === "start" && state !== "signed_in" && state !== "pending") {
+        const attempt = randomUUID();
+        const delayed = replies.get("$plan.start");
+        const next = { socket, target, attempt, previous: state, ready: !delayed };
+        attempts.set(executor, next);
+        // An early provider event exposes pending before the Gateway can bind the attempt.
+        if (delayed)
+          void delayed.released.then(() => {
+            next.ready = true;
+          });
+        plans.set(executor, "pending");
+        catalogChanged();
+        // The Gateway keeps the provider's start result on the calling connection.
+        return {};
+      }
+      if (method === "cancel") {
+        if (state !== "pending" || !own || own.attempt !== input.attempt) {
+          planCancellations.rejected++;
+          throw new Refusal("unavailable", "Sign-in changed.");
+        }
+        planCancellations.accepted++;
+        attempts.delete(executor);
+        plans.set(executor, own.previous);
+        catalogChanged();
+        return {};
+      }
+      if (method === "logout" && state === "signed_in") {
+        plans.set(executor, "signed_out");
+        catalogChanged();
+        return { revoked: true };
+      }
+      throw new Refusal("invalid", "Unavailable action.");
+    }
     if (management[slot]) {
       const iface = INTERFACES[slot] as Interface;
       const spec = iface.methods[method] as Spec;
@@ -1721,6 +1845,8 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
       if (message.op === "hello") return socket.send(JSON.stringify({ op: "hello" }));
       if (message.op === "subscribe") {
         subscribers.add({ socket, sub: message.sub, slot: message.slot, event: message.event });
+        if (message.slot === "$catalog" && message.event === "changed")
+          socket.send(JSON.stringify({ sub: message.sub, payload: {} }));
         return;
       }
       if (message.op === "unsubscribe") {
@@ -1730,11 +1856,22 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
       }
       if (message.op !== "call") return;
       const input = (message.input ?? {}) as Record<string, unknown>;
-      calls.push({ slot: message.slot, method: message.method, input });
+      // Never put a cancellation operation in call records or assertion output.
+      const recorded = { ...input };
+      if (message.slot === "$plan") delete recorded.attempt;
+      calls.push({ slot: message.slot, method: message.method, input: recorded });
       const answer = () => {
         try {
-          const result = person(message.slot, message.method, input);
-          socket.send(JSON.stringify({ id: message.id, result }));
+          const result = person(socket, message.slot, message.method, input);
+          const reply = replies.get(`${message.slot}.${message.method}`);
+          const send = () => {
+            if (socket.readyState === 1) socket.send(JSON.stringify({ id: message.id, result }));
+          };
+          if (reply) {
+            replies.delete(`${message.slot}.${message.method}`);
+            reply.captured();
+            void reply.released.then(send);
+          } else send();
         } catch (error) {
           const refusal = error as Refusal;
           socket.send(
@@ -1760,6 +1897,8 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
     });
     socket.on("close", () => {
       for (const s of subscribers) if (s.socket === socket) subscribers.delete(s);
+      for (const [executor, task] of attempts)
+        if (task.socket === socket) attempts.delete(executor);
     });
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -1816,11 +1955,39 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
     offerUnit(unit: Units["units"][number]) {
       units = [...units, unit];
     },
+    /** Publish a change independently of actors, including on delayed discovery. */
+    setExecutors(next: typeof executors) {
+      for (const { executor, revision } of executors) {
+        if (!next.some((e) => e.executor === executor && e.revision === revision))
+          attempts.delete(executor);
+      }
+      executors = next;
+      catalogChanged();
+    },
+    planCancellations,
+    setPlan(executor: string, state: PlanState) {
+      attempts.delete(executor);
+      plans.set(executor, state);
+      catalogChanged();
+    },
+    enablePairing() {
+      pairing = true;
+    },
+    /** Hold just the next already-computed reply and let later reads pass it. */
+    holdReply(name: string) {
+      let release = () => {};
+      let captured = () => {};
+      const ready = new Promise<void>((done) => (captured = done));
+      const released = new Promise<void>((done) => (release = done));
+      replies.set(name, { captured, released });
+      return { ready, release };
+    },
     /** What an agent can be built from comes to be this: its bases, units and templates. */
     setCatalog(next: { bases: Creatable[]; units: Units["units"]; templates: Template[] }) {
       creatables = next.bases;
       units = next.units;
       templates = [...next.templates];
+      catalogChanged();
     },
     /** Nothing is listed: no templates, no skills, no connections. */
     emptyLists() {

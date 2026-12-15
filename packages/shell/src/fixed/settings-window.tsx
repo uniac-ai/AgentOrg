@@ -3,7 +3,7 @@
 // the top line beside the close. It opens on the section last looked at. On a phone it takes the
 // screen: the sections first, then a section with a way back.
 import { ChevronLeftIcon, PlusIcon, XIcon } from "lucide-react";
-import { createContext, useContext, useLayoutEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   backToSections,
   closeSettings,
@@ -20,6 +20,7 @@ import {
   DialogTitle,
 } from "../ui/dialog.tsx";
 import { McpsPage } from "./mcps-page.tsx";
+import { type Offer, Offered } from "./settings-offer.ts";
 import { SettingsPage } from "./settings-page.tsx";
 import { SkillsPage } from "./skills-page.tsx";
 import { TemplatesPage } from "./templates-page.tsx";
@@ -31,24 +32,6 @@ const SECTIONS: { id: SettingsSection; title: string }[] = [
   { id: "providers", title: "Providers" },
   { id: "account", title: "Account" },
 ];
-
-/** What a section offers, by its name. */
-interface Offer {
-  label: string;
-  run(): void;
-}
-const Offered = createContext<(offer?: Offer) => void>(() => {});
-/** The section drawn in the window offers this on the window's top line. */
-export function useOffer(label: string, run: () => void) {
-  const offer = useContext(Offered);
-  const latest = useRef(run);
-  latest.current = run;
-  // Before anything is painted, so a section and what it offers change as one.
-  useLayoutEffect(() => {
-    offer({ label, run: () => latest.current() });
-    return () => offer(undefined);
-  }, [offer, label]);
-}
 
 export function SettingsWindow() {
   const { open, section, focus, adding, listing } = useSettings();

@@ -1,43 +1,69 @@
 // The stack being built in the Create window. It lasts as long as the window is open.
+import type { creation } from "@agentorg/interfaces";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
-import { api, useLoad } from "../data.ts";
+import type { z } from "zod";
+import { api, catalogVersion, useLoad } from "../data.ts";
 import {
+  answerBase,
   type Catalog,
   type CatalogBase,
   type CatalogUnit,
+  currentOffer,
   type Draft,
   type DraftUnit,
   draftFrom,
+  type Offer,
+  refreshAgent,
   type StackProblem,
   type Template,
   toTemplate,
 } from "./stack.ts";
 
-const EMPTY: Catalog = { bases: [], units: [], templates: [] };
+const EMPTY: Catalog = { bases: [], units: [], templates: [], offers: [] };
 
 /** The template Create opens on: the Assistant, where the catalog has one. */
 const assistantOf = (catalog: Catalog) =>
   catalog.templates.find((t) => t.id === "assistant") ??
   catalog.templates.find((t) => t.title.toLowerCase() === "assistant");
 
+type Creator = typeof creation.methods;
+export function callCreation<M extends keyof Creator>(
+  method: M,
+  input: z.input<Creator[M]["input"]>,
+) {
+  return api.call<z.output<Creator[M]["output"]>>("creation", method, input);
+}
+
 function readCatalog(): Promise<Catalog> {
   return Promise.all([
     api.call<Pick<Catalog, "bases" | "units">>("agents", "units"),
     api.call<Pick<Catalog, "templates">>("agents", "templates"),
-  ]).then(([units, templates]) => ({ ...units, ...templates }));
+    callCreation("catalog", {}),
+  ]).then(([units, templates, offers]) => ({ ...units, ...templates, offers: offers.bases }));
 }
 
 function useBuildingState() {
   // Saving a template raises no event: `version` reads them again.
   const [version, setVersion] = useState(0);
-  const read = useLoad(readCatalog, ["actors"], [version]);
-  const catalog = read.value ?? EMPTY;
+  // Apply the three replies together. An event supersedes even a computed, delayed reply.
+  const read = useLoad(
+    async () => {
+      const stamp = catalogVersion();
+      const catalog = await readCatalog();
+      return { stamp, version, catalog };
+    },
+    ["catalog"],
+    [version],
+  );
+  const [catalog, setCatalog] = useState(EMPTY);
+  const current = () =>
+    api.connection === "open" &&
+    read.value?.stamp === catalogVersion() &&
+    read.value.version === version &&
+    read.value.catalog === catalog;
   const reread = () => setVersion((was) => was + 1);
-  const [held, setDraft] = useState<Draft>();
+  const [draft, setDraft] = useState<Draft>();
   const [open, setOpen] = useState(false);
-  // An empty stack started before the bases were read stands on the first of them once they are.
-  const first = catalog.bases[0];
-  const draft = held && !held.base && !held.from && first ? { ...held, base: first } : held;
   const keys = useRef(0);
   const nextKey = () => ++keys.current;
   /**
@@ -52,13 +78,25 @@ function useBuildingState() {
     /** It starts from the Assistant, as the catalog read by then has it. */
     assistant: boolean;
     mode: Draft["mode"];
-    was: Catalog | undefined;
   }>();
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new read, or none to be had, is the sign.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only an opening or a new read applies.
   useEffect(() => {
-    if (!opening || (read.value === opening.was && !read.error)) return;
-    setDraft(draftFrom(fromOf(opening), catalog, opening.mode, nextKey));
-    setOpening(undefined);
+    const result = read.value;
+    if (
+      !read.error &&
+      (!result || result.stamp !== catalogVersion() || result.version !== version)
+    ) {
+      return;
+    }
+    const next = result?.catalog ?? catalog;
+    if (result) setCatalog(next);
+    if (opening) {
+      const from = opening.assistant ? assistantOf(next) : opening.template;
+      setDraft(draftFrom(from, next, opening.mode, nextKey));
+      setOpening(undefined);
+    } else if (result && open) {
+      setDraft((was) => was && refreshAgent(was, next));
+    }
   }, [opening, read.value, read.error]);
 
   /** Any change makes what was found wrong with the stack out of date. */
@@ -77,16 +115,12 @@ function useBuildingState() {
     // stack is drawn from when they are.
     if (!open || opening) {
       setDraft(undefined);
-      setOpening({ template, assistant, mode, was: opening ? opening.was : read.value });
+      setOpening({ template, assistant, mode });
       if (!open) reread();
       setOpen(true);
       return;
     }
-    const next = draftFrom(fromOf({ template, assistant }), catalog, mode, nextKey);
-    setDraft((was) => ({
-      ...next,
-      ...(mode === "agent" && open && was ? { name: was.name, purpose: was.purpose } : {}),
-    }));
+    setDraft(draftFrom(fromOf({ template, assistant }), catalog, mode, nextKey, draft));
     setOpen(true);
   };
 
@@ -105,12 +139,17 @@ function useBuildingState() {
     open,
     /** The window opens to make an agent, from the Assistant where there is one. */
     show: () => start(undefined, "agent", true),
-    hide: () => setOpen(false),
+    current,
+    hide() {
+      setOpening(undefined);
+      setOpen(false);
+    },
     start: (template?: Template, mode?: Draft["mode"]) => start(template, mode),
     setText: (text: Partial<Pick<Draft, "name" | "purpose">>) => change(() => text),
-    setBase: (base: CatalogBase) => change(() => ({ base, answers: {} })),
-    setAnswer: (id: string, value: string) =>
-      change((was) => ({ answers: { ...was.answers, [id]: value } })),
+    setBase: (base: CatalogBase) =>
+      change((was) => refreshAgent({ ...was, base, answers: {} }, catalog)),
+    setAnswer: (id: string, value: string) => change((was) => answerBase(was, id, value)),
+    setExecutor: (offer: Offer) => change((was) => refreshAgent(was, catalog, offer)),
     /** On the end of the stack, or just above the unit that needs it. */
     addUnit(unit: CatalogUnit, before?: number) {
       const entry = {
@@ -146,18 +185,20 @@ function useBuildingState() {
         )
         .then(reread),
     removeTemplate: (id: string) => api.call("agents", "removeTemplate", { id }).then(reread),
-    /** Reads the units again. True if a unit in the stack changed: it's then drawn as it now is. */
+    /** The displayed stack and exact offer must still be current after the submit-time read. */
     async refreshUnits() {
-      const { units } = await api.call<Pick<Catalog, "units">>("agents", "units");
-      const freshOf = (u: DraftUnit) =>
-        units.find((c) => c.provider === u.unit?.provider && c.id === u.id);
-      const stale = draft?.units.some((u) => {
-        const fresh = freshOf(u);
-        return fresh && JSON.stringify(fresh) !== JSON.stringify(u.unit);
-      });
-      if (!stale) return false;
+      if (!draft || !current()) return true;
+      const latest = await readCatalog();
+      if (!current()) return true;
+      const fresh = refreshAgent(draft, latest);
+      if (
+        currentOffer(draft, latest) &&
+        JSON.stringify(fresh.execution) === JSON.stringify(draft.execution) &&
+        JSON.stringify(fresh.units) === JSON.stringify(draft.units)
+      )
+        return false;
+      change(() => ({}));
       reread();
-      change((was) => ({ units: was.units.map((u) => ({ ...u, unit: freshOf(u) ?? u.unit })) }));
       return true;
     },
     setProblems: (problems: StackProblem[]) =>

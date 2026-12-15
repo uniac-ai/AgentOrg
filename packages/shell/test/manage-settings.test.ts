@@ -173,7 +173,7 @@ test(
               "ChatGPT",
               "Signed out",
               "This ChatGPT account isn't eligible to use its plan in this app.",
-              "Use another account",
+              "Continue with ChatGPT",
             ],
       );
       // The same way in as the banner's, under the words, as wide as they have room for: the

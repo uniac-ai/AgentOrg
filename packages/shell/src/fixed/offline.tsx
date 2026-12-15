@@ -5,11 +5,22 @@
 // the blur, and the page under it is inert (see `useOffline`), so nothing under it is pressed by
 // accident.
 import { RotateCwIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { useWaited } from "../app.tsx";
 import { api, useConnection } from "../data.ts";
 import GradualBlur from "../ui/gradual-blur.tsx";
+
+/** Whether `on` has held for a moment: a quick connection shows nothing in between. */
+function useWaited(on: boolean, ms = 400): boolean {
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    setWaited(false);
+    if (!on) return;
+    const timer = setTimeout(() => setWaited(true), ms);
+    return () => clearTimeout(timer);
+  }, [on, ms]);
+  return waited;
+}
 
 /** Whether the service has been out of reach for a moment: a quick reconnection shows nothing. */
 export const useOffline = () => useWaited(useConnection() === "connecting");

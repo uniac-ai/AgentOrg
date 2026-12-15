@@ -36,7 +36,7 @@ export const moved = async (page: Page, was: number) => {
   return (await ring(page)).chosen;
 };
 export const sent = (gateway: Gateway) =>
-  gateway.calls.findLast((c) => c.method === "create")?.input as
+  gateway.calls.findLast((c) => c.slot === "creation" && c.method === "create")?.input.request as
     | { name?: string; avatar?: string; purpose?: string }
     | undefined;
 export const picture = (avatar: string) =>

@@ -119,7 +119,7 @@ test(
     await banner(page)
       .getByRole("heading", { name: "This ChatGPT account can't be used" })
       .waitFor();
-    await banner(page).getByRole("button", { name: "Use another account" }).waitFor();
+    await banner(page).getByRole("button", { name: "Continue with ChatGPT" }).waitFor();
     await height();
     assert.deepEqual(heights, [48, 48, 48, 48, 48]);
     // The wait ended as the account said where it stands: the late answer goes nowhere.

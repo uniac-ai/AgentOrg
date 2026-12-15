@@ -157,7 +157,8 @@ test(
     assert.equal(await create.isDisabled(), false);
     await create.click();
     await page.waitForURL(/#\/team\/a-6$/);
-    const sent = gateway.calls.find((c) => c.method === "create")?.input as {
+    const sent = gateway.calls.find((c) => c.slot === "creation" && c.method === "create")?.input
+      .request as {
       name: string;
       purpose?: string;
     };
@@ -171,8 +172,10 @@ test(
     await named(page, "Create").click();
     await page.waitForURL(/#\/team\/a-7$/);
     assert.equal(
-      (gateway.calls.findLast((c) => c.method === "create")?.input as { name?: string } | undefined)
-        ?.name,
+      (
+        gateway.calls.findLast((c) => c.slot === "creation" && c.method === "create")?.input
+          .request as { name?: string } | undefined
+      )?.name,
       second,
     );
     // A template is offered none, and waits for one.
@@ -222,7 +225,7 @@ test(
     const foot = panel(page).locator("footer");
     const sentence = "Agents can't work until you sign in with ChatGPT.";
     await foot.getByText(sentence).waitFor();
-    gateway.refuseNext("agents.create", "failed", "The provider isn't connected.");
+    gateway.refuseNext("creation.create", "failed", "The provider isn't connected.");
     await panel(page).getByLabel("Name").fill("Solo");
     await named(page, "Create").click();
     const said = panel(page).getByRole("alert");

@@ -135,7 +135,7 @@ test(
       .waitFor();
     assert.equal(gateway.calls.filter((c) => c.method === "create").length, 0);
     gateway.findProblems([]);
-    gateway.refuseNext("agents.create", "failed", "The provider isn't connected.");
+    gateway.refuseNext("creation.create", "failed", "The provider isn't connected.");
     await panel(page).getByLabel("Name").fill("Solo two");
     assert.equal(await said.count(), 0, "a change clears them");
     await create.click();

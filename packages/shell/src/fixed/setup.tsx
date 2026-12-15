@@ -34,6 +34,7 @@ import {
 } from "./data.ts";
 import { ConfirmDelete } from "./delete-dialog.tsx";
 import { Nothing, Section, TroubleDot, WhereIcon } from "./parts.tsx";
+import { usePlan } from "./plan.tsx";
 import { answersOf, type CatalogUnit, type Secrets, unitInput, type Values } from "./stack.ts";
 import { type Applied, replaceUnit, UnitWindow } from "./unit-window.tsx";
 import { useAgents } from "./watch.tsx";
@@ -439,6 +440,7 @@ function McpRow({
 
 /** The agent's model, as its provider says it: there only while the agent runs. */
 function ModelPicker({ agent }: { agent?: string }) {
+  const plan = usePlan(agent ? { agent } : undefined);
   const [changed, setChanged] = useState(0);
   const act = useAct();
   const models = useLoad(
@@ -478,6 +480,9 @@ function ModelPicker({ agent }: { agent?: string }) {
           ))}
         </SelectContent>
       </Select>
+      {plan.state && plan.state !== "unsupported" && (
+        <div className="mt-1 text-xs text-muted-foreground">ChatGPT Plan</div>
+      )}
       {act.failed && (
         <p role="alert" className="mt-1 text-[13px] text-[var(--bad)]">
           {act.failed}

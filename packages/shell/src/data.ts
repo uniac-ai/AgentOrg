@@ -4,11 +4,13 @@ import { Api, type Connection } from "./api.ts";
 export const api = new Api();
 
 /** What the shell reads, each told to read again by its own events. */
-export type Topic = "actors" | "bindings" | "login";
+export type Topic = "actors" | "bindings" | "login" | "catalog" | "plan";
 const versions: Record<Topic, number> = {
   actors: 0,
   bindings: 0,
   login: 0,
+  catalog: 0,
+  plan: 0,
 };
 const listeners = new Set<() => void>();
 let snapshot = { ...versions };
@@ -35,11 +37,19 @@ on("audit", "appended", ["bindings"], (entry?: unknown) => {
   for (const [pattern, topic] of AUDITED) if (pattern.test(kind)) bump(topic);
 });
 // Made, started, stopped, closed, its process gone, a channel admitted or dropped.
-on("actors", "changed", ["actors"]);
+on("actors", "changed", ["actors", "catalog"]);
+// Installed before the first read. The Gateway sends an initial event and another after publication.
+on("$catalog", "changed", ["catalog"]);
+/** Check immediately after an await, including the interval before React renders the event. */
+export const catalogVersion = () => versions.catalog;
+// A provider's pending event can precede the Gateway recording who may cancel. Re-read
+// plan status across this tab after the action settles, even if its card has been reopened.
+export const planVersion = () => versions.plan;
+export const refreshPlans = () => bump("plan");
 on("login", "changed", ["login"]);
 // A new connection: everything may have changed while it was down.
 api.watch((connection) => {
-  if (connection === "open") bump("actors", "bindings", "login");
+  if (connection === "open") bump("actors", "bindings", "login", "catalog");
 });
 
 export function useConnection(): Connection {

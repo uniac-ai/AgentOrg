@@ -103,9 +103,7 @@ export function SignInButton({ className = "" }: { className?: string }) {
         ? "Waiting for ChatGPT…"
         : login === "starting"
           ? "ChatGPT is starting…"
-          : login === "ineligible"
-            ? "Use another account"
-            : "Continue with ChatGPT"}
+          : "Continue with ChatGPT"}
     </Button>
   );
 }

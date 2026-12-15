@@ -19,8 +19,8 @@ import {
   SparklesIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { api, closeSettings, go, openSettings } from "../data.ts";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { closeSettings, go, openSettings } from "../data.ts";
 import { Button } from "../ui/button.tsx";
 import {
   Dialog,
@@ -43,14 +43,19 @@ import { Input } from "../ui/input.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select.tsx";
 import type { Pair } from "./avatar-ring.ts";
 import { AvatarRow } from "./avatar-row.tsx";
-import { useBuilding } from "./building.tsx";
+import { callCreation, useBuilding } from "./building.tsx";
 import { useAct } from "./data.ts";
+import { ExecutionPicker } from "./execution-picker.tsx";
 import { Face } from "./face.tsx";
 import { FormField } from "./form.tsx";
 import { needsOf, useLogin } from "./login.tsx";
+import { ConnectPlan, usePlan } from "./plan.tsx";
 import { Rail, type RailSection } from "./rail.tsx";
 import {
+  basesFor,
   type CatalogUnit,
+  canPickBase,
+  currentOffer,
   type DraftUnit,
   givesOf,
   isReady,
@@ -294,7 +299,7 @@ function TypedInPlace({
         placeholder={says}
         readOnly={!draft}
         onChange={(e) => setText({ purpose: e.target.value.replace(/\n/g, " ") })}
-        className={`${inPlace} mt-1 field-sizing-content max-h-10 resize-none overflow-hidden text-[13px] leading-5 text-muted-foreground placeholder:text-muted-foreground ${compact ? "max-sm:mt-0 max-sm:line-clamp-1" : ""}`}
+        className={`${inPlace} mt-1 field-sizing-content max-h-10 resize-none overflow-y-auto placeholder-shown:max-h-none text-[13px] leading-5 text-muted-foreground placeholder:text-muted-foreground ${compact ? "max-sm:mt-0 max-sm:line-clamp-1" : ""}`}
       />
     </>
   );
@@ -454,36 +459,66 @@ function TemplateBadge() {
  * service's words: the only place a unit's state shows.
  */
 function CreateCard() {
-  const { draft, hide, refreshUnits, setProblems } = useBuilding();
+  const {
+    draft,
+    catalog,
+    current,
+    catalogRead,
+    open,
+    hide,
+    refreshUnits,
+    setProblems,
+    setExecutor,
+  } = useBuilding();
   const { taken, loaded } = useTaken();
   // The avatar in the middle of the row, with its name: none until the agents are read.
   const [chosen, setChosen] = useState<Pair>();
   const { named } = useCardWords(chosen?.name);
   const act = useAct();
-  // Made while signed out of the model account, an agent can't work yet: the foot says so.
-  const needs = needsOf(useLogin());
-  // What its units still need isn't asked here: Create's check says what can't be made.
-  const ready = !!draft?.base && !!named && draft.units.every((u) => u.unit);
+  const offer = draft && currentOffer(draft, catalog);
+  const plan = usePlan(offer && { choice: offer.choice });
+  const login = useLogin();
+  const needs = plan.state === "unsupported" ? needsOf(login) : undefined;
+  const available = current() && !!offer;
+  const ready =
+    available &&
+    plan.ready &&
+    !!named &&
+    !!draft?.base &&
+    draft.units.every((u) => u.unit) &&
+    draft.base.asks.every((ask) => ask.optional || draft.answers[ask.id]?.trim());
+  // Editing, switching providers, closing or losing a publication cancels an unfinished check.
+  const attempt = useRef(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: invalidate before the next submit, even on unmount.
+  useLayoutEffect(() => {
+    return () => {
+      attempt.current++;
+    };
+  }, [draft, chosen, open, ready]);
   const finish = () => {
-    if (!draft || !ready) return;
+    if (!draft || !ready || !offer || act.busy || !plan.current()) return;
+    const ticket = ++attempt.current;
+    const valid = () => ticket === attempt.current && current() && plan.current();
     const name = nameOf(draft, chosen?.name ?? "");
     const purpose = draft.purpose.trim();
     const stack = toStack(draft);
+    const { choice } = offer;
     act.run(async () => {
-      // A form can change while it's open: what it gives is shown as it now is before it's used.
-      if (await refreshUnits()) return;
-      const { problems } = await api.call<{ problems: StackProblem[] }>("agents", "check", {
-        stack,
-      });
+      if ((await refreshUnits()) || !valid()) return;
+      const { problems } = await callCreation("check", { choice, stack });
+      if (!valid()) return;
       if (problems.length > 0) {
         setProblems(problems);
         return;
       }
-      const { agent } = await api.call<{ agent: string }>("agents", "create", {
-        stack,
-        name,
-        ...(purpose ? { purpose } : {}),
-        ...(chosen ? { avatar: chosen.avatar } : {}),
+      const { agent } = await callCreation("create", {
+        choice,
+        request: {
+          stack,
+          name,
+          ...(purpose ? { purpose } : {}),
+          ...(chosen ? { avatar: chosen.avatar } : {}),
+        },
       });
       // It closes, and Settings too if it was opened over it: the new agent is shown in Team.
       hide();
@@ -492,6 +527,16 @@ function CreateCard() {
     });
   };
   const refused = act.failed ?? draft?.problems.map((p) => p.message).join(" ");
+  const status = catalogRead.error
+    ? "Couldn’t load providers."
+    : !current()
+      ? undefined
+      : !offer
+        ? draft?.execution
+          ? "Selected provider unavailable."
+          : "No providers connected."
+        : (plan.problem ?? needs);
+  const action = "h-10 rounded-full px-6 text-[15px] [@media(max-height:400px)]:h-9";
   return (
     <form
       aria-label="Create"
@@ -505,7 +550,7 @@ function CreateCard() {
       <DialogDescription className="sr-only">
         The template it starts from, its avatar and name, and what it's for
       </DialogDescription>
-      <header className="flex h-14 shrink-0 items-center justify-between gap-2 px-3">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 px-3 [@media(max-height:540px)]:h-11">
         <TemplateBadge />
         <DialogClose asChild>
           <Button type="button" variant="ghost" size="icon-sm" aria-label="Close">
@@ -522,6 +567,11 @@ function CreateCard() {
         <div className="mt-3 w-full min-w-0 shrink-0 px-10 text-center max-[30rem]:px-6">
           <TypedInPlace offered={chosen?.name} />
         </div>
+        {draft && (draft.base?.asks.length || canPickBase(draft, catalog)) ? (
+          <div className="mt-3 shrink-0 px-6">
+            <BaseOptions />
+          </div>
+        ) : null}
         {refused && (
           <p
             role="alert"
@@ -531,19 +581,26 @@ function CreateCard() {
           </p>
         )}
       </div>
-      <footer className="flex min-h-[92px] shrink-0 flex-col items-center gap-3 px-10 pt-6 pb-7">
-        {draft && needs && (
-          <span className="text-center text-[13px] text-muted-foreground">{needs}</span>
+      <footer className="flex shrink-0 flex-col items-center pt-6 [@media(max-height:540px)]:pt-4 [@media(max-height:400px)]:pt-2">
+        {draft && status && !refused && (
+          <span role="status" className="mb-3 px-6 text-center text-[13px] text-muted-foreground">
+            {status}
+          </span>
         )}
-        {draft && (
-          <Button
-            type="submit"
-            disabled={!ready || act.busy}
-            className="h-10 rounded-full px-6 text-[15px]"
-          >
-            Create
-          </Button>
-        )}
+        {draft &&
+          (available && plan.needsLogin ? (
+            <ConnectPlan
+              plan={plan}
+              name={draft.execution?.label ?? offer.executorName}
+              onStart={() => setExecutor(offer)}
+              className={action}
+            />
+          ) : (
+            <Button type="submit" disabled={!ready || act.busy} className={action}>
+              Create
+            </Button>
+          ))}
+        <ExecutionPicker />
       </footer>
     </form>
   );
@@ -812,7 +869,8 @@ function BaseOptions() {
   const { catalog, draft, setAnswer, setBase } = useBuilding();
   if (!draft) return null;
   const { base } = draft;
-  const choosable = !draft.from && catalog.bases.length > 1;
+  const bases = basesFor(draft, catalog);
+  const choosable = canPickBase(draft, catalog);
   // The one there is, asking nothing: its name and what it is.
   const named = (
     <div className="px-3 text-[15px]">
@@ -829,7 +887,7 @@ function BaseOptions() {
         <Select
           value={base ? `${base.provider}/${base.id}` : ""}
           onValueChange={(next) => {
-            const found = catalog.bases.find((b) => `${b.provider}/${b.id}` === next);
+            const found = bases.find((b) => `${b.provider}/${b.id}` === next);
             if (found) setBase(found);
           }}
         >
@@ -837,7 +895,7 @@ function BaseOptions() {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {catalog.bases.map((b) => (
+            {bases.map((b) => (
               <SelectItem key={`${b.provider}/${b.id}`} value={`${b.provider}/${b.id}`}>
                 {b.title}
               </SelectItem>
@@ -854,6 +912,7 @@ function BaseOptions() {
           </FieldLabel>
           <Input
             id={`base-${ask.id}`}
+            disabled={draft.mode === "agent" && !currentOffer(draft, catalog)}
             value={draft.answers[ask.id] ?? ""}
             onChange={(e) => setAnswer(ask.id, e.target.value)}
           />

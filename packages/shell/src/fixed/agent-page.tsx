@@ -19,6 +19,7 @@ import { Face, MARK } from "./face.tsx";
 import { needsOf, useLogin } from "./login.tsx";
 import { Overview } from "./overview.tsx";
 import { Section } from "./parts.tsx";
+import { AgentPlan } from "./plan.tsx";
 import { Setup } from "./setup.tsx";
 import { replaceUnit, UnitWindow } from "./unit-window.tsx";
 import { facedOf, useAgents } from "./watch.tsx";
@@ -164,6 +165,7 @@ export function AgentPage({
             </Button>
           )}
         </div>
+        {!off && <AgentPlan agent={id} name={entry.name} />}
         {/* One thing to show needs no tabs. */}
         {tabs.length > 1 ? (
           <div role="tablist" aria-label={entry.name} className="mt-4 flex gap-6 border-b">

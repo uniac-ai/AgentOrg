@@ -80,7 +80,9 @@ test(
     await panel(page).getByLabel("What it's for").fill("Keeps dependencies current");
     await panel(page).getByRole("button", { name: "Create", exact: true }).click();
     await page.waitForURL(/#\/team\/a-6$/);
-    const { avatar, ...rest } = gateway.calls.find((c) => c.method === "create")?.input ?? {};
+    const call = gateway.calls.find((c) => c.slot === "creation" && c.method === "create");
+    assert.deepEqual(call?.input.choice, { executor: "willow", revision: "r1" });
+    const { avatar, ...rest } = (call?.input.request ?? {}) as Record<string, unknown>;
     assert.match(String(avatar), /^v1[a-z0-9.-]*$/, "the avatar chosen, as its string");
     assert.deepEqual(rest, {
       stack: {
@@ -99,7 +101,7 @@ test(
 );
 
 test(
-  "in Create only the name, what it's for, the avatar and the template can change: what it can do is shown beside the card, each unit by its logo and its name, and no field of a unit is a control",
+  "in Create only the name, what it's for, the avatar, the template and the executor can change: what it can do is shown beside the card, each unit by its logo and its name, and no field of a unit is a control",
   withGateway(async (gateway) => {
     const page = await open(gateway);
     await create(page);
@@ -114,7 +116,7 @@ test(
         .filter((e) => e.getBoundingClientRect().width > 0)
         .map((e) => e.getAttribute("aria-label")),
     );
-    assert.deepEqual(controls, ["Name", "What it's for"]);
+    assert.deepEqual(controls, ["Name", "What it's for", "Execution provider"]);
     const can = detail(page);
     assert.deepEqual(
       (await can.getByRole("listitem").allInnerTexts()).map((text) => text.split("\n")[0]),

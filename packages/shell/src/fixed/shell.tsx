@@ -13,7 +13,6 @@ import {
   XIcon,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { USAGE } from "../app.tsx";
 import { api, go, openSettings, useRoute, useSettings } from "../data.ts";
 import { Button } from "../ui/button.tsx";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip.tsx";
@@ -26,6 +25,7 @@ import { ComputerViews } from "./computer.tsx";
 import { ComputersProvider } from "./computers.tsx";
 import { Layer } from "./layer.tsx";
 import { LoginProvider, type LoginStatus, SignInBanner } from "./login.tsx";
+import { USAGE } from "./notice.ts";
 import { Offline, useOffline } from "./offline.tsx";
 import { SIDE_PART } from "./page-frame.tsx";
 import { PresenceProvider } from "./presence.tsx";
