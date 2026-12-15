@@ -38,6 +38,10 @@ export type Store = {
 interface Registration {
   hostId: string;
   clientId?: string;
+  /** The verified identity that may use this registration, even after sign-out. */
+  sub?: string;
+  /** Renew permission on the next explicit request, even if the owner cancelled a retry. */
+  needsConsent?: boolean;
 }
 /** One sign-in, kept as one value: the client it was issued to, its tokens, and who it is. */
 interface Credential {
@@ -62,7 +66,7 @@ interface Pending {
 }
 
 /** How long a started sign-in can be completed, how many can wait, and how early to refresh. */
-const PENDING_FOR = 10 * 60_000;
+export const PENDING_FOR = 10 * 60_000;
 const MAX_PENDING = 16;
 const REFRESH_BEFORE = 5 * 60_000;
 
@@ -71,7 +75,7 @@ export const notSignedIn = () =>
 export const notEligible = () =>
   new Refused(
     "ineligible",
-    "This ChatGPT account isn't eligible to use its plan in this app. Signing in again won't change that.",
+    "This ChatGPT account does not currently have plan access in this app.",
   );
 const unreachable = () =>
   new Refused("unavailable", "OpenAI couldn't be reached. Try again later.");
@@ -100,10 +104,21 @@ export function createAccount(options: {
   store: Store;
   changed(state: State): void;
   now?: () => number;
+  /** The provider-owned flow can report a verified identity without Plan access. */
+  keepIneligible?: boolean;
 }) {
   const { fetch, store, changed } = options;
   const now = options.now ?? Date.now;
   const pending = new Map<string, Pending>();
+  let login = new AbortController();
+  function cancel() {
+    pending.clear();
+    login.abort();
+    login = new AbortController();
+  }
+  function current(signal: AbortSignal) {
+    if (signal.aborted) throw new Refused("expired", "This sign-in has ended.");
+  }
   let issuer: Promise<Issuer> | undefined;
   let refreshing: Promise<Credential> | undefined;
   /** Bumped by every sign-in and sign-out, so a refresh that lands after one is dropped. */
@@ -140,7 +155,11 @@ export function createAccount(options: {
     return fresh;
   };
   const stateOf = (held: Credential | undefined): State =>
-    !held ? "signed_out" : held.ineligible ? "ineligible" : "signed_in";
+    !held
+      ? "signed_out"
+      : held.ineligible || !held.scopes.includes(PLAN_SCOPE)
+        ? "ineligible"
+        : "signed_in";
   const accountOf = (held: Credential) => ({
     ...(held.email === undefined ? {} : { email: held.email }),
     ...(held.plan === undefined ? {} : { plan: held.plan }),
@@ -177,6 +196,11 @@ export function createAccount(options: {
           const claims = await verify(next.idToken, { audience: held.clientId }).catch(
             () => undefined,
           );
+          if (claims && held.sub && claims.sub !== held.sub) {
+            discard(held.clientId, next.refreshToken);
+            if (started === generation) await clear();
+            throw notSignedIn();
+          }
           if (claims) kept = { ...kept, ...identity(claims) };
         }
         // Signed out or in again meanwhile: these tokens belong to nothing now.
@@ -185,11 +209,15 @@ export function createAccount(options: {
           throw notSignedIn();
         }
         await write("credential", kept);
+        if (stateOf(kept) === "ineligible") {
+          changed("ineligible");
+          throw notEligible();
+        }
         return kept;
       } catch (error) {
         if (error instanceof GrantError) {
           if (!TERMINAL.has(error.code))
-            throw new Refused("failed", `OpenAI refused to refresh the sign-in (${error.code}).`);
+            throw new Refused("failed", "OpenAI refused to refresh the sign-in.");
           if (started === generation) await clear();
           throw notSignedIn();
         }
@@ -203,19 +231,25 @@ export function createAccount(options: {
   };
 
   return {
+    cancel,
+
     async status() {
       const held = await credential();
       return held ? { state: stateOf(held), account: accountOf(held) } : { state: stateOf(held) };
     },
 
     async start({ redirectUri }: { redirectUri: string }) {
-      const { hostId, clientId = DYNAMIC_CLIENT } = await registration();
+      const { signal } = login;
+      const { hostId, clientId = DYNAMIC_CLIENT, needsConsent } = await registration();
+      current(signal);
       for (const [state, attempt] of pending)
         if (now() - attempt.at > PENDING_FOR || pending.size >= MAX_PENDING) pending.delete(state);
       const verifier = random(48);
       const state = random();
       const nonce = random();
       const redirect = address(new URL(redirectUri));
+      const challenge = await challengeOf(verifier);
+      current(signal);
       pending.set(state, { verifier, nonce, redirectUri, redirect, clientId, at: now() });
       const url = new URL(AUTHORIZE);
       url.search = new URLSearchParams({
@@ -224,17 +258,19 @@ export function createAccount(options: {
         redirect_uri: redirectUri,
         scope: SCOPES,
         resource: RESOURCE,
-        code_challenge: await challengeOf(verifier),
+        code_challenge: challenge,
         code_challenge_method: "S256",
         state,
         nonce,
         ext_agent_host_id: hostId,
         ...(clientId === DYNAMIC_CLIENT ? { agent_name_hint: AGENT_NAME } : {}),
+        ...(needsConsent ? { prompt: "consent" } : {}),
       }).toString();
       return { authorizeUrl: url.toString() };
     },
 
     async complete({ callbackUrl }: { callbackUrl: string }) {
+      const { signal } = login;
       let url: URL;
       try {
         url = new URL(callbackUrl);
@@ -258,20 +294,25 @@ export function createAccount(options: {
       const code = params.get("code");
       if (!code) throw new Refused("failed", "The callback carries no code.");
       const issued = params.get("client_id");
+      const saved = await registration();
+      current(signal);
       let clientId = attempt.clientId;
       if (clientId === DYNAMIC_CLIENT) {
-        if (!issued || issued === DYNAMIC_CLIENT)
+        if (!issued || issued === DYNAMIC_CLIENT || !/^[A-Za-z0-9._-]{1,256}$/.test(issued))
           throw new Refused(
             "failed",
             "OpenAI didn't issue a client id; registration isn't complete.",
           );
         clientId = issued;
+        // Registration succeeded even if the one-use code expires during the exchange.
+        await write("registration", { ...saved, clientId });
       } else if (issued !== null && issued !== clientId)
         throw new Refused("failed", "The callback names another client, so it was refused.");
+      current(signal);
       let granted: Grant;
       try {
         granted = await grant(
-          fetch,
+          (request) => fetch(request, { signal }),
           {
             grant_type: "authorization_code",
             client_id: clientId,
@@ -283,10 +324,10 @@ export function createAccount(options: {
         );
       } catch (error) {
         if (error instanceof GrantError)
-          throw new Refused("failed", `OpenAI refused the sign-in (${error.code}). Start again.`);
+          throw new Refused("failed", "OpenAI refused the sign-in. Start again.");
         throw unreachable();
       }
-      if (!granted.scopes.includes(PLAN_SCOPE)) {
+      if (!options.keepIneligible && !granted.scopes.includes(PLAN_SCOPE)) {
         discard(clientId, granted.refreshToken);
         throw new Refused("failed", "The sign-in wasn't granted ChatGPT plan usage.");
       }
@@ -306,22 +347,45 @@ export function createAccount(options: {
       }
       // A refresh still running belongs to the sign-in this one replaces, which is revoked.
       await refreshing?.catch(() => {});
-      generation++;
       const replaced = await credential();
-      if (replaced) discard(replaced.clientId, replaced.refreshToken);
+      const subject = saved.sub ?? replaced?.sub;
+      if (!claims.sub || typeof claims.sub !== "string" || (subject && subject !== claims.sub)) {
+        discard(clientId, granted.refreshToken);
+        throw new Refused("failed", "The verified account does not match this registration.");
+      }
       const held: Credential = { clientId, ...tokensOf(granted), ...identity(claims) };
-      await write("registration", { ...(await registration()), clientId });
-      await write("credential", held);
-      changed("signed_in");
+      try {
+        current(signal);
+        await write("registration", {
+          hostId: saved.hostId,
+          clientId,
+          sub: claims.sub,
+          ...(!held.scopes.includes(PLAN_SCOPE) ? { needsConsent: true } : {}),
+        });
+        current(signal);
+        generation++;
+        await write("credential", held);
+      } catch (error) {
+        discard(clientId, granted.refreshToken);
+        throw error;
+      }
+      if (replaced) discard(replaced.clientId, replaced.refreshToken);
+      current(signal);
+      changed(stateOf(held));
       return { account: accountOf(held) };
     },
 
-    async logout() {
+    async logout({ waitForRevocation = true } = {}) {
+      cancel();
       // A refresh still running would write its tokens back after the sign-out.
       await refreshing?.catch(() => {});
       const held = await credential();
       if (!held) return { revoked: true };
       await clear();
+      if (!waitForRevocation) {
+        discard(held.clientId, held.refreshToken);
+        return { revoked: false };
+      }
       const revoked = await issuerOf().then(
         (found) => revoke(fetch, found, held.clientId, held.refreshToken),
         () => false,
@@ -333,7 +397,7 @@ export function createAccount(options: {
     async token(stale = false): Promise<string> {
       const held = await credential();
       if (!held) throw notSignedIn();
-      if (held.ineligible) throw notEligible();
+      if (stateOf(held) === "ineligible") throw notEligible();
       if (!stale && held.expiresAt - REFRESH_BEFORE > now()) return held.accessToken;
       return (await refresh()).accessToken;
     },

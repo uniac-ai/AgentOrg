@@ -89,6 +89,7 @@ export async function fakeOpenAI() {
   const script: Script[] = [];
 
   const options = {
+    subject: "user-1",
     email: "person@example.com",
     plan: "plus",
     expiresIn: 3600,
@@ -151,7 +152,7 @@ export async function fakeOpenAI() {
       {
         iss: tamper === "issuer" ? "https://auth.example.com" : ISSUER,
         aud: tamper === "audience" ? "oaiapp_someone_else" : clientId,
-        sub: "user-1",
+        sub: options.subject,
         email: options.email,
         "https://api.openai.com/auth": { chatgpt_plan_type: options.plan },
         iat: now,

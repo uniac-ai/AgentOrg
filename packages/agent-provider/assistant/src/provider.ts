@@ -102,6 +102,8 @@ export interface ExecutorOptions {
 }
 
 export interface Executor {
+  /** The executor actor left the Hub. Assignments may still be draining. */
+  readonly closed: Promise<void>;
   /** Drain the assignments and release all ephemeral channels. */
   close(): Promise<void>;
 }
@@ -499,6 +501,7 @@ export async function startExecutor(options: ExecutorOptions): Promise<Executor>
     }
   });
   return {
+    closed: provider.closed,
     async close() {
       closing = true;
       await haltAll();

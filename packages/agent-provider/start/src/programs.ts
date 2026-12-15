@@ -31,6 +31,8 @@ export interface AgentsKit {
 }
 
 export interface AgentsOptions {
+  /** In distribution modes the provider owns sign-in and the Gateway grants plan separately. */
+  localLogin?: ChatGPTOptions["localLogin"];
   /** How ChatGPT's requests leave, instead of the network. For tests. */
   fetch?: ChatGPTOptions["fetch"];
   /**
@@ -47,6 +49,8 @@ export interface AgentsOptions {
 export interface Agents {
   chatgpt: string | undefined;
   executor: string | undefined;
+  /** First channel to disconnect. The host still runs the closers to drain both. */
+  readonly closed?: Promise<void>;
 }
 
 /**
@@ -77,6 +81,7 @@ export const CONTROL = {
 export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): Promise<Agents> {
   const { hubUrl, programLog, dirOf, identity, personSlot, closers, attempt } = kit;
 
+  const channels: Promise<void>[] = [];
   const chatgpt = await attempt("ChatGPT", async () => {
     const { actorId, credential } = await identity("chatgpt", "ChatGPT", []);
     const running = await startChatGPT({
@@ -84,11 +89,13 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
       actorId,
       credential,
       dir: dirOf("chatgpt"),
+      localLogin: options.localLogin,
       log: programLog,
       ...(options.fetch ? { fetch: options.fetch } : {}),
     });
     closers.unshift(() => running.close());
-    await personSlot("login", actorId, "login");
+    channels.push(running.closed);
+    if (options.localLogin === undefined) await personSlot("login", actorId, "login");
     return actorId;
   });
 
@@ -121,8 +128,9 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
         log: programLog,
       });
       closers.unshift(() => running.close());
+      channels.push(running.closed);
       return actorId;
     }));
 
-  return { chatgpt, executor };
+  return { chatgpt, executor, ...(channels.length ? { closed: Promise.race(channels) } : {}) };
 }
