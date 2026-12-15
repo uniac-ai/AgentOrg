@@ -9,7 +9,14 @@ import type { RecordOfAgent } from "./data.js";
 import { absent, type Choice, type Executors } from "./executors.js";
 import { roleBindings } from "./roles.js";
 
+type Handoff = {
+  actor: string;
+  close?(): void;
+  placed?(agent: string): void;
+};
+
 type Preparation = {
+  handoff: Handoff;
   caller: string;
   choice: Choice;
   model: string;
@@ -50,11 +57,12 @@ export function managedAgents(
   const { state } = hub;
   const committed = new WeakSet<RecordOfAgent>();
   const pending = new Map<string, Preparation>();
-  let preparing: { actor: string; close(): void } | undefined;
+  // A launched system keeps its manager route for fresh mounts. Local authority
+  // belongs only to the exact handoff and ends with its original channel.
+  let current: Handoff | undefined;
+  let manager: string | undefined;
   // A queued tree belongs to one uninterrupted management route.
   let delivery = 0;
-  let manager: string | undefined;
-  let onPlaced: ((agent: string) => void) | undefined;
   let closed = false;
 
   function cancel(provision: string) {
@@ -71,17 +79,20 @@ export function managedAgents(
     }
   }
 
-  function valid(item: Preparation) {
+  function admitted(handoff: Handoff) {
+    const { actor } = handoff;
     return (
       !closed &&
-      !!manager &&
-      hub.connected(manager) &&
-      hub.connected(item.caller) &&
-      state.isManager(manager) &&
-      state.holds(manager, "grants") &&
-      executors.current(item.choice) &&
-      roleBindings(state.bindings(manager), manager, provider, ["provider"]).complete
+      current === handoff &&
+      !!handoff.placed &&
+      hub.connected(actor) &&
+      state.isManager(actor) &&
+      state.holds(actor, "grants") &&
+      roleBindings(state.bindings(actor), actor, provider, ["provider"]).complete
     );
+  }
+  function valid(item: Pick<Preparation, "handoff" | "caller" | "choice">) {
+    return admitted(item.handoff) && hub.connected(item.caller) && executors.current(item.choice);
   }
   function check(r: RecordOfAgent) {
     const item = [...pending.values()].find((one) => one.record === r);
@@ -93,7 +104,8 @@ export function managedAgents(
   // Evict only the operation that lost authority, even with concurrent identical
   // creates. A new connection or an equivalent regrant cannot adopt an old reply.
   const disconnected = (actor: string) => {
-    if (preparing && (actor === preparing.actor || actor === provider)) preparing.close();
+    if (current && (actor === current.actor || actor === provider)) current.close?.();
+    if (actor === manager) current = undefined;
     if (actor === manager || actor === provider) delivery++;
     for (const [key, item] of pending) {
       if (
@@ -118,11 +130,11 @@ export function managedAgents(
           ["actors", "bindings", "grants"].includes(b.slot)) ||
         (b.provider === provider && b.exposed && ["provider", "capabilities"].includes(b.export));
       if (
-        preparing &&
-        ((b.consumer === preparing.actor && internal) ||
+        current?.close &&
+        ((b.consumer === current.actor && internal) ||
           (b.consumer === PERSON && ["agents", "creation"].includes(b.slot)))
       )
-        preparing.close();
+        current.close();
       if (b.consumer === manager && b.provider === provider && b.export === "provider" && b.exposed)
         delivery++;
     }
@@ -142,23 +154,28 @@ export function managedAgents(
     }
   });
 
-  const workOwner = (agent: string, choice: Choice) => {
-    const offer = authority.offer(agent);
+  const offerOf = (handoff: Handoff, agent: string) => {
+    const r = records.get(agent);
+    if (!admitted(handoff) || !r || !committed.has(r) || !active(r)) return;
+    const runtime = executors.get(r.executor);
     if (
-      !manager ||
-      closed ||
+      runtime?.choice &&
+      executors.current(runtime.choice) &&
+      runtime.definition.id === r.creatable
+    )
+      return { ...runtime.definition, choice: runtime.choice };
+  };
+  const workOwner = (handoff: Handoff, agent: string, choice: Choice) => {
+    const offer = offerOf(handoff, agent);
+    if (
       !offer?.capability ||
       offer.choice.executor !== choice.executor ||
-      offer.choice.revision !== choice.revision ||
-      !hub.connected(manager) ||
-      !state.isManager(manager) ||
-      !state.holds(manager, "grants") ||
-      !roleBindings(state.bindings(manager), manager, provider, ["provider"]).complete
+      offer.choice.revision !== choice.revision
     )
       throw absent();
-    return { owner: manager, own: offer.capability };
+    return { owner: handoff.actor, own: offer.capability };
   };
-  const authority: PlacementAuthority = {
+  const forManager = (handoff: Handoff): PlacementAuthority => ({
     provider,
     reconcile(actor, agents) {
       const rights = (phase: "links" | "hello" | "person" | "start") => {
@@ -194,21 +211,34 @@ export function managedAgents(
             .complete
         );
       };
-      if (closed || preparing || manager || hub.connected(actor) || !rights("links"))
+      if (
+        actor !== handoff.actor ||
+        closed ||
+        current ||
+        manager ||
+        hub.connected(actor) ||
+        !rights("links")
+      )
         throw absent();
 
       // Before the verified manager joins, these records may reopen their chat
       // channels, but no mounted tree or self-capability can be delivered yet.
       const close = () => {
-        if (preparing?.close !== close) return;
-        preparing = undefined;
+        if (current !== handoff || !handoff.close) return;
+        current = undefined;
         closed = true;
         interrupt([...records.values()].filter((r) => committed.delete(r)));
       };
-      preparing = { actor, close };
+      handoff.close = close;
+      current = handoff;
       const check = (phase: Parameters<typeof rights>[0]) => {
         const connected = phase === "person" || phase === "start";
-        if (preparing?.close !== close || hub.connected(actor) !== connected || !rights(phase))
+        if (
+          current !== handoff ||
+          !handoff.close ||
+          hub.connected(actor) !== connected ||
+          !rights(phase)
+        )
           throw absent();
       };
       const online = new Set<string>();
@@ -228,26 +258,16 @@ export function managedAgents(
         check,
         connect(placed) {
           check("start");
-          preparing = undefined;
+          delete handoff.close;
+          handoff.placed = placed;
           manager = actor;
-          onPlaced = placed;
         },
         close,
       };
     },
-    offer(agent) {
-      const r = records.get(agent);
-      if (!manager || !r || !committed.has(r) || !active(r)) return;
-      const runtime = executors.get(r.executor);
-      if (
-        runtime?.choice &&
-        executors.current(runtime.choice) &&
-        runtime.definition.id === r.creatable
-      )
-        return { ...runtime.definition, choice: runtime.choice };
-    },
+    offer: (agent) => offerOf(handoff, agent),
     reachWork(agent, choice, holder, slot) {
-      const { owner } = workOwner(agent, choice);
+      const { owner } = workOwner(handoff, agent, choice);
       const actual = state.declaration(agent, "export", "tools")?.iface;
       if (actual?.id !== work.tools.id || actual.hash !== work.tools.hash) throw absent();
       state.expose(owner, { provider: agent, export: "tools", to: holder, as: slot });
@@ -259,7 +279,7 @@ export function managedAgents(
       const check = () => {
         if (records.get(agent) !== r || r.scope !== scope || r.executor !== choice.executor)
           throw absent();
-        return workOwner(agent, choice);
+        return workOwner(handoff, agent, choice);
       };
       const { owner, own } = check();
       const names: (keyof typeof work)[] = ["capability"];
@@ -287,13 +307,13 @@ export function managedAgents(
       });
     },
     begin(caller, choice) {
+      const request = { handoff, caller, choice };
+      if (!valid(request)) throw absent();
       const provision = randomUUID();
       const item: Preparation = {
-        caller,
-        choice,
+        ...request,
         model: executors.modelOf(choice.executor).provider,
       };
-      if (!valid(item)) throw absent();
       pending.set(provision, item);
       return {
         provision,
@@ -343,18 +363,12 @@ export function managedAgents(
         },
       };
     },
-  };
+  });
   return {
     managerFor(actor: string, credential: string): PlacementAuthority {
       if (actor === PERSON || hub.connected(actor) || !state.authenticate(actor, credential))
         throw absent();
-      return {
-        ...authority,
-        reconcile(candidate, agents) {
-          if (candidate !== actor) throw absent();
-          return authority.reconcile(actor, agents);
-        },
-      };
+      return forManager({ actor });
     },
     connected: () => !!manager && !closed,
     mountCheck(caller: string) {
@@ -376,7 +390,7 @@ export function managedAgents(
     },
     committed: (r: RecordOfAgent) => committed.has(r),
     placed(r: RecordOfAgent) {
-      if (committed.has(r)) onPlaced?.(r.agent);
+      if (committed.has(r)) current?.placed?.(r.agent);
     },
     claim(provision: string | undefined, caller: string | undefined, choice: Choice) {
       const item = provision && pending.get(provision);
@@ -400,9 +414,9 @@ export function managedAgents(
       check(r).assignment = assignment;
     },
     close() {
-      preparing?.close();
+      current?.close?.();
       closed = true;
-      onPlaced = undefined;
+      current = undefined;
       offDisconnect();
       offClosed();
       offRemoved();

@@ -67,11 +67,16 @@ function setup(t: test.TestContext, withTools = true) {
       ...(withTools ? { tools: describeInterface(tools) } : {}),
     },
   });
+  const other = state.createActor(PERSON, { name: "Other" });
   let joined = false;
+  let disconnected!: (actor: string) => void;
   const hub = {
     state,
-    connected: (actor: string) => actor !== manager || joined,
-    onDisconnected: () => () => {},
+    connected: (actor: string) => actor !== other.actorId && (actor !== manager || joined),
+    onDisconnected(fn: typeof disconnected) {
+      disconnected = fn;
+      return () => {};
+    },
   } as unknown as Hub;
   const choice = { executor: "worker", revision: "one" };
   const runtime = {
@@ -98,16 +103,39 @@ function setup(t: test.TestContext, withTools = true) {
     async () => {},
     () => {},
   );
+  const unused = access.managerFor(manager, identity.credential);
   const authority = access.managerFor(manager, identity.credential);
   const initial = authority.reconcile(manager, new Map([[agent, row.creatable]]));
   joined = true;
-  initial.connect(() => {});
+  const placed = t.mock.fn();
+  initial.connect(placed);
   t.after(() => access.close());
   const run = (apply: (slots: readonly string[]) => undefined) =>
     authority.withWork(agent, choice, apply);
   const holder = state.createActor(PERSON, { name: "Maker" }).actorId;
   const reach = () => authority.reachWork(agent, choice, holder, "work");
-  return { state, agent, row, rows, runtime, run, reach, holder };
+  const replace = () => {
+    joined = false;
+    disconnected(manager);
+    joined = true;
+  };
+  const second = () => access.managerFor(other.actorId, other.credential);
+  return {
+    state,
+    agent,
+    row,
+    rows,
+    runtime,
+    run,
+    reach,
+    holder,
+    authority,
+    unused,
+    second,
+    replace,
+    placed,
+    notify: () => access.placed(row),
+  };
 }
 
 for (const fault of ["second", "save", "record", "assignment", "revision"] as const) {
@@ -188,3 +216,33 @@ test("maker Work requires the current managed assignment and preserves an earlie
   assert.throws(f.reach);
   assert.deepEqual(f.state.binding(f.holder, "work"), prior);
 });
+
+for (const held of ["other actor", "unused preparation", "replaced channel"] as const) {
+  test(`Work authority stays with its own handoff after ${held}`, (t) => {
+    const f = setup(t);
+    const choice = f.runtime.choice;
+    const authority =
+      held === "other actor" ? f.second() : held === "unused preparation" ? f.unused : f.authority;
+    assert.deepEqual(f.authority.offer(f.agent)?.choice, choice);
+    f.notify();
+    assert.equal(f.placed.mock.callCount(), 1);
+    if (held === "replaced channel") f.replace();
+    const grants = f.state.bindings(f.agent);
+    assert.throws(() => authority.reachWork(f.agent, choice, f.holder, "work"));
+    assert.equal(authority.offer(f.agent), undefined);
+    let saved = false;
+    assert.throws(() =>
+      authority.withWork(f.agent, choice, () => {
+        saved = true;
+      }),
+    );
+    assert(!saved);
+    assert.deepEqual(f.state.bindings(f.agent), grants);
+    f.notify();
+    assert.equal(f.placed.mock.callCount(), held === "replaced channel" ? 1 : 2);
+    if (held !== "replaced channel") {
+      f.reach();
+      assert.equal(f.state.binding(f.holder, "work")?.provider, f.agent);
+    }
+  });
+}

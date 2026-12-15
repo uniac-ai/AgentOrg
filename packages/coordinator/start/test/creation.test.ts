@@ -540,6 +540,35 @@ for (const loss of ["manager", "provider", "scope"] as const) {
   });
 }
 
+test("only the preparation that joined can start a creation", async (t) => {
+  const f = await setup(t, []);
+  await f.executors.register("a");
+  const unused = f.sessions.managerFor("manager", "");
+  const current = await handoff(f, new Map());
+  const offer = f.creatable().creatables[0];
+  assert(offer);
+  assert.throws(() => unused.begin(PERSON, offer.choice));
+  current.begin(PERSON, offer.choice).cancel();
+  assert.equal(f.created(), 0);
+});
+
+test("a replacement manager channel cannot reuse a pending or fresh creation", async (t) => {
+  const f = await managed(t);
+  const saved = await f.prepare();
+  saved.confirm();
+  saved.commit();
+  const pending = await f.prepare();
+  f.drop("manager");
+  f.back("manager");
+  assert.throws(pending.confirm);
+  assert.throws(() => pending.commit());
+  assert(!f.sessions.records.has(pending.agent));
+  assert(f.sessions.assigned(saved.agent));
+  assert(f.chats.has(saved.agent));
+  assert.equal(f.sessions.leaseExecutor(saved.scope), "b");
+  assert.throws(() => f.authority.begin(PERSON, f.choice));
+});
+
 test("a provisional lease admits both hellos, then only a durable save enables the agent", async (t) => {
   const f = await managed(t);
   await assert.rejects(f.allocate({ ...request, choice: f.choice }, manager));
