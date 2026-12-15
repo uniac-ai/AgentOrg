@@ -5,7 +5,9 @@ one app. It includes Node.js and requires macOS 14 or later. You can run it from
 without installing npm or a background service.
 
 Download `AgentOrg-0.0.46-mac-arm64.zip`, verify it against `SHA256SUMS` and extract it into a
-new folder. Keep any existing AgentOrg app and its data. This build is ad-hoc signed and has no
+new folder such as `~/Applications/AgentOrg 0.0.46/`. The earlier Terminal installer can replace
+`AgentOrg.app` placed directly in `/Applications` or `~/Applications`. Keep any existing AgentOrg app
+and its data. This build is ad-hoc signed and has no
 Apple notarization. macOS may warn or prevent opening it. See [Apple’s guidance on opening
 apps](https://support.apple.com/en-us/102445).
 
