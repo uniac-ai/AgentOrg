@@ -60,6 +60,7 @@ jobs:
           test "$(uname -m)" = arm64
           npm ci --no-audit --no-fund
           npm run build
+          node --test packages/agent-provider/chatgpt/dist/test/browser.test.js
           node --test scripts/mac-app/pack.test.mjs scripts/distribution.test.mjs scripts/coordinator/launch.test.mjs
       - name: Verify the Node pin and assemble the desktop and standalone roles
         run: |
