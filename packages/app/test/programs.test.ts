@@ -20,6 +20,7 @@ import {
 import { startGateway } from "@agentorg/gateway";
 import { HubState, PERSON } from "@agentorg/hub";
 import {
+  creation,
   ROOTS_MAX,
   SettingsRoot,
   SKILL_FILE_MAX,
@@ -1030,7 +1031,8 @@ test("a first Assistant whose computer the check refuses is made once another se
   const mac = await macStandIn(t, root);
   // Management's check and create, stood in for: the check refuses the computer `refusing` times.
   let refusing = Number.POSITIVE_INFINITY;
-  let checks = 0;
+  let catalogs = 0;
+  const checked: z.infer<typeof creation.methods.check.input>[] = [];
   const created: unknown[] = [];
   const said: string[] = [];
   const start = () =>
@@ -1040,11 +1042,15 @@ test("a first Assistant whose computer the check refuses is made once another se
       mac.record,
       (line) => said.push(line),
       (slot, method, input) => {
-        if (slot === "agents" && method === "check")
+        if (slot !== "creation") return undefined;
+        if (method === "catalog") catalogs++; // Let the real catalog answer each try.
+        if (method === "check") {
+          checked.push(creation.methods.check.input.parse(input));
           return Promise.resolve({
-            problems: ++checks <= refusing ? [{ unit: 0, message: NOT_OPEN }] : [],
+            problems: checked.length <= refusing ? [{ unit: 0, message: NOT_OPEN }] : [],
           });
-        if (slot === "agents" && method === "create") {
+        }
+        if (method === "create") {
           created.push(input);
           return Promise.resolve({ agent: "act_stand_in" });
         }
@@ -1058,19 +1064,19 @@ test("a first Assistant whose computer the check refuses is made once another se
   // same one does, so it asks nothing more, and says nothing.
   const app = await start();
   t.after(() => app.close());
-  await until(() => checks === 1, "the first try");
+  await until(() => checked.length === 1, "the first try");
   // Management's two setup reads, and the first try's.
   await until(() => mac.count("GET /v1/setup") >= 3, "the setup reads so far");
   const [info, setup] = [mac.count("GET /v1/info"), mac.count("GET /v1/setup")];
   await until(() => mac.count("GET /v1/info") > info, "a try again");
   await delay(100);
-  assert.deepEqual([checks, mac.count("GET /v1/setup"), notYet()], [1, setup, 1]);
+  assert.deepEqual([checked.length, mac.count("GET /v1/setup"), notYet()], [1, setup, 1]);
   // Closed while the next try waits: at once, with nothing more tried or said.
   const lines = said.length;
   const closing = Date.now();
   await app.close();
   assert.ok(Date.now() - closing < 1_500, `closed in ${Date.now() - closing} ms`);
-  assert.equal(checks, 1);
+  assert.equal(checked.length, 1);
   assert.equal(said.length, lines);
 
   // The next start: refused at its first try; once another service answers, the try after it
@@ -1078,10 +1084,25 @@ test("a first Assistant whose computer the check refuses is made once another se
   refusing = 2;
   const again = await start();
   t.after(() => again.close());
-  await until(() => checks === 2, "the next start's first try");
+  await until(() => checked.length === 2, "the next start's first try");
   mac.runAs(process.ppid);
   await until(() => created.length === 1, "the first Assistant to be made");
-  assert.equal(checks, 3);
+  assert.equal(checked.length, 3);
+  assert.equal(catalogs, 3);
+  const ran = await again.firstRun;
+  assert.ok(ran?.executor);
+  for (const { choice, stack } of checked) {
+    assert.equal(choice.executor, ran.executor);
+    assert.deepEqual(stack.base, { provider: ran.placement, creatable: "assistant" });
+    assert.equal(stack.template, "assistant");
+  }
+  const [first, next, retry] = checked;
+  assert.ok(first && next && retry);
+  assert.notEqual(next.choice.revision, first.choice.revision);
+  assert.deepEqual(retry.choice, next.choice);
+  assert.deepEqual(created, [
+    { choice: retry.choice, request: { name: "Assistant", stack: retry.stack } },
+  ]);
   assert.equal(notYet(), 2);
   assert.equal(mac.count("PUT /v1/setup/"), 3);
   const { at: _, ...kept } = JSON.parse(
