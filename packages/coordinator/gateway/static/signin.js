@@ -4,7 +4,7 @@
 const code = location.hash.slice(1);
 history.replaceState(null, "", "/signin");
 const status = document.getElementById("status");
-const again = "Run agentorg open for a new sign-in link.";
+const again = "Open the dashboard again from AgentOrg.";
 if (!code) status.textContent = `This link has no sign-in code. ${again}`;
 else
   fetch("/api/session", {

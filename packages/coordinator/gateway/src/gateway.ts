@@ -3,11 +3,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { dirname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Hub } from "@agentorg/hub";
+import { acceptWebSocket, type Hub } from "@agentorg/hub";
 import {
   accountLogin,
   agents,
   connections,
+  creation,
   hubActors,
   hubAudit,
   hubBindings,
@@ -16,13 +17,17 @@ import {
   PERSON,
   skills,
 } from "@agentorg/interfaces";
-import { Refused } from "@agentorg/sdk";
+import { describeInterface, Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { WebSocketServer } from "ws";
 import { MAX_MESSAGE, type PersonSide, serveSocket } from "./api.js";
+import { catalog, isPlan } from "./catalog.js";
+import { denied } from "./devices.js";
+import { Enrollment, type Placement, type Role } from "./enrollment.js";
 import { LIVE_MAX, pipeLive, type Ticket } from "./live.js";
 import { Notes } from "./notes.js";
 import { oauthRoute } from "./oauth.js";
+import { deviceCall, ownerSockets, pair } from "./pairing.js";
 import { SignIn } from "./signin.js";
 
 /**
@@ -36,6 +41,7 @@ const SLOTS = {
   exports: hubExports,
   audit: hubAudit,
   login: accountLogin,
+  creation,
   agents,
   connections,
   skills,
@@ -72,7 +78,7 @@ export function frontendOf(given: string | undefined, version: string): string |
   return folder;
 }
 /** A request body the gateway reads: a sign-in code, nothing more. */
-const MAX_BODY = 1024;
+const MAX_BODY = 2048;
 /**
  * The most of one `/api` message that is read. One over the contract's `MAX_MESSAGE` is read only
  * to be refused in words; past this its socket is closed 1009, and nothing else is touched.
@@ -107,6 +113,10 @@ export interface GatewayOptions<P extends Started> {
   port?: number;
   /** The port a fresh home starts on, `DEFAULT_PORT` by default; 0 for any free one. For tests. */
   defaultPort?: number;
+  /** A trusted HTTPS reverse proxy preserves Host and Origin. The listener remains local. */
+  publicOrigin?: string;
+  /** Explicit distribution launches accept one-use pairing, without the legacy OAuth route. */
+  enrollment?: boolean;
   /** The frontend's folder, if there is one to serve. */
   frontend?: string;
   /** This core's version, which its own frontend has too: the release it comes in. */
@@ -117,7 +127,15 @@ export interface GatewayOptions<P extends Started> {
    */
   startPrograms: (
     person: PersonSide,
-    given: { hub: Hub; home: string; hubUrl: string; log: (message: string) => void },
+    given: {
+      hub: Hub;
+      home: string;
+      hubUrl: string;
+      log: (message: string) => void;
+      catalogChanged?: () => void;
+      providePlacement?: (placement: Placement) => void;
+      provideManagement?: (actor: string) => void;
+    },
   ) => Promise<P>;
 }
 
@@ -133,6 +151,8 @@ export interface Gateway<P> {
   readonly firstRun: Promise<P | undefined>;
   /** A fresh one-time sign-in address, `<url>/signin#<code>`. */
   signInUrl(): string;
+  /** The local owner's private pipe can bootstrap a frontend-free coordinator. */
+  invite(role: Role): { origin: string; code: string };
   /** Serve `path` with `route`, for another part of the app. */
   route(path: string, route: Route): void;
   close(): Promise<void>;
@@ -178,6 +198,24 @@ export async function startGateway<P extends Started>(
   options: GatewayOptions<P>,
 ): Promise<Gateway<P>> {
   const { hub, hubUrl, closeListener, startPrograms } = options;
+  const { publicOrigin } = options;
+  const external = publicOrigin === undefined ? undefined : URL.parse(publicOrigin);
+  const before = hub.state.declaration(PERSON, "slot", "creation");
+  const expected = describeInterface(creation);
+  if (
+    (publicOrigin !== undefined &&
+      (!external ||
+        external.origin !== publicOrigin ||
+        external.protocol !== "https:" ||
+        external.port === "0" ||
+        !options.enrollment)) ||
+    (before &&
+      (before.dynamic || before.iface.id !== expected.id || before.iface.hash !== expected.hash))
+  ) {
+    await closeListener();
+    hub.close();
+    throw new Error("Invalid coordinator origin or conflicting creation slot.");
+  }
   // A frontend that won't do refuses the start.
   const frontend = frontendOf(options.frontend, options.version);
   const home = resolve(options.home);
@@ -187,7 +225,11 @@ export async function startGateway<P extends Started>(
   // address they are dropped. A tab keeps its session by address, so it couldn't say one here, and
   // a tab left open on the old address goes on saying its session to whatever answers there.
   const sessions = join(home, "sessions.json");
+  let enrollment: Enrollment | undefined;
+  let placement: Placement | undefined;
+  let management: string | undefined;
   const signIn = new SignIn({
+    active: (id) => enrollment?.active(id) === true,
     kept: {
       read() {
         try {
@@ -207,6 +249,7 @@ export async function startGateway<P extends Started>(
     },
   });
   const credential = readFileSync(join(home, "person-credential"), "utf8").trim();
+  const owners = ownerSockets(signIn);
   /** The app's own notes: what the shell remembers. */
   const notes = new Notes(join(home, "app-notes.json"));
   const person = await connect({
@@ -221,10 +264,26 @@ export async function startGateway<P extends Started>(
   });
 
   /** A slot exposed to the person at run time: here exactly while it is bound. */
-  const exposedSlot = (slot: string) => person.exposed().find((one) => one.slot === slot);
+  const availability = catalog(hub, person, () => placement);
+  const exposedSlot = (slot: string) =>
+    person.exposed().find((one) => one.slot === slot && !isPlan(one));
   const personSide: PersonSide = {
     async call(slot, method, input) {
       if (slot === "store") return notes.call(method, input);
+      if (slot === "$plan") return availability.call(method, input);
+      if (slot === "$devices") return deviceCall(enrollment, method, input);
+      if (slot === "creation") {
+        const binding = hub.state.binding(PERSON, slot);
+        if (
+          !management ||
+          binding?.provider !== management ||
+          binding.export !== "creation" ||
+          binding.mismatched ||
+          binding.exposed
+        )
+          throw new Refused("unavailable", "Management is unavailable.");
+      }
+      if (slot === "login" && options.enrollment) throw denied();
       const exposed = Object.hasOwn(SLOTS, slot) ? undefined : exposedSlot(slot);
       if (!exposed && !Object.hasOwn(SLOTS, slot))
         throw new Refused("invalid", `The person has no slot ${slot}.`);
@@ -237,6 +296,8 @@ export async function startGateway<P extends Started>(
       return call(input);
     },
     subscribe(slot, event, send) {
+      if (slot === "$catalog" && event === "changed") return availability.subscribe(send);
+      if (slot === "login" && options.enrollment) throw denied();
       const exposed = Object.hasOwn(SLOTS, slot) ? undefined : exposedSlot(slot);
       if (!exposed && !Object.hasOwn(SLOTS, slot))
         throw new Refused("invalid", `The person has no slot ${slot}.`);
@@ -252,15 +313,26 @@ export async function startGateway<P extends Started>(
   };
   // The first run, beside serving: the shell follows the person's bindings as they're made, so it
   // needn't wait. What it can't do is logged and tried at the next start.
-  const ran = startPrograms(personSide, {
-    hub,
-    home,
-    hubUrl,
-    log,
-  }).catch((error: unknown) => {
-    log(`First run didn't work: ${error instanceof Error ? error.message : String(error)}`);
-    return undefined;
-  });
+  let ran: Promise<P | undefined> = Promise.resolve(undefined);
+  const start = () =>
+    startPrograms(personSide, {
+      hub,
+      home,
+      hubUrl,
+      log,
+      catalogChanged: availability.changed,
+      providePlacement: (current) => {
+        placement = current;
+        availability.changed();
+      },
+      provideManagement: (actor) => {
+        management = actor;
+        availability.changed();
+      },
+    }).catch((error: unknown) => {
+      log(`First run didn't work: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    });
 
   /** The app's own pages: scripts and styles from here only, framed by nothing. */
   const appCsp = [
@@ -276,9 +348,14 @@ export async function startGateway<P extends Started>(
     "frame-ancestors 'none'",
   ].join("; ");
   // Where ChatGPT sends the browser back after sign-in.
-  const routes = new Map<string, Route>([["/oauth/chatgpt", oauthRoute(personSide)]]);
+  const routes = new Map<string, Route>();
+  if (!options.enrollment) routes.set("/oauth/chatgpt", oauthRoute(personSide));
   let origin = "";
-  const host = () => origin.slice("http://".length);
+  const targetOf = (request: IncomingMessage) => {
+    const host = request.headers.host;
+    if (host && origin && host === origin.slice("http://".length)) return origin;
+    return host && external && host === external.host ? publicOrigin : undefined;
+  };
 
   const server = createServer((request, response) => {
     void handle(request, response).catch(() => {
@@ -288,13 +365,17 @@ export async function startGateway<P extends Started>(
   });
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
     // Loopback only answers its own name: a page that rebinds DNS to 127.0.0.1 gets nothing.
-    if (request.headers.host !== host()) return void response.writeHead(421).end();
-    const url = new URL(request.url ?? "/", origin);
+    const target = targetOf(request);
+    if (!target) return void response.writeHead(421).end();
+    const url = URL.parse(request.url ?? "/", target);
+    if (!url || url.origin !== target) return void response.writeHead(400).end();
+    if (url.pathname.startsWith("/provider/") && enrollment && target === (publicOrigin ?? origin))
+      return pair(enrollment, request, response, readBody);
     const route = routes.get(url.pathname);
     if (route) return route(request, response, url);
     if (url.pathname === "/api/session" && request.method === "POST") {
       // Same-origin only: a cross-site form can't trade a code it saw.
-      if (request.headers.origin !== origin) return void response.writeHead(403).end();
+      if (request.headers.origin !== target) return void response.writeHead(403).end();
       const body = await readBody(request);
       let code: unknown;
       try {
@@ -310,7 +391,8 @@ export async function startGateway<P extends Started>(
     }
     if (url.pathname === "/api/code" && request.method === "POST") {
       // The CLI's way to sign a browser in again: a fresh code, for its token only.
-      if (!signIn.isCli(request.headers.authorization)) return void response.writeHead(401).end();
+      if (target !== origin || !signIn.isCli(request.headers.authorization))
+        return void response.writeHead(401).end();
       response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       return void response.end(JSON.stringify({ code: signIn.code() }));
     }
@@ -343,15 +425,28 @@ export async function startGateway<P extends Started>(
   };
   const sockets = new WebSocketServer({ noServer: true, maxPayload: READ_MAX });
   const lives = new WebSocketServer({ noServer: true, maxPayload: LIVE_MAX });
+  const providers = new WebSocketServer({ noServer: true, maxPayload: READ_MAX });
   server.on("upgrade", (request, socket, head) => {
     // An upgraded socket has no error handler of its own: a client that resets would crash the app.
     socket.on("error", () => socket.destroy());
-    const url = new URL(request.url ?? "/", origin);
-    const cli = signIn.isCli(request.headers.authorization);
+    const target = targetOf(request);
+    const admit = enrollment?.admit;
+    if (
+      admit &&
+      target === (publicOrigin ?? origin) &&
+      request.url === "/provider/hub" &&
+      request.headers.origin === undefined
+    )
+      return providers.handleUpgrade(request, socket, head, (ws) =>
+        acceptWebSocket(hub, ws, admit),
+      );
+    const url = target && URL.parse(request.url ?? "/", target);
+    const cli = target === origin && signIn.isCli(request.headers.authorization);
     const allowed =
-      request.headers.host === host() &&
+      url &&
+      url.origin === target &&
       (url.pathname === "/api" || url.pathname === "/live") &&
-      (cli || request.headers.origin === origin);
+      (cli || request.headers.origin === target);
     if (!allowed) {
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       return;
@@ -361,7 +456,7 @@ export async function startGateway<P extends Started>(
       return lives.handleUpgrade(request, socket, head, (ws) =>
         pipeLive(ws, {
           cli,
-          isSession: (session) => signIn.isSession(session),
+          isSession: (session) => owners.admit(ws, session),
           ticket: async () =>
             (await personSide.call("agents", "live", {
               agent: query.get("agent"),
@@ -397,7 +492,7 @@ export async function startGateway<P extends Started>(
         } catch {
           // Not a hello.
         }
-        if (hello?.op !== "hello" || !signIn.isSession(hello.session))
+        if (hello?.op !== "hello" || !owners.admit(ws, hello.session))
           return ws.close(SIGN_IN_AGAIN, "Sign in again");
         serve();
         ws.send(JSON.stringify({ op: "hello" }));
@@ -476,7 +571,7 @@ export async function startGateway<P extends Started>(
         } catch {
           // Already gone.
         }
-      for (const server of [sockets, lives]) {
+      for (const server of [sockets, lives, providers]) {
         for (const client of server.clients) client.terminate();
         server.close();
       }
@@ -485,6 +580,8 @@ export async function startGateway<P extends Started>(
       const serverClosed = new Promise<void>((done) => server.close(() => done()));
       server.closeAllConnections();
       await serverClosed;
+      enrollment?.close();
+      availability.close();
       await programs?.close();
       person.close();
       await person.closed;
@@ -494,6 +591,21 @@ export async function startGateway<P extends Started>(
     })();
     return closing;
   };
+  if (options.enrollment) {
+    try {
+      enrollment = new Enrollment(
+        hub,
+        signIn,
+        publicOrigin ?? origin,
+        () => placement,
+        owners.revoke,
+      );
+    } catch {
+      await close();
+      throw new Error("The coordinator could not open its device records.");
+    }
+  }
+  ran = start();
   return {
     url: origin,
     frontend,
@@ -501,6 +613,10 @@ export async function startGateway<P extends Started>(
     hub,
     firstRun: ran,
     signInUrl: () => `${origin}/signin#${signIn.code()}`,
+    invite: (role) => {
+      if (!enrollment) throw denied();
+      return enrollment.invite(role);
+    },
     route: (path, route) => void routes.set(path, route),
     close,
     closed,

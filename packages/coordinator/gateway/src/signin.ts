@@ -33,16 +33,20 @@ export interface KeptSessions {
  */
 export class SignIn {
   readonly cliToken = token();
-  readonly #codes = new Map<string, number>();
+  readonly #codes = new Map<string, { expires: number; device?: string }>();
+  readonly #active?: (device: string) => boolean;
   /** The hash of each session, the oldest first. */
   readonly #sessions = new Set<string>();
   readonly #now: () => number;
   readonly #kept: KeptSessions | undefined;
   #restored = false;
 
-  constructor(options: { now?: () => number; kept?: KeptSessions } = {}) {
+  constructor(
+    options: { now?: () => number; kept?: KeptSessions; active?: (device: string) => boolean } = {},
+  ) {
     this.#now = options.now ?? Date.now;
     this.#kept = options.kept;
+    this.#active = options.active;
   }
 
   /** Take back what was kept, the first time a session is given or asked about. */
@@ -56,9 +60,9 @@ export class SignIn {
   }
 
   /** A new one-time code, for `/signin#<code>`. */
-  code(): string {
+  code(device?: string): string {
     const code = token();
-    this.#codes.set(code, this.#now() + CODE_TTL_MS);
+    this.#codes.set(code, { expires: this.#now() + CODE_TTL_MS, device });
     while (this.#codes.size > MAX_CODES)
       this.#codes.delete(this.#codes.keys().next().value as string);
     return code;
@@ -70,10 +74,12 @@ export class SignIn {
     let found: string | undefined;
     for (const known of this.#codes.keys()) if (same(known, code)) found = known;
     if (!found) return undefined;
-    const expires = this.#codes.get(found) as number;
+    const entry = this.#codes.get(found);
     this.#codes.delete(found);
-    if (this.#now() > expires) return undefined;
-    const session = token();
+    if (!entry || this.#now() > entry.expires || (entry.device && !this.#active?.(entry.device)))
+      return undefined;
+    // Bind the public device id into the hash. Removing or changing it invalidates the session.
+    const session = entry.device ? `${entry.device}.${token()}` : token();
     this.#restore();
     this.#sessions.add(hashOf(session));
     while (this.#sessions.size > SESSIONS_MAX)
@@ -88,7 +94,11 @@ export class SignIn {
     if (typeof session !== "string") return false;
     this.#restore();
     const hash = hashOf(session);
-    for (const known of this.#sessions) if (same(known, hash)) return true;
+    for (const known of this.#sessions)
+      if (same(known, hash)) {
+        const separator = session.indexOf(".");
+        return separator < 0 || this.#active?.(session.slice(0, separator)) === true;
+      }
     return false;
   }
 
