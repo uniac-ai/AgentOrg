@@ -5,7 +5,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { type Hub, HubState } from "@agentorg/hub";
-import { agentControl, capability, HUB, PERSON, tools } from "@agentorg/interfaces";
+import {
+  agentControl,
+  agents,
+  capability,
+  capabilityProvider,
+  creation,
+  HUB,
+  hubActors,
+  hubBindings,
+  hubGrants,
+  PERSON,
+  tools,
+} from "@agentorg/interfaces";
 import { describeInterface } from "@agentorg/sdk";
 import type { Executors } from "../src/executors.ts";
 import { managedAgents } from "../src/managed.ts";
@@ -13,17 +25,41 @@ import { managedAgents } from "../src/managed.ts";
 function setup(t: test.TestContext, withTools = true) {
   const root = mkdtempSync(join(tmpdir(), "work-bindings-"));
   const state = HubState.open(root);
+  t.after(() => {
+    state.close();
+    rmSync(root, { recursive: true, force: true });
+  });
   const provider = state.createActor(PERSON, { name: "Placement" }).actorId;
-  const manager = state.createActor(PERSON, {
+  const identity = state.createActor(PERSON, {
     name: "Manager",
-    bindings: ["grants", "bindings"].map((slot) => ({ slot, provider: HUB, export: slot })),
-  }).actorId;
+    bindings: ["actors", "grants", "bindings"].map((slot) => ({
+      slot,
+      provider: HUB,
+      export: slot,
+    })),
+  });
+  const manager = identity.actorId;
   const agent = state.createActor(PERSON, { name: "Helper" }).actorId;
   state.declareExternal(provider, {
     slots: {},
-    exports: { provider: describeInterface(agentControl) },
+    exports: {
+      provider: describeInterface(agentControl),
+      capabilities: describeInterface(capabilityProvider),
+    },
   });
-  state.expose(PERSON, { provider, to: manager, export: "provider" });
+  const routes = { agents: describeInterface(agents), creation: describeInterface(creation) };
+  state.declareExternal(manager, {
+    slots: {
+      actors: describeInterface(hubActors),
+      bindings: describeInterface(hubBindings),
+      grants: describeInterface(hubGrants),
+    },
+    exports: routes,
+  });
+  state.declareExternal(PERSON, { slots: routes, exports: {} });
+  for (const slot of Object.keys(routes))
+    state.bind(PERSON, { consumer: PERSON, slot, provider: manager, export: slot });
+  state.exposePair(PERSON, { provider, to: manager, exports: ["provider", "capabilities"] });
   state.declareExternal(agent, {
     slots: {},
     exports: {
@@ -31,7 +67,12 @@ function setup(t: test.TestContext, withTools = true) {
       ...(withTools ? { tools: describeInterface(tools) } : {}),
     },
   });
-  const hub = { state, connected: () => true, onDisconnected: () => () => {} } as unknown as Hub;
+  let joined = false;
+  const hub = {
+    state,
+    connected: (actor: string) => actor !== manager || joined,
+    onDisconnected: () => () => {},
+  } as unknown as Hub;
   const choice = { executor: "worker", revision: "one" };
   const runtime = {
     choice,
@@ -57,15 +98,16 @@ function setup(t: test.TestContext, withTools = true) {
     async () => {},
     () => {},
   );
-  access.authority.reconcile(manager, new Map([[agent, row.creatable]]));
-  t.after(() => {
-    access.close();
-    state.close();
-    rmSync(root, { recursive: true, force: true });
-  });
+  const authority = access.managerFor(manager, identity.credential);
+  const initial = authority.reconcile(manager, new Map([[agent, row.creatable]]));
+  joined = true;
+  initial.connect(() => {});
+  t.after(() => access.close());
   const run = (apply: (slots: readonly string[]) => undefined) =>
-    access.authority.withWork(agent, choice, apply);
-  return { state, agent, row, rows, runtime, run };
+    authority.withWork(agent, choice, apply);
+  const holder = state.createActor(PERSON, { name: "Maker" }).actorId;
+  const reach = () => authority.reachWork(agent, choice, holder, "work");
+  return { state, agent, row, rows, runtime, run, reach, holder };
 }
 
 for (const fault of ["second", "save", "record", "assignment", "revision"] as const) {
@@ -129,4 +171,20 @@ test("Work reuses exact owner slots, preserving a prior grant on rollback and a 
   stop();
   assert.equal(state.binding(PERSON, slot)?.provider, agent);
   assert.equal(state.binding(PERSON, selected)?.provider, replacement);
+});
+
+test("maker Work requires the current managed assignment and preserves an earlier grant", (t) => {
+  const f = setup(t);
+  const original = f.runtime.choice;
+  f.runtime.choice = { ...original, revision: "different" };
+  assert.throws(f.reach);
+  assert.equal(f.state.binding(f.holder, "work"), undefined);
+  f.runtime.choice = original;
+  f.reach();
+  const prior = f.state.binding(f.holder, "work");
+  assert.equal(prior?.provider, f.agent);
+  assert.equal(prior?.export, "tools");
+  f.rows.delete(f.agent);
+  assert.throws(f.reach);
+  assert.deepEqual(f.state.binding(f.holder, "work"), prior);
 });

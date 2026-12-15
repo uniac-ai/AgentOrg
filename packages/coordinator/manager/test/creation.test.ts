@@ -128,7 +128,8 @@ function managed(activate = () => {}, saving?: () => void) {
   const f = setup(
     {
       provider: "maker",
-      reconcile() {},
+      reconcile: () => assert.fail("No startup during creation"),
+      reachWork: () => assert.fail("No maker during creation"),
       offer: () => offered,
       withWork(_agent, choice, apply) {
         work.beforeSave();

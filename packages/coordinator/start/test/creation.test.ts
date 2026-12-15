@@ -43,9 +43,10 @@ async function setup(t: test.TestContext, stored?: RecordOfAgent[]) {
   };
   const grants: BindingRecord[] = [],
     slots: ExposedSlot[] = [];
-  const offline = new Set<string>();
+  const offline = new Set<string>(stored ? ["manager"] : []);
   const bindings = new Map<string, BindingRecord>();
   const changes = t.mock.fn();
+  const revoking = event<string>();
   const assigned: string[] = [],
     released: string[] = [];
   const entry = (consumer: string, slot: string, provider: string, name: string) => ({
@@ -84,6 +85,7 @@ async function setup(t: test.TestContext, stored?: RecordOfAgent[]) {
               },
               async revoke() {
                 released.push(actor);
+                revoking.send(actor);
               },
             }
           : { capabilities: async () => ({ capabilities: [] }) };
@@ -97,14 +99,24 @@ async function setup(t: test.TestContext, stored?: RecordOfAgent[]) {
   }
   let created = 0;
   const chats = new Set<string>();
-  if (stored) grants.push({ ...entry("manager", "maker", "placement", "provider"), exposed: true });
+  if (stored) {
+    for (const name of ["actors", "grants", "bindings"])
+      grants.push({ ...entry("manager", name, "hub", name), interface: `hub.${name}@1` });
+    for (const name of ["provider", "capabilities"])
+      grants.push({ ...entry("manager", name, "placement", name), exposed: true });
+    for (const slot of ["agents", "creation"])
+      grants.push({ ...entry(PERSON, slot, "manager", slot), interface: `${slot}@1` });
+  }
   for (const r of stored ?? [])
     bindings.set(r.agent, entry(r.agent, "model", `service-${r.executor}`, "session"));
   const state = {
+    authenticate: (actor: string, input: string) => actor === "manager" && input === "",
     isManager: (actor: string) => actor === "manager",
     holds: (actor: string, role: string) => actor === "manager" && role === "grants",
     bindings: () => grants,
     binding(actor: string, slot: string) {
+      if (actor === PERSON || actor === "manager")
+        return grants.find((b) => b.consumer === actor && b.slot === slot);
       const route = bindings.get(actor);
       return route?.slot === slot ? route : undefined;
     },
@@ -192,6 +204,7 @@ async function setup(t: test.TestContext, stored?: RecordOfAgent[]) {
     sessions,
     chats,
     bindings,
+    grants,
     drop,
     back,
     created: () => created,
@@ -201,6 +214,7 @@ async function setup(t: test.TestContext, stored?: RecordOfAgent[]) {
     admit,
     assigned,
     released,
+    revoking,
     changes,
   };
 }
@@ -208,13 +222,25 @@ async function setup(t: test.TestContext, stored?: RecordOfAgent[]) {
 const request = { name: "Scout", creatable: "toy", answers: {} };
 const manager = { caller: "manager" };
 
+async function handoff(
+  f: Awaited<ReturnType<typeof setup>>,
+  agents: ReadonlyMap<string, string>,
+  placed = (_agent: string) => {},
+) {
+  const authority = f.sessions.managerFor("manager", "");
+  const initial = authority.reconcile("manager", agents);
+  await initial.ready;
+  initial.check("hello");
+  f.back("manager");
+  initial.connect(placed);
+  return authority;
+}
+
 async function managed(t: test.TestContext) {
   const f = await setup(t, []);
   await f.executors.register("a");
   await f.executors.register("b");
-  const authority = f.sessions.authority;
-  assert(authority);
-  authority.reconcile(manager.caller, new Map());
+  const authority = await handoff(f, new Map());
   const offer = f.creatable().creatables[1];
   assert(offer);
   const { choice } = offer;
@@ -249,10 +275,8 @@ test("only committed placements recover, even when discovery preceded management
   await f.executors.register("a");
   await f.sessions.restore("a");
   assert.deepEqual(f.assigned, []);
-  const authority = f.sessions.authority;
-  assert(authority);
-  authority.reconcile(
-    "manager",
+  await handoff(
+    f,
     new Map([
       ["kept", "toy"],
       ["different", "other"],
@@ -282,10 +306,8 @@ for (const accepted of [true, false]) {
         answers: {},
       },
     ]);
-    const authority = f.sessions.authority;
-    assert(authority);
     const offered: string[] = [];
-    authority.reconcile("manager", new Map([["kept", "toy"]]), (agent) => {
+    const authority = await handoff(f, new Map([["kept", "toy"]]), (agent) => {
       offered.push(`${agent}:${authority.offer(agent)?.choice.executor}`);
     });
     let hello!: () => void;
@@ -329,11 +351,9 @@ test("only the deferred live assignment signals Work when its model connects las
       answers: {},
     })),
   );
-  const authority = f.sessions.authority;
-  assert(authority);
   const offered: string[] = [];
   const eligible = new Map(agents.map((id) => [id, "toy"] as const));
-  authority.reconcile("manager", eligible, (agent) => {
+  const authority = await handoff(f, eligible, (agent) => {
     offered.push(`${agent}:${authority.offer(agent)?.choice.executor}`);
   });
   f.drop("service-a");
@@ -364,6 +384,161 @@ test("only the deferred live assignment signals Work when its model connects las
   f.back("service-a");
   assert.deepEqual(offered, ["replaced:b", "waiting:a"]);
 });
+
+const kept = () => ({
+  agent: "kept",
+  executor: "a",
+  creatable: "toy",
+  stopped: false,
+  instructions: "a",
+  answers: {},
+});
+
+test("only the verified manager can prepare the saved assignments", async (t) => {
+  const f = await setup(t, [kept()]);
+  await f.executors.register("a");
+  assert.throws(() => f.sessions.managerFor("manager", "invalid"));
+  const authority = f.sessions.managerFor("manager", "");
+  const made = new Map([["kept", "toy"]]);
+  assert.throws(() => authority.reconcile("other", made));
+  const route = f.grants.find((b) => b.consumer === "manager" && b.slot === "bindings");
+  assert(route);
+  route.mismatched = true;
+  assert.throws(() => authority.reconcile("manager", made));
+  assert.deepEqual(f.assigned, []);
+});
+
+test("a conflicting person route blocks preparation and a replacement blocks activation", async (t) => {
+  const f = await setup(t, [kept()]);
+  await f.executors.register("a");
+  const authority = f.sessions.managerFor("manager", "");
+  const route = f.grants.find((b) => b.consumer === PERSON && b.slot === "creation");
+  assert(route);
+  const prepare = () => authority.reconcile("manager", new Map([["kept", "toy"]]));
+  route.provider = "other";
+  assert.throws(prepare, /management route conflicts/);
+  assert.deepEqual(f.assigned, []);
+  route.provider = "manager";
+  const initial = prepare();
+  await initial.ready;
+  f.back("manager");
+  initial.check("person");
+  route.mismatched = true;
+  assert.throws(() => initial.connect(() => assert.fail()), /management route conflicts/);
+  initial.close();
+  assert.equal(f.sessions.assigned("kept"), false);
+  assert.equal(f.sessions.records.get("kept")?.scope, undefined);
+});
+
+for (const fault of ["link", "disconnect", "regrant", "owner"] as const) {
+  test(`an initial restore unwinds its assignment on manager ${fault} failure`, async (t) => {
+    const f = await setup(t, [kept(), { ...kept(), agent: "unknown" }]);
+    await f.executors.register("a");
+    const authority = f.sessions.managerFor("manager", "");
+    const initial = authority.reconcile("manager", new Map([["kept", "toy"]]));
+    await initial.ready;
+    const r = f.sessions.record("kept");
+    const scope = r.scope;
+    assert(scope && f.sessions.active(r));
+    assert.equal(authority.offer("kept"), undefined);
+    assert.equal(f.sessions.assigned("kept"), false);
+    await assert.rejects(f.sessions.serial("kept", f.sessions.start));
+    await assert.rejects(f.sessions.deliver("kept", [], "manager"));
+    if (fault === "link") {
+      const route = f.grants.find((b) => b.consumer === "manager" && b.export === "provider");
+      assert(route);
+      route.mismatched = true;
+      assert.throws(() => initial.check("hello"));
+    } else if (fault === "disconnect") {
+      f.back("manager");
+      f.drop("manager");
+    } else {
+      const route = f.grants.find((b) =>
+        fault === "owner"
+          ? b.consumer === PERSON && b.slot === "agents"
+          : b.consumer === "manager" && b.slot === "grants",
+      );
+      assert(route);
+      f.removed.send([route]);
+      f.added.send(route);
+    }
+    f.back("manager");
+    assert.throws(() => initial.connect(() => assert.fail()));
+    initial.close();
+    assert.throws(() => f.sessions.store(scope));
+    await f.sessions.restore("a");
+    assert(!r.scope && f.sessions.records.has("unknown"));
+    assert.deepEqual(f.assigned, ["a"]);
+    assert.deepEqual(f.released, ["a"]);
+  });
+}
+
+test("a late accepted assignment cannot escape a cancelled startup after its bound", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await setup(t, [kept()]);
+  await f.executors.register("a");
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.admit.mock.mockImplementationOnce(async () => {
+    entered();
+    await pending;
+  });
+  const authority = f.sessions.managerFor("manager", "");
+  const revoked = new Promise<void>((resolve) => f.revoking.on(() => resolve()));
+  const initial = authority.reconcile("manager", new Map([["kept", "toy"]]));
+  try {
+    await started;
+    t.mock.timers.tick(5000);
+    await initial.ready;
+    initial.close();
+  } finally {
+    release();
+  }
+  await revoked;
+  assert.equal(f.sessions.assigned("kept"), false);
+  assert.equal(f.sessions.records.get("kept")?.scope, undefined);
+  assert.deepEqual(f.released, ["a"]);
+});
+
+for (const loss of ["manager", "provider", "scope"] as const) {
+  test(`a mounted tree queued before ${loss} replacement cannot confirm a successor`, async (t) => {
+    const f = await setup(t, [kept()]);
+    if (loss === "scope") await f.executors.register("a");
+    await handoff(f, new Map([["kept", "toy"]]));
+    const r = f.sessions.record("kept");
+    // This operation is ahead of the delivery in the same agent's queue.
+    const change = f.sessions.serial("kept", async () => {
+      if (loss === "scope") {
+        const first = r.scope;
+        assert(first);
+        await f.sessions.release(r);
+        await f.sessions.place(r, "a");
+        assert(r.scope && r.scope !== first);
+      } else if (loss === "manager") {
+        f.drop("manager");
+        f.back("manager");
+      } else {
+        const grant = f.grants.find((b) => b.consumer === "manager" && b.export === "provider");
+        assert(grant);
+        f.removed.send([grant]);
+        f.added.send(grant);
+      }
+    });
+    const stale = f.sessions.deliver("kept", [], "manager");
+    await change;
+    await assert.rejects(stale);
+    assert.equal(r.mounted, undefined);
+    if (r.scope) await f.sessions.release(r);
+    await f.sessions.deliver("kept", [], "manager");
+    assert.deepEqual(r.mounted, []);
+  });
+}
 
 test("a provisional lease admits both hellos, then only a durable save enables the agent", async (t) => {
   const f = await managed(t);

@@ -21,6 +21,23 @@ const modelSlot = describeInterface(llmSession);
 const conversation = describeInterface(chat);
 const work = { capability: describeInterface(capability), tools: describeInterface(tools) };
 
+// Only wait for this initial batch. A slow worker keeps its ordinary assignment
+// and signals placement when it finishes, without holding management offline.
+async function initialRestores(jobs: Promise<void>[]) {
+  if (!jobs.length) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.all(jobs),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 5000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function managedAgents(
   hub: Hub,
   provider: string,
@@ -33,6 +50,9 @@ export function managedAgents(
   const { state } = hub;
   const committed = new WeakSet<RecordOfAgent>();
   const pending = new Map<string, Preparation>();
+  let preparing: { actor: string; close(): void } | undefined;
+  // A queued tree belongs to one uninterrupted management route.
+  let delivery = 0;
   let manager: string | undefined;
   let onPlaced: ((agent: string) => void) | undefined;
   let closed = false;
@@ -73,6 +93,8 @@ export function managedAgents(
   // Evict only the operation that lost authority, even with concurrent identical
   // creates. A new connection or an equivalent regrant cannot adopt an old reply.
   const disconnected = (actor: string) => {
+    if (preparing && (actor === preparing.actor || actor === provider)) preparing.close();
+    if (actor === manager || actor === provider) delivery++;
     for (const [key, item] of pending) {
       if (
         actor === manager ||
@@ -89,6 +111,21 @@ export function managedAgents(
   const offDisconnect = hub.onDisconnected(disconnected);
   const offClosed = state.onActorClosed(disconnected);
   const offRemoved = state.onBindingsRemoved((bindings) => {
+    for (const b of bindings) {
+      const internal =
+        (b.provider === HUB &&
+          b.slot === b.export &&
+          ["actors", "bindings", "grants"].includes(b.slot)) ||
+        (b.provider === provider && b.exposed && ["provider", "capabilities"].includes(b.export));
+      if (
+        preparing &&
+        ((b.consumer === preparing.actor && internal) ||
+          (b.consumer === PERSON && ["agents", "creation"].includes(b.slot)))
+      )
+        preparing.close();
+      if (b.consumer === manager && b.provider === provider && b.export === "provider" && b.exposed)
+        delivery++;
+    }
     for (const [key, item] of pending) {
       if (
         bindings.some(
@@ -105,24 +142,102 @@ export function managedAgents(
     }
   });
 
+  const workOwner = (agent: string, choice: Choice) => {
+    const offer = authority.offer(agent);
+    if (
+      !manager ||
+      closed ||
+      !offer?.capability ||
+      offer.choice.executor !== choice.executor ||
+      offer.choice.revision !== choice.revision ||
+      !hub.connected(manager) ||
+      !state.isManager(manager) ||
+      !state.holds(manager, "grants") ||
+      !roleBindings(state.bindings(manager), manager, provider, ["provider"]).complete
+    )
+      throw absent();
+    return { owner: manager, own: offer.capability };
+  };
   const authority: PlacementAuthority = {
     provider,
-    reconcile(actor, agents, placed) {
-      if (closed || manager) throw absent();
-      manager = actor;
-      onPlaced = placed;
-      const ready = new Set<string>();
+    reconcile(actor, agents) {
+      const rights = (phase: "links" | "hello" | "person" | "start") => {
+        if (!hub.connected(provider)) return false;
+        for (const name of ["actors", "bindings", "grants"]) {
+          const b = state.binding(actor, name);
+          if (
+            !b ||
+            b.provider !== HUB ||
+            b.export !== name ||
+            b.exposed ||
+            b.mismatched ||
+            b.interface !== `hub.${name}@1`
+          )
+            return false;
+        }
+        for (const name of ["agents", "creation"]) {
+          const b = state.binding(PERSON, name);
+          if (!b && phase !== "start") continue;
+          if (
+            !b ||
+            b.provider !== actor ||
+            b.export !== name ||
+            b.exposed ||
+            b.mismatched ||
+            b.interface !== `${name}@1`
+          )
+            throw new Error("The person's management route conflicts with an existing grant.");
+        }
+        return (
+          phase === "links" ||
+          roleBindings(state.bindings(actor), actor, provider, ["provider", "capabilities"])
+            .complete
+        );
+      };
+      if (closed || preparing || manager || hub.connected(actor) || !rights("links"))
+        throw absent();
+
+      // Before the verified manager joins, these records may reopen their chat
+      // channels, but no mounted tree or self-capability can be delivered yet.
+      const close = () => {
+        if (preparing?.close !== close) return;
+        preparing = undefined;
+        closed = true;
+        interrupt([...records.values()].filter((r) => committed.delete(r)));
+      };
+      preparing = { actor, close };
+      const check = (phase: Parameters<typeof rights>[0]) => {
+        const connected = phase === "person" || phase === "start";
+        if (preparing?.close !== close || hub.connected(actor) !== connected || !rights(phase))
+          throw absent();
+      };
+      const online = new Set<string>();
       for (const r of records.values()) {
         if (agents.get(r.agent) !== r.creatable) continue;
         committed.add(r);
-        if (executors.get(r.executor)) ready.add(r.executor);
+        if (executors.get(r.executor)?.definition.id === r.creatable) online.add(r.executor);
       }
-      // Discovery may have finished before management loaded its records.
-      for (const executor of ready) void restore(executor);
+      const jobs: Promise<void>[] = [];
+      for (const executor of online) {
+        const choice = executors.get(executor)?.choice;
+        const job = restore(executor);
+        if (choice && executors.current(choice)) jobs.push(job);
+      }
+      return {
+        ready: initialRestores(jobs),
+        check,
+        connect(placed) {
+          check("start");
+          preparing = undefined;
+          manager = actor;
+          onPlaced = placed;
+        },
+        close,
+      };
     },
     offer(agent) {
       const r = records.get(agent);
-      if (!r || !committed.has(r) || !active(r)) return;
+      if (!manager || !r || !committed.has(r) || !active(r)) return;
       const runtime = executors.get(r.executor);
       if (
         runtime?.choice &&
@@ -131,30 +246,22 @@ export function managedAgents(
       )
         return { ...runtime.definition, choice: runtime.choice };
     },
+    reachWork(agent, choice, holder, slot) {
+      const { owner } = workOwner(agent, choice);
+      const actual = state.declaration(agent, "export", "tools")?.iface;
+      if (actual?.id !== work.tools.id || actual.hash !== work.tools.hash) throw absent();
+      state.expose(owner, { provider: agent, export: "tools", to: holder, as: slot });
+    },
     withWork(agent, choice, apply) {
       const r = records.get(agent);
       const scope = r?.scope;
-      const owner = manager;
-      if (!r || r.agent !== agent || !scope || !owner) throw absent();
+      if (!r || r.agent !== agent || !scope) throw absent();
       const check = () => {
-        const offer = authority.offer(agent);
-        if (
-          closed ||
-          !offer?.capability ||
-          r.executor !== choice.executor ||
-          offer.choice.executor !== choice.executor ||
-          offer.choice.revision !== choice.revision ||
-          records.get(agent) !== r ||
-          r.scope !== scope ||
-          !hub.connected(owner) ||
-          !state.isManager(owner) ||
-          !state.holds(owner, "grants") ||
-          !roleBindings(state.bindings(owner), owner, provider, ["provider"]).complete
-        )
+        if (records.get(agent) !== r || r.scope !== scope || r.executor !== choice.executor)
           throw absent();
-        return offer.capability;
+        return workOwner(agent, choice);
       };
-      const own = check();
+      const { owner, own } = check();
       const names: (keyof typeof work)[] = ["capability"];
       if (own.views.some((view) => view.slot)) names.push("tools");
       state.withExposures(owner, { provider: agent, to: PERSON, exports: names }, (slots) => {
@@ -238,7 +345,35 @@ export function managedAgents(
     },
   };
   return {
-    authority,
+    managerFor(actor: string, credential: string): PlacementAuthority {
+      if (actor === PERSON || hub.connected(actor) || !state.authenticate(actor, credential))
+        throw absent();
+      return {
+        ...authority,
+        reconcile(candidate, agents) {
+          if (candidate !== actor) throw absent();
+          return authority.reconcile(actor, agents);
+        },
+      };
+    },
+    connected: () => !!manager && !closed,
+    mountCheck(caller: string) {
+      const admitted = delivery;
+      const check = () => {
+        if (
+          closed ||
+          !manager ||
+          manager !== caller ||
+          admitted !== delivery ||
+          !hub.connected(manager) ||
+          !hub.connected(provider) ||
+          !roleBindings(state.bindings(manager), manager, provider, ["provider"]).complete
+        )
+          throw absent();
+      };
+      check();
+      return check;
+    },
     committed: (r: RecordOfAgent) => committed.has(r),
     placed(r: RecordOfAgent) {
       if (committed.has(r)) onPlaced?.(r.agent);
@@ -265,6 +400,7 @@ export function managedAgents(
       check(r).assignment = assignment;
     },
     close() {
+      preparing?.close();
       closed = true;
       onPlaced = undefined;
       offDisconnect();

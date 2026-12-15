@@ -42,7 +42,7 @@ async function startPrograms(
     given.providePlacement?.(placement);
     await startProvider?.(kit, placement);
     const management = await startManagement(kit, {
-      authority: placement.authority,
+      managerFor: placement.managerFor,
       providers: { mcp, agents: placement.id },
       templates: [],
       capabilityTemplates: [],

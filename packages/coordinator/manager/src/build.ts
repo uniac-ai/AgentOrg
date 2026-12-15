@@ -159,11 +159,16 @@ interface Work {
 
 /** Private to management and its colocated maker. Only the durable save admits an agent. */
 export interface PlacementAuthority extends WorkAuthority {
+  reachWork(agent: string, choice: Choice, holder: string, slot: string): void;
   reconcile(
     manager: string,
     agents: ReadonlyMap<string, string>,
-    placed?: (agent: string) => void,
-  ): void;
+  ): {
+    ready: Promise<void>;
+    check(phase: "links" | "hello" | "person"): void;
+    connect(placed: (agent: string) => void): void;
+    close(): void;
+  };
   begin(
     caller: string,
     choice: Choice,
@@ -671,7 +676,10 @@ export function createBuild(parts: BuildParts) {
    * its agents unit, whose removal takes them off; holders go side by side, so a slow queue
    * holds up only its own.
    */
-  const reachAgents = async (which: (reached: string, holder: string) => boolean = () => true) => {
+  const reachAgents = async (
+    which: (reached: string, holder: string) => boolean = () => true,
+    workOnly = false,
+  ) => {
     const warned = (error: unknown) => {
       // Closed, with its record still here, or already taken off: nothing to do.
       if (!alreadyGone(error) && !(error instanceof Refused && error.code === "state"))
@@ -693,16 +701,19 @@ export function createBuild(parts: BuildParts) {
           // Each apart, so one that fails leaves the other as it should be.
           const work = async () => {
             if (reached.parent?.agent !== holder || !givesWork(id)) return;
-            if ((await hub.actorOf({ actorId: id })).connected)
-              await hub.expose({
-                provider: id,
-                export: TOOLS_EXPORT,
-                to: holder,
-                as: workSlot(id),
-              });
-            else await hub.unreach(holder, id, (binding) => hub.madeWork(holder, binding));
+            if (!(await hub.actorOf({ actorId: id })).connected)
+              return hub.unreach(holder, id, (binding) => hub.madeWork(holder, binding));
+            const placement = parts.authority;
+            if (placement?.provider === reached.provider) {
+              const offer = placement.offer(id);
+              if (records.agents[id] !== reached || !offer || !givesWork(id, offer)) return;
+              placement.reachWork(id, offer.choice, holder, workSlot(id));
+              return;
+            }
+            await hub.expose({ provider: id, export: TOOLS_EXPORT, to: holder, as: workSlot(id) });
           };
           await work().catch(warned);
+          if (workOnly) continue;
           await hub
             .expose({ provider: id, export: reached.chat, to: holder, as: chatSlot(id) })
             .catch(warned);
@@ -1468,7 +1479,8 @@ export function createBuild(parts: BuildParts) {
     /** Control's arguments: the JSON Schema of its AgentOrg control unit's form. */
     controlSchema: async () => schemaOf(await controlForm()),
     holdOwns,
-    assignmentReady,
+    assignmentReady: (agent: string) =>
+      assignmentReady(agent, () => reachAgents((id) => id === agent, true)),
     reachAgents,
     refreshSkills,
     catalog,

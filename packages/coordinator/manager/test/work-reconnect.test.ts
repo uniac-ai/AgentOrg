@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { HubState } from "@agentorg/hub";
-import { capability, PERSON, tools } from "@agentorg/interfaces";
+import { capability, chat, PERSON, tools } from "@agentorg/interfaces";
 import { describeInterface } from "@agentorg/sdk";
 import { createBuild, type PlacementAuthority } from "../src/build.ts";
 import { createHubEnd } from "../src/hub.ts";
 
-function setup(t: test.TestContext) {
+function setup(t: test.TestContext, maker = false) {
   const home = mkdtempSync(join(tmpdir(), "work-reconnect-"));
   const state = HubState.open(home);
   t.after(() => {
@@ -19,11 +19,13 @@ function setup(t: test.TestContext) {
     rmSync(home, { recursive: true, force: true });
   });
   const agent = state.createActor(PERSON, { name: "Helper" }).actorId;
+  const holder = maker ? state.createActor(PERSON, { name: "Maker" }).actorId : "";
   const declare = (operations: boolean) =>
     state.declareExternal(agent, {
       slots: {},
       exports: {
         capability: describeInterface(capability),
+        ...(maker ? { chat: describeInterface(chat) } : {}),
         ...(operations ? { tools: describeInterface(tools) } : {}),
       },
     });
@@ -41,11 +43,24 @@ function setup(t: test.TestContext) {
     retained: true,
     person: { capability: "former", operations: { work: "former_tools" } },
   };
-  const record = { provider: "maker", creatable: "assistant", units: [], capabilities: [held] };
+  const record = {
+    provider: "maker",
+    creatable: "assistant",
+    units: [],
+    mounted: [],
+    capabilities: [held],
+    chat: "chat",
+    ...(maker ? { parent: { agent: holder } } : {}),
+  };
   const flags = { available: true, failSave: false };
   const authority = {
     provider: "maker",
     offer: () => (flags.available ? { id: "assistant", choice, capability: own } : undefined),
+    reachWork: ((provider, selected, to, as) => {
+      assert.equal(selected, choice);
+      assert.equal(to, holder);
+      state.expose(PERSON, { provider, to, export: "tools", as });
+    }) satisfies PlacementAuthority["reachWork"],
     withWork: ((provider, selected, apply) => {
       assert.equal(selected, choice);
       state.withExposures(
@@ -57,7 +72,20 @@ function setup(t: test.TestContext) {
   };
   let saves = 0;
   const common = {
-    records: { agents: { [agent]: record } },
+    self: "manager",
+    records: {
+      agents: {
+        [agent]: record,
+        ...(maker
+          ? {
+              [holder]: {
+                units: [],
+                mounted: [{ capability: "control", arguments: { agents: "own" } }],
+              },
+            }
+          : {}),
+      },
+    },
     save() {
       if (flags.failSave) throw new Error("save refused");
       saves++;
@@ -69,6 +97,7 @@ function setup(t: test.TestContext) {
     ...common,
     managedProvider: authority.provider,
     hub: {
+      actors: { get: async () => ({ connected: true }) },
       grants: {
         async expose(input: Parameters<HubState["expose"]>[1]) {
           ordinary.push(input.export);
@@ -82,6 +111,7 @@ function setup(t: test.TestContext) {
   return {
     state,
     agent,
+    holder,
     declare,
     record,
     held,
@@ -148,4 +178,22 @@ test("direct self-views and unrelated units retain ordinary slot repair", async 
   f.held.from = "unit";
   await f.hub.reachHeld();
   assert.deepEqual(f.ordinary, ["capability", "tools", "capability"]);
+});
+
+test("a maker reaches managed Work only after the child's accepted assignment", async (t) => {
+  const f = setup(t, true);
+  const work = () => f.state.binding(f.holder, `work_${f.agent}`);
+  f.flags.available = false;
+  await f.build.reachAgents();
+  assert.equal(work(), undefined);
+  assert.deepEqual(f.ordinary, ["chat"]);
+  f.flags.available = true;
+  await f.build.assignmentReady(f.agent);
+  assert.equal(work()?.provider, f.agent);
+  assert.equal(work()?.export, "tools");
+  assert.deepEqual(f.ordinary, ["chat"]);
+  const existing = work();
+  f.flags.available = false;
+  await f.build.reachAgents();
+  assert.deepEqual(work(), existing);
 });

@@ -72,10 +72,66 @@ const alreadyGone = (error: unknown) => error instanceof Refused && error.code =
  * agent's list, again at whatever shows it may take it now.
  */
 export async function startManager(options: ManagerOptions): Promise<Manager> {
-  const log = options.log ?? quiet;
-  const { dir } = options;
+  const prepared = await prepareManager(options);
+  try {
+    await prepared.connect();
+    return prepared.start();
+  } finally {
+    await prepared.close();
+  }
+}
+
+/** Read once, then allow the coordinator to finish its provider links before hello. */
+export async function prepareManager(options: ManagerOptions) {
+  const { dir, authority } = options;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
+  const kept = createRecords(dir, options.log ?? quiet);
+  const made = new Map<string, string>();
+  if (authority)
+    for (const [agent, record] of Object.entries(kept.records.agents))
+      if (record.provider === authority.provider) made.set(agent, record.creatable);
+  const initial = authority?.reconcile(options.actorId, made);
+  await initial?.ready.catch((error) => {
+    initial.close();
+    throw error;
+  });
+  let connection: Awaited<ReturnType<typeof connectManager>> | undefined;
+  let used = false;
+  let started = false;
+  return {
+    check() {
+      initial?.check(connection ? "person" : "links");
+    },
+    async connect() {
+      if (used) throw new Refused("state", "Management was already prepared.");
+      used = true;
+      initial?.check("hello");
+      connection = await connectManager(options, kept, initial);
+    },
+    start(): Manager {
+      if (!connection || started) throw new Refused("state", "Management is not ready.");
+      connection.activate();
+      started = true;
+      return connection;
+    },
+    async close() {
+      if (started) return;
+      used = true;
+      initial?.close();
+      await connection?.close();
+      connection = undefined;
+    },
+  };
+}
+
+async function connectManager(
+  options: ManagerOptions,
+  kept: ReturnType<typeof createRecords>,
+  initial: ReturnType<PlacementAuthority["reconcile"]> | undefined,
+) {
+  const log = options.log ?? quiet;
+  const { dir } = options;
   const {
     records,
     save,
@@ -88,12 +144,12 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
     instanceOf,
     forget,
     unitMaking,
-  } = createRecords(dir, log);
+  } = kept;
   const library = createSkills(join(dir, "skills"));
   const activity = createActivity(join(dir, ACTIVITY));
 
   let refreshOffers = () => {};
-  let placed: ((agent: string) => void) | undefined;
+  let joined: (() => void) | undefined;
   let cleanup: Promise<void> | undefined;
   const client = await connect({
     hubUrl: options.hubUrl,
@@ -292,12 +348,9 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         void hubEnd
           .reachChats(agent)
           .catch((error) => log.warn(`Reaching a chat: ${messageOf(error)}`));
-      ctx.slots.actors.on("changed", ({ actor }) => reaching(actor));
-      // And for those that connected while management was away, once it can ask.
-      ctx.slots.actors.onBind(() => {
+      const reachChats = () => {
         for (const agent of Object.keys(records.agents)) reaching(agent);
-      });
-      /** The same for the person's slots to what agents hold: made again when one has gone. */
+      };
       /**
        * Have every agent hold what its creatable gives it of itself, where it doesn't yet: one pass
        * at a time, and asked again while one runs, one more after it.
@@ -346,8 +399,7 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         });
         return refreshingNow;
       };
-      placed = build.assignmentReady;
-      const holding = (actor?: string) =>
+      const holding = (actor?: string, snapshot = false) =>
         void (async () => {
           // What a capability provider offers is read again as it comes or goes, and as
           // management starts.
@@ -360,8 +412,11 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
           if (actor && unitProviders().some((one) => one.actor === actor)) void refreshing();
           // An agent provider that is back holds nothing of what is mounted on its agents; and
           // any that didn't take a list may take it now.
-          giveAll(actor);
-          giveOwed();
+          if (snapshot) agentEnd.providersChanged();
+          else {
+            giveAll(actor);
+            giveOwed();
+          }
           await Promise.all([
             build.holdOwns(actor, true),
             hubEnd.reachHeld(actor),
@@ -374,9 +429,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         })().catch((error) => {
           if (!alreadyGone(error)) log.warn(`Reaching what an agent holds: ${messageOf(error)}`);
         });
-      ctx.slots.actors.on("changed", ({ actor }) => holding(actor));
-      // And all of them once management can make a slot: what the Hub dropped while it was away.
-      ctx.slots.grants.onBind(() => holding());
       // An agent reaches management's agents@1 no more: what a release before exposed goes as
       // management starts, once it can both read and take off what is exposed.
       const unreaching = () => {
@@ -391,20 +443,24 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
             cleanup = undefined;
           });
       };
-      ctx.slots.grants.onBind(unreaching);
-      ctx.slots.bindings.onBind(unreaching);
-      // An agent provider exposed to it says what its agents hold of themselves: an agent made
-      // before its creatable gave one holds it from then on.
-      ctx.onExposed(owns);
-      // And a unit provider exposed to it may serve newer skills than were copied here.
-      ctx.onExposed(() => void refreshing());
-      // And a capability provider exposed to it, or no longer, changes what is on offer.
-      ctx.onExposed(readOffers);
-      // And an agent provider exposed to it anew, as at management's start, is given its agents'
-      // lists; and any that didn't take a list may take it now.
-      ctx.onExposed(() => {
-        if (agentEnd.providersChanged()) options.catalogChanged?.();
-      });
+      // No managed mounts, Work or queues before hello and the verified handoff.
+      // SDK slot notices may already have arrived by then, so consume that snapshot.
+      const observe = () => {
+        ctx.slots.actors.on("changed", ({ actor }) => {
+          reaching(actor);
+          holding(actor);
+        });
+        ctx.slots.actors.onBind(reachChats);
+        ctx.slots.grants.onBind(() => holding());
+        ctx.slots.grants.onBind(unreaching);
+        ctx.slots.bindings.onBind(unreaching);
+        ctx.onExposed(owns);
+        ctx.onExposed(() => void refreshing());
+        ctx.onExposed(readOffers);
+        ctx.onExposed(() => {
+          if (agentEnd.providersChanged()) options.catalogChanged?.();
+        });
+      };
       const control = createControl({
         self: options.actorId,
         records,
@@ -439,16 +495,6 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         handler: answers.asControl,
       });
 
-      ctx.exports.tools.implement({
-        list: async (_, { caller }) => ({
-          tools: [...(await control.list(caller)), ...offers.list(caller)],
-        }),
-        call: ({ name, arguments: input }, { caller }) =>
-          offers.has(name) ? offers.call(caller, name, input) : control.call(caller, name, input),
-        // A control call leaves nothing running.
-        stop: () => ({}),
-      });
-
       /**
        * A file of a skill exposed to the agent calling, `SKILL.md` if no `path`: refused `unknown`
        * when the skill isn't exposed to it or has no such file.
@@ -463,42 +509,59 @@ export async function startManager(options: ManagerOptions): Promise<Manager> {
         return text;
       };
 
-      // Its one tool, listed to an agent while a skill it is told of is exposed to it.
-      ctx.exports.skillTools.implement({
-        list: (_, { caller }) => ({
-          tools:
-            agentOf(caller) && settingsOf(caller).skills.some((name) => library.has(name))
-              ? [SKILL_TOOL]
-              : [],
-        }),
-        call: ({ name, arguments: input }, { caller }) => {
-          if (name !== SKILL_TOOL.name) throw new Refused("unknown", `There is no tool ${name}.`);
-          const asked = skillAsked(input);
-          return { output: fitted(skillFile(caller, asked.name, asked.path)) };
-        },
-        // Reading leaves nothing running.
-        stop: () => ({}),
-      });
+      // On an existing home calls can arrive immediately after hello. Publish
+      // every handler together, only once the owner and manager routes agree.
+      const serve = () => {
+        ctx.exports.tools.implement({
+          list: async (_, { caller }) => ({
+            tools: [...(await control.list(caller)), ...offers.list(caller)],
+          }),
+          call: ({ name, arguments: input }, { caller }) =>
+            offers.has(name) ? offers.call(caller, name, input) : control.call(caller, name, input),
+          // A control call leaves nothing running.
+          stop: () => ({}),
+        });
+        // Its one tool, listed to an agent while a skill it is told of is exposed to it.
+        ctx.exports.skillTools.implement({
+          list: (_, { caller }) => ({
+            tools:
+              agentOf(caller) && settingsOf(caller).skills.some((name) => library.has(name))
+                ? [SKILL_TOOL]
+                : [],
+          }),
+          call: ({ name, arguments: input }, { caller }) => {
+            if (name !== SKILL_TOOL.name) throw new Refused("unknown", `There is no tool ${name}.`);
+            const asked = skillAsked(input);
+            return { output: fitted(skillFile(caller, asked.name, asked.path)) };
+          },
+          // Reading leaves nothing running.
+          stop: () => ({}),
+        });
 
-      ctx.exports.agents.implement(answers.agents);
-      ctx.exports.agents2.implement(answers.agents2);
-      ctx.exports.creation.implement(answers.creation);
+        ctx.exports.agents.implement(answers.agents);
+        ctx.exports.agents2.implement(answers.agents2);
+        ctx.exports.creation.implement(answers.creation);
 
-      ctx.exports.connections.implement(answers.connections);
+        ctx.exports.connections.implement(answers.connections);
 
-      ctx.exports.skills.implement(answers.skills);
+        ctx.exports.skills.implement(answers.skills);
+        observe();
+      };
+      if (!initial) serve();
+      else
+        joined = () => {
+          initial.connect(build.assignmentReady);
+          serve();
+          reachChats();
+          unreaching();
+          void refreshing();
+          holding(undefined, true);
+        };
     },
   });
 
-  const { authority } = options;
-  if (authority) {
-    const made = new Map<string, string>();
-    for (const [agent, record] of Object.entries(records.agents)) {
-      if (record.provider === authority.provider) made.set(agent, record.creatable);
-    }
-    authority.reconcile(options.actorId, made, placed);
-  }
   return {
+    activate: () => joined?.(),
     refreshOffers,
     async close() {
       // The grants and bindings notices may arrive together during restart. Finish

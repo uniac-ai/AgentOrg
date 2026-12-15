@@ -176,7 +176,7 @@ async function startBundled(kit: ProgramKit, options: ProgramsOptions) {
   });
 
   const management = await startManagement(kit, {
-    authority: control.authority,
+    managerFor: control.managerFor,
     providers: { agents, mcp },
     registerComputer:
       computer && kit.firstIdentity(computer)

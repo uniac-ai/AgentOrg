@@ -66,7 +66,7 @@ export function createSessions(
     return task;
   }
   function serial<T>(agent: string, op: (r: RecordOfAgent) => Promise<T>) {
-    if (closing) return Promise.reject<T>(absent());
+    if (closing || (access && !access.connected())) return Promise.reject<T>(absent());
     return enqueue(agent, () => op(record(agent)));
   }
   function cancelNotice(scope: string) {
@@ -282,6 +282,7 @@ export function createSessions(
       admission?.();
       if (
         closing ||
+        !committed(r) ||
         records.get(agent) !== r ||
         executors.destination(r, executor).runtime !== runtime
       )
@@ -383,9 +384,10 @@ export function createSessions(
   async function forExecutor(executor: string, op: (r: RecordOfAgent) => Promise<void>) {
     // Recheck after earlier operations, including moves and retirement, have settled.
     const jobs = [...records.values()].filter((r) => r.executor === executor && committed(r));
-    await each(jobs, ({ agent }) =>
-      serial(agent, async (r) => {
-        if (r.executor === executor) await op(r);
+    await each(jobs, (r) =>
+      enqueue(r.agent, async () => {
+        if (!closing && records.get(r.agent) === r && committed(r) && r.executor === executor)
+          await op(r);
       }),
     );
   }
@@ -408,16 +410,32 @@ export function createSessions(
     });
   }
 
+  async function mounted(
+    r: RecordOfAgent,
+    tree: NonNullable<RecordOfAgent["mounted"]>,
+    check?: () => void,
+  ) {
+    if (access && !check) throw absent();
+    check?.();
+    saveIntent(r, { mounted: tree });
+    confirmed.add(r.agent);
+    if (active(r)) return control(r, (m) => m.run.mounted({ agent: r.agent, mounted: tree }));
+    return {};
+  }
+
   return {
     records,
-    authority: access?.authority,
+    managerFor(actor: string, credential: string) {
+      if (!access) throw absent();
+      return access.managerFor(actor, credential);
+    },
     claim(provision: string | undefined, caller: string | undefined, choice: Choice) {
       if (!access && provision !== undefined) throw absent();
       return access?.claim(provision, caller, choice);
     },
     assigned(agent: string) {
       const r = records.get(agent);
-      return !!r && committed(r);
+      return !!r && committed(r) && (!access || access.connected());
     },
     // Called during both agent and store hello, before assign can reply.
     leaseExecutor(actor: string) {
@@ -485,11 +503,17 @@ export function createSessions(
       if (executors.get(r.executor)) await place(r, r.executor);
       return {};
     },
-    async mounted(r: RecordOfAgent, mounted: NonNullable<RecordOfAgent["mounted"]>) {
-      saveIntent(r, { mounted });
-      confirmed.add(r.agent);
-      if (active(r)) return control(r, (m) => m.run.mounted({ agent: r.agent, mounted }));
-      return {};
+    mounted,
+    async deliver(agent: string, tree: NonNullable<RecordOfAgent["mounted"]>, caller: string) {
+      if (!access) return serial(agent, (r) => mounted(r, tree));
+      const check = access.mountCheck(caller);
+      const admitted = record(agent);
+      const { scope, executor } = admitted;
+      return serial(agent, (r) => {
+        if (r !== admitted || r.executor !== executor || (scope && r.scope !== scope))
+          throw absent();
+        return mounted(r, tree, check);
+      });
     },
     removed(r: RecordOfAgent, capability: string) {
       return (

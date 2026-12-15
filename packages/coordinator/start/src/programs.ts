@@ -5,7 +5,7 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PersonCalls } from "@agentorg/gateway";
 import type { BindingRecord } from "@agentorg/hub";
-import { type ManagerOptions, startManager } from "@agentorg/manager";
+import { type ManagerOptions, prepareManager } from "@agentorg/manager";
 import { startMcpProvider } from "@agentorg/mcp";
 import type { Log } from "@agentorg/sdk";
 
@@ -81,8 +81,14 @@ export function programKit(
     return bindings.filter((binding) => binding.consumer === "person");
   };
   /** Bind the person's `slot` to `export` of `provider`, unless it is bound already. */
-  const personSlot = async (slot: string, provider: string, exported: string) => {
+  const personSlot = async (
+    slot: string,
+    provider: string,
+    exported: string,
+    check?: () => void,
+  ) => {
     if ((await personBindings()).some((binding) => binding.slot === slot)) return;
+    check?.();
     await call("grants", "bind", { consumer: "person", slot, provider, export: exported });
   };
   const closers: (() => Promise<void>)[] = [];
@@ -138,7 +144,7 @@ export function startManagement(
   kit: ProgramKit,
   options: {
     providers: { agents?: string; mcp?: string };
-    authority?: ManagerOptions["authority"];
+    managerFor: (actor: string, credential: string) => NonNullable<ManagerOptions["authority"]>;
     registerComputer?: (management: string) => void;
     templates: NonNullable<ManagerOptions["templates"]>;
     capabilityTemplates: NonNullable<ManagerOptions["capabilityTemplates"]>;
@@ -154,26 +160,10 @@ export function startManagement(
       hubBinding("grants"),
       hubBinding("bindings"),
     ]);
-    // Each provider is connected to management before management starts, so it has them from its
-    // first moment: on the first start after a provider's export changed its contract, the Hub
-    // has dropped what was exposed of it. One still there is given back as it is.
-    for (const provider of [agents, mcp])
-      if (provider)
-        await attempt("connecting a provider to management", () =>
-          call("grants", "expose", { provider, export: "provider", to: actorId }),
-        );
-    // Management mounts both local execution plugins and remote capabilities.
-    const exposeCapabilities = (provider: string) =>
-      attempt("connecting a provider's capabilities to management", () =>
-        call("grants", "expose", { provider, export: "capabilities", to: actorId }),
-      );
-    if (agents) await exposeCapabilities(agents);
-    if (registerComputer)
-      await attempt("connecting the computer to management", async () => registerComputer(actorId));
-    if (mcp) await exposeCapabilities(mcp);
-    // Management outlasts the providers at the end.
-    const running = await startManager({
-      authority: options.authority,
+    const authority = options.managerFor(actorId, credential);
+    if (authority.provider !== agents) throw new Error("The agent provider does not match.");
+    const prepared = await prepareManager({
+      authority,
       hubUrl,
       actorId,
       credential,
@@ -184,36 +174,50 @@ export function startManagement(
       catalogChanged: kit.catalogChanged,
       ...(options.listWaitMs === undefined ? {} : { listWaitMs: options.listWaitMs }),
     });
-    // Placement aggregates several executors behind one capability provider. Re-read
-    // its offers even when that provider itself never went away.
-    kit.offersChanged = running.refreshOffers;
-    closers.push(() => running.close());
-    for (const [slot, exported] of [
-      ["agents", "agents"],
-      ["creation", "creation"],
-      ["connections", "connections"],
-      ["skills", "skills"],
-    ] as const)
-      await personSlot(slot, actorId, exported);
-    // Its agents@2, exposed to the person beside agents@1 until the page moves to it.
-    await call("grants", "expose", {
-      provider: actorId,
-      export: "agents2",
-      to: "person",
-      as: "agents2",
-    });
-    const bindings = await kit.personBindings();
-    for (const slot of ["agents", "creation"]) {
-      const route = bindings.find((binding) => binding.slot === slot);
-      if (
-        !route ||
-        route.provider !== actorId ||
-        route.export !== slot ||
-        route.interface !== `${slot}@1` ||
-        route.exposed ||
-        route.mismatched
-      )
-        throw new Error("The person's management route conflicts with an existing grant.");
+    try {
+      // Recreate only the existing internal links. The computer retains its own
+      // registration lifecycle. Both placement exports are required at hello.
+      const expose = async (provider: string, name: string) => {
+        prepared.check();
+        const link = () => call("grants", "expose", { provider, export: name, to: actorId });
+        if (provider === agents) await link();
+        else await attempt("connecting a provider to management", link);
+      };
+      await expose(agents, "provider");
+      if (mcp) await expose(mcp, "provider");
+      await expose(agents, "capabilities");
+      if (registerComputer) {
+        prepared.check();
+        await attempt("connecting the computer to management", async () =>
+          registerComputer(actorId),
+        );
+      }
+      if (mcp) await expose(mcp, "capabilities");
+      await prepared.connect();
+      for (const [slot, exported] of [
+        ["agents", "agents"],
+        ["creation", "creation"],
+        ["connections", "connections"],
+        ["skills", "skills"],
+      ] as const) {
+        prepared.check();
+        await personSlot(slot, actorId, exported, prepared.check);
+      }
+      prepared.check();
+      // Its agents@2, exposed to the person beside agents@1 until the page moves to it.
+      await call("grants", "expose", {
+        provider: actorId,
+        export: "agents2",
+        to: "person",
+        as: "agents2",
+      });
+      // Activation checks the live person routes together with the placement links.
+      const running = prepared.start();
+      kit.offersChanged = running.refreshOffers;
+      // Management outlasts the providers at the end.
+      closers.push(() => running.close());
+    } finally {
+      await prepared.close();
     }
     kit.provideManagement?.(actorId);
     kit.catalogChanged?.();

@@ -2,6 +2,7 @@
 // individual agent sessions have different lifetimes and failure boundaries.
 import type { Hub } from "@agentorg/hub";
 import { agentControl, capabilityProvider, kv, PERSON, placement } from "@agentorg/interfaces";
+
 import { Refused } from "@agentorg/sdk";
 import { connect } from "@agentorg/sdk/client";
 import { allocation } from "./allocation.js";
@@ -82,7 +83,7 @@ export async function startPlacement(
       });
       ctx.exports.provider.implement({
         ...allocation(hub, data, executors, sessions),
-        mounted: ({ agent, mounted }) => serial(agent, (r) => sessions.mounted(r, mounted)),
+        mounted: ({ agent, mounted }, { caller }) => sessions.deliver(agent, mounted, caller),
         status: ({ agent }) => sessions.status(agent),
         start: ({ agent }) => serial(agent, sessions.start),
         stop: ({ agent }) => serial(agent, sessions.stop),
@@ -141,9 +142,7 @@ export async function startPlacement(
     }) satisfies LocalProvider,
     register: (executor: string) => executors.register(executor),
     current: (choice: Choice) => executors.current(choice),
-    get authority() {
-      return sessions.authority;
-    },
+    managerFor: (actor: string, credential: string) => sessions.managerFor(actor, credential),
     leaseExecutor: (actor: string) => sessions.leaseExecutor(actor),
     assigned: (agent: string) => sessions.assigned(agent),
     ready: (executor: string) => executors.ready(executor),

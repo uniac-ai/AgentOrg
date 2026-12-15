@@ -65,9 +65,20 @@ export function createSelfWork(parts: {
   };
 
   /** Whether an agent holds Work of its own with an operation to call. */
-  const givesWork = (agent: string) =>
+  const compatible = (agent: string, held: Held, own: Own) =>
+    held.actor === agent &&
+    held.id === own.id &&
+    !!held.person &&
+    isDeepStrictEqual(
+      held.views.map((view) => [view.slot, view.operation]),
+      own.views.map((view) => [view.slot, view.operation]),
+    );
+  const givesWork = (agent: string, offer?: BaseOffer) =>
     agents[agent]?.capabilities.some(
-      (one) => one.from === agent && Object.keys(one.person?.operations ?? {}).length > 0,
+      (one) =>
+        one.from === agent &&
+        Object.keys(one.person?.operations ?? {}).length > 0 &&
+        (!offer || (!!offer.capability && compatible(agent, one, offer.capability))),
     ) === true;
   /**
    * Have each agent hold what its creatable gives it of itself where it doesn't yet, as an agent
@@ -114,17 +125,7 @@ export function createSelfWork(parts: {
           }
           // Repair only the same self-view. Keep the saved capability and any
           // fields from a later version, changing just the person's actual slots.
-          if (
-            previous &&
-            (previous.actor !== id ||
-              previous.id !== own.id ||
-              !previous.person ||
-              !isDeepStrictEqual(
-                previous.views.map((view) => [view.slot, view.operation]),
-                own.views.map((view) => [view.slot, view.operation]),
-              ))
-          )
-            return;
+          if (previous && !compatible(id, previous, own)) return;
           const before = record.capabilities;
           let persisted = false;
           try {
@@ -152,11 +153,13 @@ export function createSelfWork(parts: {
 
   // A hello can arrive before assignment is ready. Never wait for an agent's
   // management queue in the placement queue that it may be waiting for.
-  const assignmentReady = (agent: string) => {
-    void holdOwns(agent, true).catch((error) => {
-      if (!(error instanceof Refused && error.code === "unknown"))
-        log.warn(`Reaching an agent's Work: ${messageOf(error)}`);
-    });
+  const assignmentReady = (agent: string, reach: () => Promise<void>) => {
+    return holdOwns(agent, true)
+      .then(reach)
+      .catch((error) => {
+        if (!(error instanceof Refused && error.code === "unknown"))
+          log.warn(`Reaching an agent's Work: ${messageOf(error)}`);
+      });
   };
   return { holdOwn, holdOwns, givesWork, assignmentReady };
 }
