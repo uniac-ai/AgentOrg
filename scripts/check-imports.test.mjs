@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { folders, isReference, listOf, literals, sharedName, siblingOf } from "./check-imports.mjs";
 
 /** The references the scanner finds in a source, as `line text`, with `(import)` on specifiers. */
@@ -149,4 +151,37 @@ test("regular expressions, JSX text and code in a template don't throw the readi
     'const c = "@agentorg/manager";',
   ].join("\n");
   assert.deepEqual(found(source), ["2 @agentorg/hub", "3 @agentorg/mcp", "5 @agentorg/manager"]);
+});
+
+test("shell and manager have no circular local runtime imports", async () => {
+  // Let the shell's bundler resolve TS, TSX and re-exports and erase type-only references.
+  const fromShell = createRequire(new URL("../packages/shell/package.json", import.meta.url));
+  const { build } = fromShell("esbuild");
+  const { metafile } = await build({
+    absWorkingDir: fileURLToPath(new URL("../", import.meta.url)),
+    entryPoints: [
+      "packages/shell/src/**/*.tsx",
+      "packages/shell/src/**/*.ts",
+      "packages/coordinator/manager/src/**/*.ts",
+    ],
+    bundle: true,
+    packages: "external",
+    platform: "node",
+    format: "esm",
+    outdir: "dist",
+    write: false,
+    metafile: true,
+  });
+  const done = new Set();
+  const visiting = new Set();
+  function visit(file) {
+    if (done.has(file)) return;
+    if (visiting.has(file)) assert.fail([...visiting, file].join(" → "));
+    visiting.add(file);
+    for (const edge of metafile.inputs[file].imports)
+      if (!edge.external && edge.kind !== "dynamic-import") visit(edge.path);
+    visiting.delete(file);
+    done.add(file);
+  }
+  for (const file of Object.keys(metafile.inputs)) visit(file);
 });
