@@ -1,10 +1,14 @@
 // Build the relocatable desktop tree and the three detached Node roles from a clean workspace build.
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
+  constants,
+  copyFileSync,
   cpSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -13,6 +17,8 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { putCoordinator } from "./coordinator/assets.mjs";
+import { verifyBundledComputer, verifyComputerInput } from "./mac-app/computer-input.mjs";
+import { connector, playwright, sdk, service } from "./mac-app/computer-inventory.mjs";
 import { writeWebArchive } from "./release-archive.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -27,8 +33,8 @@ const entries = {
   desktop: [...frontend, ...provider, "@agentorg/coordinator"],
 };
 
-// The lock currently resolves each role to one copy of each dependency at the root. Do not
-// silently flatten a future nested dependency or copy a developer's npm workspace links.
+// The normal role graph is flat. The computer packages are a separate physical install
+// inside the app, including their own SDK, which must never replace the workspace SDK.
 export function dependencies(role, packages) {
   if (!Object.hasOwn(entries, role)) throw new Error("Unknown distribution role.");
   const closure = new Map();
@@ -50,7 +56,44 @@ export function dependencies(role, packages) {
     for (const child of [...required, ...peers]) add(child, folder);
   }
   for (const entry of entries[role]) add(entry, "packages/app");
+  if (role === "desktop") {
+    const local = (name, version) => {
+      const folder = `packages/app/node_modules/${name}`;
+      const locked = packages[folder];
+      if (!version || locked?.version !== version || locked.link || closure.has(name))
+        throw new Error(`Invalid locked desktop dependency ${name}.`);
+      if (!name.includes("/node_modules/")) closure.set(name, folder);
+      return locked.dependencies;
+    };
+    const host = packages["packages/app"];
+    const server = local(service, host.devDependencies[service]);
+    const client = local(connector, host.dependencies[connector]);
+    local(playwright, server[playwright]);
+    local(sdk, client["@agentorg/sdk"]);
+  }
   return closure;
+}
+
+// Unlike workspace copies, the connector includes its own published SDK and its bundled
+// implementations. Copy only physical files as data, including the nested notices.
+export function copyVendor(source, destination) {
+  const info = lstatSync(source);
+  if (info.isFile() && info.nlink === 1) {
+    copyFileSync(source, destination, constants.COPYFILE_EXCL);
+    chmodSync(destination, 0o644);
+    return;
+  }
+  if (!info.isDirectory() || basename(source) === ".bin")
+    throw new Error("Unexpected vendor entry.");
+  mkdirSync(destination, { recursive: true });
+  for (const name of readdirSync(source)) copyVendor(join(source, name), join(destination, name));
+}
+
+// The input verifier has assembled the complete nested SDK. No second install or fallback.
+export function copyComputer({ modules, manifest }, out) {
+  for (const name of [service, connector, playwright])
+    copyVendor(join(modules, name), join(out, "node_modules", name));
+  copyVendor(manifest, join(out, "desktop.json"));
 }
 
 function copy(source, destination) {
@@ -79,6 +122,8 @@ function entry(role, out, page) {
     exports: { "./distribution": app.exports["./distribution"].default },
   });
   const files = ["config", "distribution", "enrollment"];
+  if (role === "desktop")
+    files.push("desktop-computer", "computer-service", "work-folders", "folder-control");
   if (role !== "provider") {
     files.push("frontend");
     cpSync(page, join(out, "frontend"), { recursive: true });
@@ -106,7 +151,7 @@ function entry(role, out, page) {
   }
 }
 
-function stage(role, out, page, packages) {
+function stage(role, out, page, packages, computer) {
   if (role === "coordinator") {
     mkdirSync(out);
     put(join(out, "package.json"), {
@@ -121,6 +166,8 @@ function stage(role, out, page, packages) {
     putCoordinator(out, page, true);
   } else entry(role, out, page);
   for (const [name, folder] of dependencies(role, packages)) {
+    // These lock entries are verified against the private input and relocated payload.
+    if (role === "desktop" && folder.startsWith("packages/app/node_modules/")) continue;
     const dest = join(out, "node_modules", name);
     const spec = read(`${folder}/package.json`);
     if (spec.name !== name || spec.version !== packages[folder].version)
@@ -135,9 +182,16 @@ function stage(role, out, page, packages) {
     put(join(dest, "package.json"), spec);
     for (const file of spec.files) copy(join(folder, file), join(dest, file));
   }
+  if (role === "desktop") {
+    copyComputer(computer, out);
+    verifyBundledComputer(out);
+  }
 }
 
-async function build(destination) {
+async function build(destination, input) {
+  if (process.platform !== "darwin" || process.arch !== "arm64")
+    throw new Error("The desktop stage requires an Apple silicon Mac.");
+  const computer = verifyComputerInput(input);
   const { version } = app;
   const { packages } = read("package-lock.json");
   if (packages["packages/app"].version !== version) throw new Error("App version mismatch.");
@@ -157,13 +211,14 @@ async function build(destination) {
       await writeWebArchive(work, "agentorg", join(destination, file));
       rmSync(out, { recursive: true });
     }
-    stage("desktop", join(destination, "agentorg"), page, packages);
+    stage("desktop", join(destination, "agentorg"), page, packages, computer);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.length !== 3) throw new Error("Provide a new staging directory.");
-  await build(resolve(process.argv[2]));
+  if (process.argv.length !== 4 || !process.argv[2] || !process.argv[3])
+    throw new Error("Provide a new staging directory and the verified desktop input.");
+  await build(resolve(process.argv[2]), resolve(process.argv[3]));
 }

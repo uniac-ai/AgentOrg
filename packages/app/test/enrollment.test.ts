@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
+import { checkDesktopHome, configOf, coordinatorOptions } from "../src/config.ts";
 import { openDashboard, PairingError, pair } from "../src/enrollment.ts";
+import { folders } from "./distribution-folders.ts";
 
 // All transport calls terminate here. No provider, login or socket.
 function setup(t: test.TestContext) {
@@ -28,6 +38,13 @@ function setup(t: test.TestContext) {
     offline: false,
     outcome: "active",
     onReady: () => {},
+    onOpen: () => {},
+    embedded: false,
+    supportsComputer: false,
+    computer: undefined as { actorId: string; credential: string } | undefined,
+    challenge: undefined as string | undefined,
+    revokedComputer: false,
+    retired: 0,
     revoked: false,
   };
   const request: typeof fetch = async (url, options) => {
@@ -41,6 +58,7 @@ function setup(t: test.TestContext) {
     const input = JSON.parse(String(options.body));
     calls.push(pathname);
     if (pathname === "/provider/enroll") {
+      assert.equal(input.computer, state.supportsComputer ? true : undefined);
       if (used.has(input.code)) return new Response(null, { status: 403 });
       used.add(input.code);
       const role = state.wrongRole ? "desktop" : input.role;
@@ -49,15 +67,40 @@ function setup(t: test.TestContext) {
         pending: `${input.code}-pending`,
         ...(role === "frontend" ? {} : provider),
         ...(role === "provider" ? {} : { session: "owner" }),
+        computer: state.computer,
       });
     }
     if (pathname === "/provider/identity") {
+      if (input.actorId) {
+        assert.equal(input.actorId, state.computer?.actorId);
+        assert.match(input.nonce, /^[A-Za-z0-9_-]{43}$/);
+        state.challenge = input.nonce;
+      }
       const data = Buffer.from(JSON.stringify([origin, input.nonce]));
       const key = state.rotated ? generateKeyPairSync("ed25519").privateKey : keys.privateKey;
       return Response.json({ signature: sign(null, data, key).toString("base64url") });
     }
-    if (pathname === "/provider/open")
+    if (pathname === "/provider/computer") {
+      assert(state.challenge);
+      assert.deepEqual(input, { ...state.computer, nonce: state.challenge });
+      state.challenge = undefined;
+      return state.revokedComputer
+        ? new Response(null, { status: 403 })
+        : Response.json({ manager: "fixture-manager" });
+    }
+    if (pathname === "/provider/open") {
+      assert.deepEqual(
+        input,
+        state.embedded ? { session: "owner", embedded: true } : { session: "owner" },
+      );
+      state.onOpen();
       return state.revoked ? new Response(null, { status: 403 }) : Response.json({ code: "short" });
+    }
+    if (pathname === "/provider/retire") {
+      assert.deepEqual(input, { code: "short" });
+      state.retired++;
+      return Response.json({});
+    }
     if (pathname === "/provider/resolve") {
       if (state.offline) throw new Error();
       assert(used.has(input.pending.replace(/-pending$/, "")));
@@ -101,16 +144,165 @@ test("fresh desktop enrollment registers once, then verifies identity before reu
   assert.deepEqual(calls, ["/provider/identity"]);
 });
 
+test("Connect can precede Local and return without changing either home on Local reopen", async (t) => {
+  const { config, request, calls, state } = setup(t);
+  const { root, version } = folders(t);
+  const home = realpathSync.native(config.home);
+  const local = configOf({ mode: "local", home });
+  const connect = { ...config, home };
+  const support = { computer: true } as const;
+  state.supportsComputer = true;
+  state.computer = { actorId: "root", credential: "fixture-root" };
+  checkDesktopHome(home, false);
+  const paired = await pair(connect, "first", request, undefined, support);
+  await paired.ready();
+  checkDesktopHome(home, true);
+  const folder = coordinatorOptions(local, root, version).home;
+  assert.equal(folder, join(home, "coordinator"));
+  writeFileSync(join(folder, "prior"), "local");
+  for (const child of ["provider", "computer"]) mkdirSync(join(home, child), { mode: 0o700 });
+  checkDesktopHome(home, false);
+  const again = await pair(connect, undefined, request, undefined, support);
+  await again.ready();
+  assert.equal(again.root, paired.root);
+  assert(again.computer);
+  assert.deepEqual(calls, ["/provider/enroll", "/provider/ready", "/provider/identity"]);
+  checkDesktopHome(home, true);
+  assert.equal(coordinatorOptions(local, root, version).home, folder);
+  assert.equal(readFileSync(join(folder, "prior"), "utf8"), "local");
+});
+
+test("desktop support alone never grants a computer or upgrades a previous pairing", async (t) => {
+  const { config, request, state, calls } = setup(t);
+  const opts = { computer: true } as const;
+  const old = await pair(config, "old", request);
+  await old.ready();
+  assert.equal((await pair(config, undefined, request, undefined, opts)).computer, undefined);
+  state.supportsComputer = true;
+  const plain = await pair(config, "plain", request, undefined, opts);
+  await plain.ready();
+  assert.equal(plain.computer, undefined);
+  assert(!calls.includes("/provider/computer"));
+});
+
+test("a dormant computer requires a fresh pinned challenge after each root hello", async (t) => {
+  const { config, request, state, calls } = setup(t);
+  const signal = new AbortController().signal;
+  const opts = { computer: true } as const;
+  state.supportsComputer = true;
+  state.computer = { actorId: "root", credential: "fixture-root" };
+  const device = await pair(config, "explicit", request, signal, opts);
+  assert(device.computer);
+  await assert.rejects(device.computer(signal));
+  await device.ready();
+  assert.deepEqual(calls, ["/provider/enroll", "/provider/ready"]);
+  assert(!JSON.stringify(device.provider).includes("root"));
+  const resumed = await pair(config, undefined, request, signal, opts);
+  await resumed.ready();
+  assert(resumed.computer);
+  calls.length = 0;
+  const attempt = await resumed.computer(signal);
+  assert.equal(attempt.actorId, "root");
+  assert.deepEqual(calls, ["/provider/identity"]);
+  assert.equal(await attempt.register(), "fixture-manager");
+  await assert.rejects(attempt.register());
+  assert.deepEqual(calls, ["/provider/identity", "/provider/identity", "/provider/computer"]);
+  const late = await resumed.computer(signal);
+  state.rotated = true;
+  await assert.rejects(late.register());
+  await assert.rejects(resumed.computer(signal));
+  assert.equal(calls.filter((path) => path === "/provider/computer").length, 1);
+});
+
+test("a lost completion and separate computer revocation preserve the selected chat pair", async (t) => {
+  const { config, request, state, calls } = setup(t);
+  const signal = new AbortController().signal;
+  const opts = { computer: true } as const;
+  state.supportsComputer = true;
+  state.computer = { actorId: "root", credential: "fixture-root" };
+  const fresh = await pair(config, "explicit", request, signal, opts);
+  state.loseAck = state.offline = true;
+  await assert.rejects(fresh.ready());
+  state.revokedComputer = true;
+  state.offline = false;
+  const recovered = await pair(config, "unused", request, signal, opts);
+  assert.equal(recovered.root, fresh.root);
+  await recovered.ready();
+  assert(recovered.computer && recovered.open);
+  const attempt = await recovered.computer(signal);
+  await assert.rejects(attempt.register());
+  await assert.rejects(attempt.register());
+  await recovered.open();
+  assert.equal(calls.filter((path) => path === "/provider/enroll").length, 1);
+  assert.equal(calls.filter((path) => path === "/provider/computer").length, 1);
+  rmSync(join(recovered.root, "computer", "actor"));
+  const again = await pair(config, undefined, request, signal, opts);
+  await again.ready();
+  assert(again.computer && again.provider && again.open);
+  await assert.rejects(again.computer(signal));
+  await again.open();
+});
+
 test("a detached dashboard checks the identity again before handing over owner access", async (t) => {
   const { config, calls, state, request } = setup(t);
   const page = await pair({ ...config, mode: "frontend" }, "first", request);
   assert(page.open);
+  assert.equal(page.embedded, undefined);
   await page.ready();
   await page.open();
   calls.length = 0;
   state.rotated = true;
   await assert.rejects(page.open(), PairingError);
   assert.deepEqual(calls, ["/provider/identity"]);
+});
+
+test("a desktop adapter retires only its own confirmed embedded request", async (t) => {
+  const { config, request, state, calls } = setup(t);
+  const shutdown = new AbortController();
+  const page = await pair(config, "first", request, shutdown.signal);
+  await page.ready();
+  const view = page.embedded;
+  assert(view);
+  state.embedded = true;
+  calls.length = 0;
+  assert.equal(await view.open(), "short");
+  await assert.rejects(view.open(), PairingError);
+  shutdown.abort();
+  await Promise.all([view.close(), view.close()]);
+  assert.equal(state.retired, 1);
+  assert.deepEqual(calls, [
+    "/provider/identity",
+    "/provider/open",
+    "/provider/identity",
+    "/provider/retire",
+  ]);
+});
+
+test("closing during issuance retires a delayed reply without handing off a ticket", async (t) => {
+  const { config, request, state } = setup(t);
+  const shutdown = new AbortController();
+  const page = await pair(config, "first", request, shutdown.signal);
+  await page.ready();
+  assert(page.embedded);
+  state.embedded = true;
+  state.onOpen = () => shutdown.abort();
+  await assert.rejects(page.embedded.open());
+  await page.embedded.close();
+  assert.equal(state.retired, 1);
+});
+
+test("a different coordinator never receives a retirement proof", async (t) => {
+  const { config, request, state, calls } = setup(t);
+  const page = await pair(config, "first", request);
+  await page.ready();
+  assert(page.embedded);
+  state.embedded = true;
+  await page.embedded.open();
+  state.rotated = true;
+  calls.length = 0;
+  await assert.rejects(page.embedded.close(), PairingError);
+  assert.deepEqual(calls, ["/provider/identity"]);
+  assert.equal(state.retired, 0);
 });
 
 test("an unknown origin needs an invitation and a refused attempt preserves the previous origin", async (t) => {

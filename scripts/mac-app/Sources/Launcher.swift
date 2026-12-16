@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 // One bundled Node child per desktop session. All input travels over its
-// private pipe. The launcher owns the dashboard and any browser handoff.
+// private pipe. A handoff belongs exclusively to the current native window.
 @MainActor
 final class Launcher: RuntimeChild {
     let process = Process()
@@ -37,8 +37,9 @@ final class Launcher: RuntimeChild {
                 // launcher keeps stdout open for the rest of the session.
                 while true {
                     let count = Darwin.read(reader.fileDescriptor, &buffer, buffer.count)
-                    if count == 0 { break }
                     if count < 0 && errno == EINTR { continue }
+                    // An unexpected EOF also retires the view immediately.
+                    // During normal shutdown the owner ignores further replies.
                     guard count > 0 else { throw LauncherReply.Reason.startup }
                     try replies.read(Data(buffer.prefix(count))) { event in
                         DispatchQueue.main.async { reply(event) }
@@ -60,8 +61,8 @@ final class Launcher: RuntimeChild {
         }
     }
 
-    func open() throws {
-        try input.fileHandleForWriting.write(contentsOf: Data("{\"action\":\"open\"}\n".utf8))
+    func folders(_ request: WorkFolders.Request) throws {
+        try input.fileHandleForWriting.write(contentsOf: request.line())
     }
 
     func closeInput() {

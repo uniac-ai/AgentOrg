@@ -20,6 +20,7 @@ const SHELL_FILES = [
   "scripts/check-node-sum.sh",
   "scripts/github-release.sh",
   "scripts/mac-app/build.sh",
+  "scripts/mac-app/prepare-computer.sh",
   "scripts/mac-release-check.sh",
   "scripts/smoke-packed.sh",
 ];

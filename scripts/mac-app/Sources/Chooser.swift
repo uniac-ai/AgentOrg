@@ -49,7 +49,8 @@ struct Chooser: View {
                 }
                 Spacer()
             case .running:
-                running
+                // The authenticated dashboard takes over this same window.
+                EmptyView()
             }
         }
         .multilineTextAlignment(.center)
@@ -157,26 +158,6 @@ struct Chooser: View {
             Spacer()
             primary(desktop.pairing ? desktop.connectTitle : "Continue", action: desktop.start)
                 .disabled(desktop.pairing && !desktop.canConnect)
-        }
-        .controlSize(.large)
-    }
-
-    private var running: some View {
-        VStack(spacing: 8) {
-            Spacer()
-            badge("checkmark")
-            if desktop.mode == .local {
-                heading("Running on this Mac", "The local coordinator and this Mac are ready for AgentOrg.")
-            } else {
-                heading("Connected", "This Mac is ready to run agents for the existing coordinator.")
-                Text(desktop.address).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-            }
-            primary(desktop.opening ? "Opening…" : "Open AgentOrg", action: desktop.reopen)
-                .disabled(desktop.opening)
-                .padding(.top, 16)
-            Spacer()
-            Button(desktop.mode == .local ? "Stop and return to setup" : "Disconnect and return to setup",
-                   action: desktop.stop)
         }
         .controlSize(.large)
     }

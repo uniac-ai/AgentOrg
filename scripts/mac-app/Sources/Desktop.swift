@@ -17,9 +17,11 @@ final class Desktop {
     var code = ""
     var message: String?
     private(set) var remembered: String?
-    private(set) var opening = false
+    private(set) var folders: WorkFolders?
     let session = RuntimeSession()
 
+    @ObservationIgnored weak var presenter: (any DashboardPresenter)?
+    @ObservationIgnored private var dashboard: Dashboard?
     private let saveOrigin: (String) -> Void
     private var timeout: Task<Void, Never>?
     private var onQuit: (() -> Void)?
@@ -98,16 +100,19 @@ final class Desktop {
         }
     }
 
-    func reopen() {
-        guard let child = session.child, session.phase == .running, !opening else { return }
-        opening = true
-        armTimeout(child)
-        do { try child.open() }
-        catch { receive(.error(.open), from: child) }
+    private func dismissDashboard() {
+        timeout?.cancel()
+        timeout = nil
+        guard let dashboard else { return }
+        self.dashboard = nil
+        folders?.retire()
+        folders = nil
+        dashboard.invalidate()
+        presenter?.dismiss()
     }
 
     func stop() {
-        timeout?.cancel()
+        dismissDashboard()
         session.stop()
     }
 
@@ -122,43 +127,70 @@ final class Desktop {
             do { try await Task.sleep(for: .seconds(60)) }
             catch { return }
             guard let self, let child, self.session.child === child else { return }
-            self.receive(.error(.startup), from: child)
+            self.receive(.error(self.dashboard == nil ? .startup : .open), from: child)
         }
     }
 
     private func receive(_ reply: LauncherReply, from child: any RuntimeChild, origin: String? = nil) {
-        guard session.phase != .stopping else { return }
-        timeout?.cancel()
-        opening = false
+        guard session.child === child, session.phase != .stopping else { return }
         switch reply {
-        case .ready:
-            // Only a completed start changes the last successful selection.
-            // An interrupted attempt can still be retried at its explicit address.
-            if session.ready(child), let origin {
-                address = origin
-                remembered = origin
-                saveOrigin(origin)
+        case .ready(let page):
+            guard session.phase == .starting, dashboard == nil, let presenter else {
+                receive(.error(.open), from: child)
+                return
             }
+            dashboard = page
+            armTimeout(child)
+            presenter.load(page) { [weak self, weak child, weak page] connected in
+                guard let self, let child, let page, self.dashboard === page,
+                      self.session.child === child else { return }
+                if self.session.phase == .running {
+                    self.folders?.connectionChanged(connected)
+                    return
+                }
+                guard connected, self.session.ready(child) else { return }
+                self.timeout?.cancel()
+                self.timeout = nil
+                if let origin {
+                    self.address = origin
+                    self.remembered = origin
+                    self.saveOrigin(origin)
+                }
+                self.folders = WorkFolders(origin: origin, uncertain: { [weak self, weak child, weak page] in
+                    guard let self, let child, let page, self.dashboard === page else { return }
+                    self.receive(.error(.startup), from: child)
+                }) { [weak child] request in
+                    guard let child else { throw LauncherReply.Reason.startup }
+                    try child.folders(request)
+                }
+                self.presenter?.reveal()
+            } failed: { [weak self, weak child, weak page] in
+                guard let self, let child, let page, self.dashboard === page else { return }
+                self.receive(.error(.open), from: child)
+            }
+        case .folders(let reply):
+            folders?.receive(reply)
         case .error(let reason):
             switch reason {
             case .pairing:
                 message = "Couldn’t pair this Mac. Check the address or enter a new code."
+            case .startup where session.phase == .running:
+                message = "AgentOrg stopped unexpectedly. Try again."
             case .startup:
                 message = mode == .connect ? "Couldn’t connect. Check the coordinator address." :
                     "Couldn’t start AgentOrg on this Mac. Try again."
             case .open:
                 message = mode == .connect ? "Couldn’t open AgentOrg. Try again or ask the owner for a new code." :
-                    "Couldn’t open AgentOrg. Check your default browser and try again."
+                    "Couldn’t open AgentOrg. Try again."
             }
+            dismissDashboard()
             session.stop(failed: true)
         }
     }
 
     private func exited(_ child: any RuntimeChild) {
         guard session.child === child else { return }
-        timeout?.cancel()
-        timeout = nil
-        opening = false
+        dismissDashboard()
         session.exited(child)
         if let onQuit {
             self.onQuit = nil

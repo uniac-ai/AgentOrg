@@ -6,7 +6,7 @@ import Observation
 protocol RuntimeChild: AnyObject {
     func start(_ request: LaunchRequest, reply: @escaping @MainActor (LauncherReply) -> Void,
                exited: @escaping @MainActor () -> Void) throws
-    func open() throws
+    func folders(_ request: WorkFolders.Request) throws
     func closeInput()
     func terminate()
     func forceStop()

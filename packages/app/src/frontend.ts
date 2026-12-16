@@ -51,6 +51,9 @@ export function browserHandoff(now = Date.now) {
       current = { local, upstream, until: now() + 60_000 };
       return local;
     },
+    clear() {
+      current = undefined;
+    },
     redeem(code: unknown) {
       if (!current || code !== current.local) return;
       const { upstream, until } = current;
@@ -172,7 +175,9 @@ export async function serveFrontend(
   return {
     url: local,
     signInUrl: (code: string) => `${local}/signin#${handoff.issue(code)}`,
+    embeddedTicket: handoff.issue,
     async close() {
+      handoff.clear();
       shutdown.abort();
       const closed = new Promise<void>((done) => server.close(() => done()));
       for (const socket of upgrades) socket.destroy();

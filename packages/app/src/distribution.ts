@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { AgentsKit } from "@agentorg/agent-provider";
 import type { startCoordinator } from "@agentorg/coordinator";
 import {
+  checkDesktopHome,
   configOf,
   coordinatorOptions,
   type DistributionConfig,
@@ -12,13 +13,17 @@ import {
   outside,
 } from "./config.ts";
 import { openDashboard, PairingError, pair, privateFolder } from "./enrollment.ts";
+import type { Authority, folderControl } from "./folder-control.ts";
 
 export { configOf, type DistributionConfig, PairingError };
 
 export interface Distribution {
   readonly url?: string;
   readonly closed: Promise<{ lost: boolean }>;
-  /** Only an explicit host action opens a dashboard. A provider alone has no dashboard. */
+  /** Only the native host can request a private handoff. */
+  embeddedTicket?(): Promise<string>;
+  readonly folders?: ReturnType<typeof folderControl>;
+  /** A detached frontend retains its explicit browser command. */
   open(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -139,121 +144,219 @@ async function attach(
   );
 }
 
-export async function startDistribution(
-  input: DistributionConfig,
-  options: { code?: string; shutdown?: AbortController } = {},
-): Promise<Distribution> {
-  const config = configOf(input);
-  const shutdown = options.shutdown ?? new AbortController();
-  const { signal } = shutdown;
-  signal.throwIfAborted();
-  const root = fileURLToPath(new URL("../../", import.meta.url));
-  const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+interface NativeHost {
+  startDesktopComputer: typeof import("./desktop-computer.ts").startDesktopComputer;
+  // Supplied only by the host assembled with the verified private desktop pair.
+  folderControl: typeof folderControl;
+}
 
-  if (config.mode === "local" || config.mode === "coordinator") {
-    if (options.code !== undefined) throw new PairingError();
-    const { startCoordinator } = await import("@agentorg/coordinator");
-    signal.throwIfAborted();
-    const prepared = coordinatorOptions(config, root, version);
-    let lost = false;
-    const disconnected = () => {
-      if (signal.aborted) return;
-      lost = true;
-      shutdown.abort();
-    };
-    const app = await startCoordinator({
-      ...prepared,
-      startProvider:
-        config.mode === "local"
-          ? localProvider(config.home, config.name, signal, disconnected)
-          : undefined,
-    });
-    if (signal.aborted) {
-      await app.close();
-      signal.throwIfAborted();
-    }
-    let closing: Promise<void> | undefined;
-    const stop = () => {
-      closing ??= app.close();
-      return closing;
-    };
-    const closingHost = () => void stop().catch(() => {});
-    signal.addEventListener("abort", closingHost, { once: true });
-    const closed = app.closed.then((result) => {
-      signal.removeEventListener("abort", closingHost);
-      shutdown.abort();
-      return { lost: lost || result.lost };
-    });
-    return {
-      url: app.url,
-      closed,
-      close: () => {
-        shutdown.abort();
-        return stop();
+interface Runtime {
+  root: string;
+  version: string;
+  shutdown: AbortController;
+  signal: AbortSignal;
+  started: boolean;
+  stops: Stop[];
+  disconnected(): void;
+  native?: NativeHost;
+}
+
+type Config = ReturnType<typeof configOf>;
+type Local = Extract<Config, { mode: "local" | "coordinator" }>;
+type Dashboard = Pick<Distribution, "open" | "embeddedTicket"> & {
+  url?: string;
+  folders?: Distribution["folders"];
+};
+const noBrowser = async () => false;
+
+async function startComputer(home: string, runtime: Runtime, authority: Authority) {
+  const { native, signal, stops, disconnected } = runtime;
+  if (!native) return;
+  signal.throwIfAborted();
+  const service = await native.startDesktopComputer({ home, signal });
+  stops.unshift(() => service.close());
+  // After boot, a confirmed service shutdown retires work folders, preserving chat.
+  // An unverified teardown or a missing startup capability must stop the host.
+  void service.closed.then(() => {
+    if (!runtime.started) disconnected();
+  }, disconnected);
+  signal.throwIfAborted();
+  if (typeof service.attach !== "function") throw new PairingError();
+  const folders = native.folderControl(service, authority, signal, disconnected);
+  stops.unshift(folders.close);
+  return folders;
+}
+
+async function local(config: Local, runtime: Runtime): Promise<Dashboard> {
+  const { root, version, signal, stops, disconnected, native } = runtime;
+  const { startCoordinator } = await import("@agentorg/coordinator");
+  signal.throwIfAborted();
+  const prepared = coordinatorOptions(config, root, version);
+  let control: Authority["local"];
+  const app = await startCoordinator({
+    ...prepared,
+    ...(native && {
+      embeddedOnly: true,
+      workFolders: true as const,
+      provideLocalComputer(value: NonNullable<Authority["local"]>) {
+        control = value;
       },
-      open: async () => !!prepared.frontend && openDashboard(signal, () => app.signInUrl()),
+    }),
+    startProvider:
+      config.mode === "local"
+        ? localProvider(config.home, config.name, signal, disconnected)
+        : undefined,
+  });
+  stops.push(() => app.close());
+  void app.closed.then((result) => {
+    if (result.lost) disconnected();
+    else runtime.shutdown.abort();
+  }, disconnected);
+  if (native) {
+    if (!control) throw new PairingError();
+    const folders = await startComputer(config.home, runtime, { local: control });
+    return {
+      folders,
+      url: app.url,
+      open: noBrowser,
+      async embeddedTicket() {
+        signal.throwIfAborted();
+        return app.embeddedTicket();
+      },
     };
   }
+  return {
+    url: app.url,
+    open: async () => !!prepared.frontend && openDashboard(signal, () => app.signInUrl()),
+  };
+}
 
+async function connected(
+  config: Exclude<Config, Local>,
+  runtime: Runtime,
+  code?: string,
+): Promise<Dashboard> {
+  const { root, version, signal, stops, disconnected, native } = runtime;
   outside(config.home, root);
   const frontend =
     config.mode === "provider"
       ? undefined
       : matchedFrontend(config.frontend ?? join(root, "frontend"), version, config.home);
+  const pairing = await pair(config, code, fetch, signal, native ? { computer: true } : undefined);
+  signal.throwIfAborted();
+  const dashboard: Dashboard = { open: noBrowser };
+  if (frontend && config.mode !== "provider" && pairing.open) {
+    const { serveFrontend } = await import("./frontend.ts");
+    signal.throwIfAborted();
+    const page = await serveFrontend(
+      frontend,
+      join(root, "bootstrap"),
+      config.coordinator,
+      config.port,
+      signal,
+    );
+    stops.push(page.close);
+    signal.throwIfAborted();
+    if (native) {
+      const view = pairing.embedded;
+      if (!view) throw new PairingError();
+      stops.push(view.close);
+      dashboard.embeddedTicket = async () => {
+        const issued = await view.open();
+        signal.throwIfAborted();
+        return page.embeddedTicket(issued);
+      };
+    } else {
+      const issue = pairing.open;
+      dashboard.open = () =>
+        openDashboard(signal, async () => {
+          const issued = await issue();
+          signal.throwIfAborted();
+          return page.signInUrl(issued);
+        });
+    }
+    dashboard.url = page.url;
+  }
+  if (config.mode !== "frontend") {
+    await attach(pairing, config.coordinator, stops, signal, disconnected);
+    dashboard.folders = await startComputer(pairing.root, runtime, { remote: pairing.computer });
+  }
+  signal.throwIfAborted();
+  await pairing.ready();
+  return dashboard;
+}
+
+export async function startDistribution(
+  input: DistributionConfig,
+  options: { code?: string; shutdown?: AbortController; native?: NativeHost } = {},
+): Promise<Distribution> {
+  const config = configOf(input);
+  const { native, code } = options;
+  const shutdown = options.shutdown ?? new AbortController();
+  const { signal } = shutdown;
+  signal.throwIfAborted();
+  if ("native" in options) {
+    if (
+      !native ||
+      typeof native.startDesktopComputer !== "function" ||
+      typeof native.folderControl !== "function" ||
+      (config.mode !== "local" && config.mode !== "connect") ||
+      // The reserved port applies to this Mac's listener, independently of the chosen origin.
+      config.port === 7731
+    )
+      throw new PairingError();
+    checkDesktopHome(config.home, config.mode === "local");
+  }
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const stops: Stop[] = [];
+  let lost = false;
+  const disconnected = () => {
+    if (signal.aborted) return;
+    lost = true;
+    shutdown.abort();
+  };
+  const runtime: Runtime = {
+    root,
+    version,
+    shutdown,
+    signal,
+    stops,
+    disconnected,
+    native,
+    started: false,
+  };
+
+  // Do not run closers while a pending start can still add another owned resource.
+  let dashboard: Dashboard;
+  try {
+    if (config.mode === "local" || config.mode === "coordinator") {
+      if (code !== undefined) throw new PairingError();
+      dashboard = await local(config, runtime);
+    } else {
+      dashboard = await connected(config, runtime, code);
+    }
+    signal.throwIfAborted();
+    runtime.started = true;
+  } catch (error) {
+    shutdown.abort();
+    await finish(stops);
+    throw error;
+  }
+
   let stopped!: (result: { lost: boolean }) => void;
   const closed = new Promise<{ lost: boolean }>((done) => {
     stopped = done;
   });
   let closing: Promise<void> | undefined;
-  const close = (lost = false) => {
-    shutdown.abort();
-    closing ??= finish(stops).finally(() => stopped({ lost }));
-    return closing;
+  const stop = () => (closing ??= finish(stops).finally(() => stopped({ lost })));
+  signal.addEventListener("abort", () => void stop().catch(() => {}), { once: true });
+  return {
+    ...dashboard,
+    closed,
+    close() {
+      shutdown.abort();
+      return stop();
+    },
   };
-  try {
-    const pairing = await pair(config, options.code, fetch, signal);
-    signal.throwIfAborted();
-    let url: string | undefined;
-    let dashboard = async () => false;
-    if (frontend && config.mode !== "provider" && pairing.open) {
-      const { serveFrontend } = await import("./frontend.ts");
-      signal.throwIfAborted();
-      const page = await serveFrontend(
-        frontend,
-        join(root, "bootstrap"),
-        config.coordinator,
-        config.port,
-        signal,
-      );
-      stops.unshift(page.close);
-      signal.throwIfAborted();
-      url = page.url;
-      const code = pairing.open;
-      dashboard = () =>
-        openDashboard(signal, async () => {
-          const issued = await code();
-          signal.throwIfAborted();
-          return page.signInUrl(issued);
-        });
-    }
-    if (config.mode !== "frontend") {
-      // Loss of either paired actor ends this device. Only the owner can reconnect it.
-      const lost = () => close(true).catch(() => {});
-      await attach(pairing, config.coordinator, stops, signal, lost);
-    }
-    signal.throwIfAborted();
-    await pairing.ready();
-    signal.throwIfAborted();
-    if (closing) throw new PairingError();
-    return {
-      url,
-      closed,
-      open: dashboard,
-      close: () => close(),
-    };
-  } catch (error) {
-    await close();
-    throw error;
-  }
 }

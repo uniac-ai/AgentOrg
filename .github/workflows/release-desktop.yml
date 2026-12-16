@@ -52,24 +52,72 @@ jobs:
         run: |
           xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
             -module-cache-path "$RUNNER_TEMP/swift-cache" \
-            Sources/{Desktop,Launcher,LauncherProtocol,RuntimeSession}.swift Tests/*.swift \
+            Sources/{Desktop,Launcher,LauncherProtocol,RuntimeSession,Dashboard,WorkFolders}.swift Tests/*.swift \
             -o "$RUNNER_TEMP/desktop-tests"
           "$RUNNER_TEMP/desktop-tests"
+      - name: Select the reviewed desktop computer commit
+        id: computer
+        run: |
+          pin=scripts/mac-app/computer-input.json
+          commit="$(jq -er '.source.commit | select(test("^[0-9a-f]{40}$"))' "$pin")"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: uniac-ai/AgentComputer
+          ref: ${{ steps.computer.outputs.commit }}
+          path: .desktop-source
+          persist-credentials: false
+          fetch-tags: false
       - name: Check the packaging rules and build from the lockfile
+        id: material
         run: |
           test "$(uname -m)" = arm64
           npm ci --no-audit --no-fund
           npm run build
           node --test packages/agent-provider/chatgpt/dist/test/browser.test.js
-          node --test scripts/mac-app/pack.test.mjs scripts/distribution.test.mjs scripts/coordinator/launch.test.mjs
+          node --test scripts/distribution.test.mjs scripts/coordinator/{launch,start}.test.mjs
+          temp="$(cd "$RUNNER_TEMP" && pwd -P)"
+          workspace="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          printf 'temp=%s\n' "$temp" >> "$GITHUB_OUTPUT"
+          stage="$temp/desktop-material"
+          mkdir -m 700 "$stage" "$stage/home" "$stage/tmp" "$stage/packs"
+          env -i HOME="$stage/home" TMPDIR="$stage/tmp" \
+            PATH="$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbin" \
+            npm_config_userconfig=/dev/null npm_config_cache="$stage/cache" \
+            PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_GC=1 \
+            GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /bin/bash scripts/mac-app/prepare-computer.sh "$workspace/.desktop-source" "$stage"
+          DESKTOP_TEST_INPUT="$stage/input" node --test \
+            scripts/mac-app/pack.test.mjs scripts/mac-app/computer-input.test.mjs
       - name: Verify the Node pin and assemble the desktop and standalone roles
+        env:
+          DESKTOP_TEMP: ${{ steps.material.outputs.temp }}
         run: |
           scripts/check-node-sum.sh
           version="$(sed -n 's/^NODE_VERSION="\(.*\)"$/\1/p' install.sh)"
           curl --fail --silent --show-error --proto '=https' --retry 2 \
             "https://nodejs.org/dist/v$version/node-v$version-darwin-arm64.tar.gz" \
-            -o "$RUNNER_TEMP/node.tar.gz"
-          npm_config_offline=true scripts/mac-app/build.sh "$RUNNER_TEMP/node.tar.gz" "$RUNNER_TEMP/output"
+            -o "$DESKTOP_TEMP/node.tar.gz"
+          # Allow a later comparison to attribute compiler and runtime differences.
+          # Report versions and input digests only, never runner paths or environment.
+          xcodebuild -version | grep -E '^(Xcode|Build version) [[:alnum:].]+$'
+          printf 'macOS SDK='
+          xcrun --sdk macosx --show-sdk-version | grep -E '^[0-9.]+$'
+          xcrun swiftc --version 2>&1 | grep -E '^(swift-driver version:|Apple Swift version)[a-zA-Z0-9 .:()_-]+$'
+          printf 'swiftDriverSHA256='
+          shasum -a 256 < "$(xcrun --find swiftc)" | cut -d' ' -f1
+          printf 'buildNodeSHA256='
+          shasum -a 256 < "$(command -v node)" | cut -d' ' -f1
+          printf 'npmCliSHA256='
+          shasum -a 256 < "$(command -v npm)" | cut -d' ' -f1
+          node --version
+          npm --version
+          shasum -a 256 scripts/mac-app/{computer-input.json,build.sh} package-lock.json
+          printf 'nodeArchiveSHA256='
+          shasum -a 256 < "$DESKTOP_TEMP/node.tar.gz" | cut -d' ' -f1
+          npm_config_offline=true scripts/mac-app/build.sh "$DESKTOP_TEMP/node.tar.gz" \
+            "$DESKTOP_TEMP/output" "$DESKTOP_TEMP/desktop-material/input"
       - name: Exercise only the extracted roles with disposable homes
         run: |
           mkdir "$RUNNER_TEMP/homes"

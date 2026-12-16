@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# After the workspace build: scripts/mac-app/build.sh NODE_ARCHIVE NEW_OUTPUT_DIRECTORY
+# After the workspace build: scripts/mac-app/build.sh NODE_ARCHIVE NEW_OUTPUT_DIRECTORY COMPUTER_INPUT
 # Keep the extracted app for local proof. Only release/ is a candidate for publication.
 set -euo pipefail
 umask 022
@@ -7,7 +7,7 @@ export COPYFILE_DISABLE=1 LC_ALL=C
 unset NODE_OPTIONS NODE_PATH TAR_OPTIONS
 die() { printf '%s\n' "$1" >&2; exit 1; }
 
-[[ $# == 2 ]] || die 'Expected the pinned Node archive and a new output directory.'
+[[ $# == 3 && $3 == /* ]] || die 'Expected the pinned Node archive, a new output directory and an absolute desktop input path.'
 [[ $(uname -sm) == 'Darwin arm64' ]] || die 'The desktop build needs an arm64 Mac.'
 [[ -f $1 && ! -L $1 ]] || die 'Expected a regular Node archive.'
 out="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"
@@ -31,7 +31,7 @@ node_sum="$(pin NODE_SHA256)"
 node_root="node-v$node_version-darwin-arm64"
 
 stage="$work/stage"
-node scripts/distribution.mjs "$stage"
+node scripts/distribution.mjs "$stage" "$3"
 app="$work/AgentOrg.app"
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
@@ -42,6 +42,8 @@ icon="$src/Resources/AgentOrg.icns"
 cp "$icon" "$resources/AgentOrg.icns"
 mkdir "$resources/runtime"
 mv "$stage/agentorg" "$resources/agentorg"
+# Node reads the packaged scripts as data, including npm packages' command entries.
+find "$resources/agentorg" -type f -links 1 -exec chmod a-x {} +
 tar -xOzf "$work/node.tar.gz" "$node_root/bin/node" > "$bin/node"
 tar -xOzf "$work/node.tar.gz" "$node_root/LICENSE" > "$resources/runtime/LICENSE"
 chmod 755 "$bin/node"
@@ -49,7 +51,7 @@ cp "$src/Info.plist" "$plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 plutil -replace CFBundleVersion -string "$version" "$plist"
 xcrun swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-macosx14.0 \
-  -module-cache-path "$work/swift-cache" -framework AppKit -framework SwiftUI \
+  -module-cache-path "$work/swift-cache" -framework AppKit -framework SwiftUI -framework WebKit \
   "$src"/Sources/*.swift -o "$bin/AgentOrg"
 
 # Local ad-hoc signatures only. Sign nested code before sealing the entire app.
@@ -78,6 +80,11 @@ diff -qr "$app" "$received" >/dev/null
 cmp "$icon" "$received/Contents/Resources/AgentOrg.icns"
 codesign --verify --strict "$received/Contents/MacOS/node"
 codesign --verify --deep --strict "$received"
+xcrun otool -L "$received/Contents/MacOS/AgentOrg" | awk '
+  $1 == "/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit" { linked = 1 }
+  END { exit !linked }
+' || die 'Expected the extracted host to link system WebKit.'
+
 files=("$zip")
 for role in coordinator frontend provider; do
   file="agentorg-$role-$version.tgz"

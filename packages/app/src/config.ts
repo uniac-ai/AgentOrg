@@ -105,10 +105,31 @@ export function matchedFrontend(folder: string, version: string, home: string) {
   return realpathSync.native(folder);
 }
 
+/** Check native host paths before opening a coordinator or making any pairing request. */
+export function checkDesktopHome(home: string, local: boolean) {
+  let parent = home;
+  while (parent !== dirname(parent) && !lstatSync(parent, { throwIfNoEntry: false }))
+    parent = dirname(parent);
+  if (realpathSync.native(parent) !== parent) throw new Error("Use a private desktop directory.");
+  for (const path of local ? [home, join(home, "coordinator")] : [home]) {
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (info && (!info.isDirectory() || info.uid !== process.getuid?.() || info.mode & 0o077))
+      throw new Error("Use a private desktop directory.");
+  }
+  if (local) {
+    const file = lstatSync(join(home, "coordinator", ".agentorg-coordinator"), {
+      throwIfNoEntry: false,
+    });
+    if (file && (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.()))
+      throw new Error("Invalid desktop coordinator marker.");
+  }
+}
+
 /** Only after checking the program and public assets may startup mark its private directory. */
-export function coordinatorHome(folder: string) {
+export function coordinatorHome(folder: string, requireExisting = false) {
   const marker = join(folder, ".agentorg-coordinator");
   if (!existsSync(marker)) {
+    if (requireExisting) throw new Error("Local programs require their existing coordinator home.");
     if (existsSync(folder) && readdirSync(folder).length)
       throw new Error("Use a new directory or an existing coordinator home.");
     mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -134,18 +155,22 @@ export function coordinatorOptions(
       : matchedFrontend(options.frontend ?? join(root, "frontend"), version, options.home);
   const local = options.mode === "local";
   const home = local ? join(options.home, "coordinator") : options.home;
+  let requireExisting = false;
   if (local) {
-    for (const name of ["coordinator", "provider"]) {
+    for (const name of ["coordinator", "provider", "computer"]) {
       const child = join(options.home, name);
       outside(child, root);
       if (frontend) outside(child, frontend);
       const info = lstatSync(child, { throwIfNoEntry: false });
-      if (info && (!info.isDirectory() || (name === "provider" && info.mode & 0o077)))
+      if (info && (!info.isDirectory() || (name !== "coordinator" && info.mode & 0o077)))
         throw new Error("Use separate private local directories.");
+      // Local starts these programs only after marking its coordinator. Connect keeps its
+      // independent devices under desktop/<origin>/<device> and can precede the first Local run.
+      if (info && name !== "coordinator") requireExisting = true;
     }
   }
   return {
-    home: coordinatorHome(home),
+    home: coordinatorHome(home, requireExisting),
     frontend,
     version,
     port: options.port,

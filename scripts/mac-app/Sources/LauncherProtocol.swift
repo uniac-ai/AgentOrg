@@ -43,9 +43,10 @@ struct LaunchRequest: Encodable {
     }
 }
 
-enum LauncherReply: Equatable {
+enum LauncherReply {
     enum Reason: String, Error { case pairing, startup, open }
-    case ready
+    case ready(Dashboard)
+    case folders(WorkFolders.Reply)
     case error(Reason)
 }
 
@@ -62,9 +63,18 @@ struct LauncherReplies {
                 continue
             }
             let fields = try JSONDecoder().decode([String: String].self, from: line)
+            // No permitted key or value contains a comma. Also reject duplicate
+            // JSON keys, which a dictionary decoder would silently collapse.
+            guard line.filter({ $0 == 44 }).count + 1 == fields.count else {
+                throw LauncherReply.Reason.startup
+            }
             line.removeAll(keepingCapacity: true)
-            if fields == ["event": "ready"] {
-                emit(.ready)
+            if fields.count == 3, fields["event"] == "ready",
+               let port = fields["port"], let ticket = fields["ticket"],
+               let dashboard = Dashboard(port: port, ticket: ticket) {
+                emit(.ready(dashboard))
+            } else if let reply = WorkFolders.Reply(fields) {
+                emit(.folders(reply))
             } else if fields.count == 2, fields["event"] == "error",
                       let reason = LauncherReply.Reason(rawValue: fields["reason"] ?? "") {
                 emit(.error(reason))

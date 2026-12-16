@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 private final class Stub: RuntimeChild {
     var events: [String] = []
+    var requests: [WorkFolders.Request] = []
     var failure: LauncherReply.Reason?
     var reply: (@MainActor (LauncherReply) -> Void)?
     var exit: (@MainActor () -> Void)?
@@ -16,14 +17,29 @@ private final class Stub: RuntimeChild {
         self.exit = exited
     }
 
-    func open() throws {
-        events.append("open")
-        if failure == .open { throw LauncherReply.Reason.open }
-    }
-
+    func folders(_ request: WorkFolders.Request) throws { requests.append(request) }
     func closeInput() { events.append("eof") }
     func terminate() { events.append("terminate") }
     func forceStop() { events.append("kill") }
+}
+
+@MainActor
+private final class Preview: DashboardPresenter {
+    var events: [String] = []
+    var ready: (@MainActor () -> Void)?
+    var disconnected: (@MainActor () -> Void)?
+    var failed: (@MainActor () -> Void)?
+
+    func load(_ dashboard: Dashboard, connected: @escaping @MainActor (Bool) -> Void,
+              failed: @escaping @MainActor () -> Void) {
+        events.append("load")
+        ready = { connected(true) }
+        disconnected = { connected(false) }
+        self.failed = failed
+    }
+
+    func reveal() { events.append("show") }
+    func dismiss() { events.append("dismiss") }
 }
 
 @main
@@ -75,6 +91,7 @@ private struct SessionTests {
         print("PASS single owner, cancelled or failed recovery preserves selection, successful retry")
         checkFailures()
         try checkLauncher()
+        try checkWorkFolders()
     }
 
     @MainActor
@@ -83,6 +100,8 @@ private struct SessionTests {
         let target = "https://studio.invalid"
         var saved: [String] = []
         let desktop = Desktop(remembered: previous) { saved.append($0) }
+        let preview = Preview()
+        desktop.presenter = preview
         let home = URL(fileURLWithPath: "/Fixture")
         desktop.mode = .connect
         desktop.pairing = true
@@ -93,7 +112,7 @@ private struct SessionTests {
         desktop.launch(initial, child: cancelled)
         precondition(desktop.code.isEmpty)
         desktop.stop()
-        cancelled.reply?(.ready)
+        cancelled.reply?(.ready(sampleDashboard()))
         cancelled.exit?()
         precondition(cancelled.events == ["start", "eof"] && saved.isEmpty)
         precondition(desktop.address == previous && desktop.remembered == previous)
@@ -113,22 +132,70 @@ private struct SessionTests {
             precondition(desktop.remembered == previous && saved.isEmpty)
             precondition(desktop.address == target && desktop.connectTitle == "Try saved pairing")
         }
+        // Launcher readiness does not select the address or reveal a page.
+        let interrupted = Stub()
+        desktop.launch(retry, child: interrupted)
+        let pending = sampleDashboard()
+        interrupted.reply?(.ready(pending))
+        precondition(interrupted.requests.isEmpty && desktop.folders == nil)
+        let stale = preview.ready
+        let staleFailure = preview.failed
+        precondition(preview.events == ["load"] && saved.isEmpty)
+        desktop.stop()
+        precondition(pending.takeTicket(at: pending.bootstrap) == nil)
+        interrupted.exit?()
+        precondition(preview.events == ["load", "dismiss"] && desktop.remembered == previous)
+
+        desktop.pairing = true
+        desktop.address = target
         let recovered = Stub()
         desktop.launch(retry, child: recovered)
-        cancelled.reply?(.ready)
+        cancelled.reply?(.ready(sampleDashboard()))
+        recovered.reply?(.ready(sampleDashboard()))
+        stale?()
+        staleFailure?()
+        precondition(preview.events == ["load", "dismiss", "load"])
         precondition(saved.isEmpty && desktop.session.phase == .starting)
-        recovered.reply?(.ready)
-        recovered.reply?(.ready)
+        preview.ready?()
+        preview.ready?()
+        precondition(recovered.requests.map(\.value) == [.status])
+        precondition(desktop.folders?.owner == "studio.invalid")
+        func receive(_ child: Stub, _ request: String, _ state: String) {
+            let fields = ["event": "folders", "request": request, "state": state]
+            child.reply?(.folders(WorkFolders.Reply(fields)!))
+        }
+        receive(interrupted, "0", "unavailable")
+        receive(recovered, "1", "off")
+        let control = desktop.folders!
+        control.setEnabled(true)
+        receive(recovered, "2", "on")
+        preview.disconnected?()
+        preview.ready?()
+        precondition(!control.canChange)
+        receive(recovered, "3", "off")
+        precondition(!control.canChange)
+        receive(recovered, "4", "off")
+        control.setEnabled(true)
+        receive(recovered, "0", "unavailable")
+        receive(recovered, "5", "on")
+        precondition(recovered.requests.map(\.value) == [.status, .on, .off, .status, .on])
+        precondition(control.state == .unavailable && desktop.session.phase == .running)
+        precondition(preview.events == ["load", "dismiss", "load", "show"])
         precondition(desktop.remembered == target && saved == [target])
         precondition(desktop.session.phase == .running && desktop.connectTitle == "Connect")
         desktop.stop()
+        precondition(preview.events.last == "dismiss")
         recovered.exit?()
+        control.setEnabled(true)
+        precondition(desktop.folders == nil && recovered.requests.count == 5)
         precondition(desktop.address == target && !desktop.pairing)
     }
 
     @MainActor
     static func checkFailures() {
         let desktop = Desktop(remembered: nil)
+        let preview = Preview()
+        desktop.presenter = preview
         let request = LaunchRequest.local(home: URL(fileURLWithPath: "/Fixture"))
         let missing = Stub()
         missing.failure = .startup
@@ -137,25 +204,45 @@ private struct SessionTests {
         precondition(desktop.session.child == nil && desktop.session.phase == .failed)
         precondition(desktop.message != nil)
 
-        // The command may fail to write, or the child can refuse an open.
-        for refused in [false, true] {
+        // Failed exchange, duplicate reply, lost WebContent or unconfirmed withdrawal.
+        for reason in ["bootstrap", "duplicate", "content", "withdrawal"] {
             let child = Stub()
             desktop.launch(request, child: child)
-            child.reply?(.ready)
-            precondition(desktop.session.phase == .running && desktop.message == nil)
-            if !refused { child.failure = .open }
-            desktop.reopen()
-            desktop.reopen()
-            if refused { child.reply?(.error(.open)) }
-            precondition(!desktop.opening && desktop.session.phase == .stopping)
-            precondition(child.events == ["start", "open", "eof"])
-            child.reply?(.ready)
+            child.reply?(.ready(sampleDashboard()))
+            if reason == "content" || reason == "withdrawal" {
+                preview.ready?()
+                precondition(desktop.session.phase == .running)
+            }
+            switch reason {
+            case "duplicate": child.reply?(.ready(sampleDashboard()))
+            case "withdrawal":
+                let folders = desktop.folders!
+                let fields = ["event": "folders", "request": "1", "state": "off"]
+                child.reply?(.folders(WorkFolders.Reply(fields)!))
+                folders.setEnabled(true)
+                preview.disconnected?()
+                precondition(child.requests.map(\.value) == [.status, .on, .off])
+                folders.expired(child.requests[2])
+                precondition(desktop.folders == nil && !folders.canChange)
+            default: preview.failed?()
+            }
+            precondition(desktop.session.phase == .stopping && preview.events.last == "dismiss")
+            precondition(child.events == ["start", "eof"])
+            preview.ready?()
             var quit = false
             desktop.quit { quit = true }
             precondition(!quit)
             child.exit?()
             precondition(quit && desktop.session.phase == .failed && desktop.message != nil)
         }
-        print("PASS failed launch, refused reopen, pipe failure and quit waits for child exit")
+        let lost = Stub()
+        desktop.launch(request, child: lost)
+        lost.reply?(.ready(sampleDashboard()))
+        preview.ready?()
+        lost.exit?()
+        preview.failed?()
+        precondition(preview.events.last == "dismiss" && desktop.session.phase == .failed)
+        precondition(lost.events == ["start"])
+        print("PASS failed startup, duplicate handoff, WebContent loss, child exit and deferred quit")
     }
 }

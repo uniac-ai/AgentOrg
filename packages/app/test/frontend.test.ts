@@ -53,4 +53,9 @@ test("a browser bootstrap is local, single use and short lived", () => {
   const late = handoff.issue("late");
   now += 60001;
   assert.equal(handoff.redeem(late), undefined);
+  const replaced = handoff.issue("first");
+  const current = handoff.issue("second");
+  assert.equal(handoff.redeem(replaced), undefined);
+  handoff.clear();
+  assert.equal(handoff.redeem(current), undefined);
 });

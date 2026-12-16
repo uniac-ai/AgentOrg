@@ -3,10 +3,13 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { verifyComputerInput } from "./computer-input.mjs";
 import { checkRelease, checkReleaseFiles } from "./release-check.mjs";
 import { checkInfo, checkPayload, checkRoles } from "./verify.mjs";
 
-// File-only fixtures. Neither the host nor the staged JavaScript is run.
+// Use the same prepared input as the builder, without running any payload.
+assert(process.env.DESKTOP_TEST_INPUT, "The packaging tests require the verified desktop input.");
+const input = verifyComputerInput(process.env.DESKTOP_TEST_INPUT);
 const version = "0.0.46";
 const digest = "a".repeat(64);
 const manifest = {
@@ -18,8 +21,25 @@ const manifest = {
   exports: { "./distribution": "./dist/src/distribution.js" },
 };
 
+const connector = "@agentorg/computer-sdk";
+const published = `${connector}/node_modules/@agentorg/sdk`;
+const implementation = `${published}/dist/node_modules/@agentorg`;
+
+function computerFixture(modules, put) {
+  fs.cpSync(input.modules, modules, { recursive: true });
+  fs.copyFileSync(input.manifest, join(dirname(modules), "desktop.json"));
+  put(join(modules, "zod/package.json"), { name: "zod", version: "4.6.7" });
+  put(join(modules, "zod/LICENSE"));
+  put(join(modules, "@agentorg/sdk/package.json"), {
+    name: "@agentorg/sdk",
+    private: true,
+    version: "0.0.0",
+  });
+  put(join(modules, "@agentorg/sdk/dist/src/index.js"));
+}
+
 function fixture(t) {
-  const dir = fs.mkdtempSync(join(tmpdir(), "AgentOrg with spaces-"));
+  const dir = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "AgentOrg with spaces-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const app = join(dir, "AgentOrg.app");
   const contents = join(app, "Contents");
@@ -30,14 +50,27 @@ function fixture(t) {
     return path;
   }
   for (const name of ["AgentOrg", "node"]) fs.chmodSync(put(join(contents, "MacOS", name)), 0o755);
+  put(join(contents, "Info.plist"));
+  put(join(contents, "_CodeSignature/CodeResources"));
   put(join(contents, "Resources/runtime/LICENSE"));
   put(join(contents, "Resources/AgentOrg.icns"));
   put(join(core, "package.json"), manifest);
   put(join(core, "launch.mjs"));
+  put(join(core, "place.mjs"));
   put(join(core, "bootstrap/signin.html"));
   put(join(core, "bootstrap/signin.js"));
   put(join(core, "LICENSE"));
-  for (const name of ["config", "distribution", "enrollment", "frontend"])
+  computerFixture(join(core, "node_modules"), put);
+  for (const name of [
+    "config",
+    "distribution",
+    "enrollment",
+    "frontend",
+    "desktop-computer",
+    "computer-service",
+    "work-folders",
+    "folder-control",
+  ])
     put(join(core, "dist/src", `${name}.js`));
   for (const name of [
     "@agentorg/coordinator",
@@ -75,6 +108,12 @@ test("the desktop has an independent identifier and versioned arm64 host", () =>
     LSMinimumSystemVersion: "14.0",
   };
   checkInfo(info, version);
+  for (const key of [
+    "NSAllowsArbitraryLoads",
+    "NSAllowsArbitraryLoadsInWebContent",
+    "NSAllowsLocalNetworking",
+  ])
+    assert.throws(() => checkInfo({ ...info, NSAppTransportSecurity: { [key]: true } }, version));
   for (const key of Object.keys(info))
     assert.throws(() => checkInfo({ ...info, [key]: "" }, version));
 });
@@ -85,7 +124,9 @@ test("both executables, distribution and notices are required after relocation",
   for (const file of [
     "MacOS/AgentOrg",
     "MacOS/node",
+    "_CodeSignature/CodeResources",
     "Resources/AgentOrg.icns",
+    "Resources/agentorg/desktop.json",
     "Resources/runtime/LICENSE",
     "Resources/agentorg/frontend/NOTICE",
     "Resources/agentorg/frontend/THIRD_PARTY_LICENSES.txt",
@@ -93,7 +134,12 @@ test("both executables, distribution and notices are required after relocation",
     "Resources/agentorg/dist/src/distribution.js",
     "Resources/agentorg/dist/src/enrollment.js",
     "Resources/agentorg/dist/src/frontend.js",
+    "Resources/agentorg/dist/src/desktop-computer.js",
+    "Resources/agentorg/dist/src/computer-service.js",
+    "Resources/agentorg/dist/src/work-folders.js",
+    "Resources/agentorg/dist/src/folder-control.js",
     "Resources/agentorg/launch.mjs",
+    "Resources/agentorg/place.mjs",
     "Resources/agentorg/bootstrap/signin.html",
     "Resources/agentorg/bootstrap/signin.js",
   ]) {
@@ -149,18 +195,91 @@ test("reject links and unexpected files without touching their targets", (t) => 
     join(core, "._launch.mjs"),
     join(core, "dist/src/cli.js"),
     join(core, "node_modules/@agentorg/mac-install/package.json"),
-    join(core, "node_modules/@agentorg/computer/package.json"),
-    join(core, "node_modules/@agentorg/computer-sdk/package.json"),
+    join(core, "node_modules/node-pty/package.json"),
+    join(core, "node_modules/extra.node"),
+    join(core, "nested.app/Contents/Info.plist"),
+    join(core, "cua-driver"),
     join(contents, "MacOS/another"),
+    join(contents, "Resources/other.js"),
+    join(core, "extra.js"),
     join(contents, "Library/LaunchAgents/unwanted.plist"),
   ]) {
     put(path);
     assert.throws(check);
     fs.unlinkSync(path);
+    if (path.endsWith("/package.json")) fs.rmdirSync(dirname(path));
+    if (path.includes("nested.app")) fs.rmSync(join(core, "nested.app"), { recursive: true });
     if (path.includes("LaunchAgents")) fs.rmSync(join(contents, "Library"), { recursive: true });
     check();
   }
   assert.equal(fs.readFileSync(outside, "utf8"), "fixture");
+});
+
+test("the desktop keeps the service and the connector's complete private SDK", (t) => {
+  const { check, dir, core, put } = fixture(t);
+  const modules = join(core, "node_modules");
+  check();
+  for (const file of [
+    "@agentorg/computer/dist/agentcomputer.js",
+    "@agentorg/computer/NOTICE",
+    `${connector}/dist/connector/index.js`,
+    `${connector}/dist/connector/desktop.js`,
+    `${connector}/dist/types/connector/desktop.d.ts`,
+    `${connector}/dist/skills/shipped.json`,
+    `${connector}/dist/THIRD_PARTY_LICENSES.txt`,
+    `${published}/LICENSE`,
+    `${published}/dist/client.js`,
+    ...["sdk", "interfaces", "wire"].map((name) => `${implementation}/${name}/dist/src/index.js`),
+    "playwright-core/lib/coreBundle.js",
+    "playwright-core/lib/webp_codec.LICENSE",
+    "zod/LICENSE",
+  ]) {
+    const path = join(modules, file);
+    fs.renameSync(path, join(dir, "away"));
+    assert.throws(check, undefined, file);
+    fs.renameSync(join(dir, "away"), path);
+  }
+  for (const folder of [
+    "@agentorg/computer",
+    connector,
+    published,
+    "@agentorg/sdk",
+    "zod",
+    "playwright-core",
+  ]) {
+    const path = join(modules, folder, "package.json");
+    const bytes = fs.readFileSync(path);
+    put(path, { ...JSON.parse(bytes), version: "9.9.9" });
+    assert.throws(check, undefined, folder);
+    fs.writeFileSync(path, bytes);
+  }
+  const marker = join(core, "desktop.json");
+  fs.appendFileSync(marker, "\n");
+  assert.throws(check, /Wrong desktop revision/);
+  fs.copyFileSync(input.manifest, marker);
+  check();
+  const program = join(modules, "@agentorg/computer/dist/agentcomputer.js");
+  fs.chmodSync(program, 0o755);
+  assert.throws(check);
+  fs.chmodSync(program, 0o644);
+  check();
+  put(join(modules, connector, "node_modules/zod/package.json"), { name: "zod" });
+  assert.throws(check);
+});
+
+test("the vendor inventory rejects extra support files and mixed nested implementations", (t) => {
+  const { check, core, put } = fixture(t);
+  const modules = join(core, "node_modules");
+  check();
+  const extra = put(join(modules, "playwright-core/lib/extra.js"));
+  assert.throws(check, /desktop package inventory/);
+  fs.unlinkSync(extra);
+  const path = join(modules, implementation, "sdk/dist/src/client.js");
+  const bytes = fs.readFileSync(path);
+  fs.copyFileSync(join(modules, published, "dist/client.js"), path);
+  assert.throws(check, /desktop package inventory/);
+  fs.writeFileSync(path, bytes);
+  check();
 });
 
 function archiveFixture(t) {
@@ -172,8 +291,16 @@ function archiveFixture(t) {
     put(join(root, "package.json"), { ...pkg, agentorgRole: name });
     put(join(root, "LICENSE"));
     put(join(root, name === "coordinator" ? "start.mjs" : "run.mjs"));
-    if (name !== "coordinator")
+    if (name !== "coordinator") {
       fs.cpSync(join(core, "dist"), join(root, "dist"), { recursive: true });
+      for (const module of [
+        "desktop-computer",
+        "computer-service",
+        "work-folders",
+        "folder-control",
+      ])
+        fs.unlinkSync(join(root, "dist/src", `${module}.js`));
+    }
     const modules = {
       coordinator: ["@agentorg/coordinator", "@agentorg/person-cli"],
       provider: ["@agentorg/agent-provider", "chatgpt"],
@@ -222,6 +349,31 @@ for (const [name, other] of [
     });
   }
 }
+
+test("desktop dependencies cannot leak to a detached role", (t) => {
+  const { check, role, put } = archiveFixture(t);
+  check();
+  for (const name of ["coordinator", "frontend", "provider"]) {
+    for (const file of [
+      "desktop.json",
+      "dist/src/desktop-computer.js",
+      "dist/src/computer-service.js",
+      "dist/src/work-folders.js",
+      "dist/src/folder-control.js",
+    ]) {
+      const path = put(join(role(name), file));
+      assert.throws(check, undefined, file);
+      fs.unlinkSync(path);
+    }
+    for (const dependency of ["@agentorg/computer", connector, "playwright-core", "node-pty"]) {
+      const folder = join(role(name), "node_modules", dependency);
+      put(join(folder, "package.json"), { name: dependency });
+      assert.throws(check, undefined, `${name} must exclude ${dependency}`);
+      fs.rmSync(folder, { recursive: true });
+    }
+  }
+  check();
+});
 
 test("the two served copies match the standalone frontend and its compressed digest", (t) => {
   const { check, role, put, browser, only, coordinator } = archiveFixture(t);

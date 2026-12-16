@@ -9,14 +9,18 @@ import { configOf, coordinatorOptions } from "./config.js";
 import { invitePipe } from "./place.mjs";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
-const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+const { version, agentorgRole } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 
 export async function start(options) {
   if (typeof options?.home !== "string" || !options.home)
     throw new Error("A coordinator home is required (--home DIR).");
   const config = configOf({ mode: "coordinator", ...options, home: resolve(options.home) });
   if (config.mode !== "coordinator") throw new Error("Use coordinator configuration.");
-  return startCoordinator(coordinatorOptions(config, root, version));
+  return startCoordinator({
+    ...coordinatorOptions(config, root, version),
+    // Only the matched standalone role can offer an opt-in invite. Legacy packs omit the role.
+    ...(agentorgRole === "coordinator" && { workFolders: true }),
+  });
 }
 
 function fromFile(path) {

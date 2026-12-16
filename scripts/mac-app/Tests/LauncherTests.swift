@@ -70,19 +70,5 @@ func checkLauncher() throws {
     precondition(!empty.canConnect && empty.session.child == nil)
     print("PASS primary action, exact saved-pairing retry, address edits and Back")
 
-    var stream = LauncherReplies()
-    var events: [LauncherReply] = []
-    try stream.read(Data("{\"event\":\"rea".utf8)) { events.append($0) }
-    precondition(events.isEmpty)
-    try stream.read(Data("dy\"}\n{\"event\":\"error\",\"reason\":\"pairing\"}\n".utf8)) { events.append($0) }
-    precondition(events == [.ready, .error(.pairing)])
-    for bad in ["{}\n", "{\"event\":\"error\",\"reason\":\"unknown\"}\n",
-                "{\"event\":\"ready\",\"extra\":\"fixture\"}\n", String(repeating: "x", count: 2048)] {
-        var invalid = LauncherReplies()
-        do {
-            try invalid.read(Data(bad.utf8)) { _ in preconditionFailure("unexpected message") }
-            preconditionFailure("invalid frame accepted")
-        } catch {}
-    }
-    print("PASS fragmented and combined replies, unexpected and oversized output refused")
+    try checkDashboard()
 }

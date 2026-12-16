@@ -5,13 +5,15 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { configOf, coordinatorHome, coordinatorOptions } from "../src/config.ts";
+import { checkDesktopHome, configOf, coordinatorHome, coordinatorOptions } from "../src/config.ts";
 import { folders } from "./distribution-folders.ts";
 
 const home = resolve("example");
@@ -74,11 +76,11 @@ test("both coordinator entries validate the frontend and role before writing a m
   assert.deepEqual(readdirSync(home), [".agentorg-coordinator"]);
 });
 
-test("local setup checks both child roots before creating either one", (t) => {
+test("local setup checks every child root before writing the coordinator marker", (t) => {
   const { root, home, version } = folders(t);
   const options = configOf({ mode: "local", home });
   mkdirSync(home);
-  for (const name of ["coordinator", "provider"]) {
+  for (const name of ["coordinator", "provider", "computer"]) {
     const file = join(home, name);
     writeFileSync(file, "unrelated");
     assert.throws(() => coordinatorOptions(options, root, version), /separate private/);
@@ -92,9 +94,60 @@ test("local setup checks both child roots before creating either one", (t) => {
   assert.deepEqual(readdirSync(home), ["coordinator"]);
 });
 
+for (const child of ["provider", "computer"]) {
+  for (const prior of ["missing", "empty"]) {
+    test(`Local refuses a ${prior} coordinator with a retained ${child} before writing`, (t) => {
+      const { root, home, version } = folders(t);
+      const kept = join(home, child);
+      mkdirSync(kept, { recursive: true, mode: 0o700 });
+      writeFileSync(join(kept, "prior"), "kept");
+      const folder = join(home, "coordinator");
+      if (prior === "empty") mkdirSync(folder, { mode: 0o700 });
+      const before = readdirSync(home, { recursive: true });
+      const config = configOf({ mode: "local", home });
+      assert.throws(() => coordinatorOptions(config, root, version), /existing coordinator/);
+      assert.deepEqual(readdirSync(home, { recursive: true }), before);
+      assert.equal(readFileSync(join(kept, "prior"), "utf8"), "kept");
+    });
+  }
+}
+
+test("Local can resume setup interrupted before its marker or before starting programs", (t) => {
+  const { root, home, version } = folders(t);
+  const folder = join(home, "coordinator");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const config = configOf({ mode: "local", home });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(coordinatorOptions(config, root, version).home, folder);
+    assert.equal(readFileSync(join(folder, ".agentorg-coordinator"), "utf8"), "1\n");
+  }
+});
+
+test("native host rejects substituted homes and linked markers before setup", (t) => {
+  const { home: folder } = folders(t);
+  mkdirSync(folder, { mode: 0o700 });
+  const home = realpathSync.native(folder);
+  checkDesktopHome(home, true);
+  symlinkSync(home, join(home, "alias"));
+  for (const local of [true, false])
+    assert.throws(() => checkDesktopHome(join(home, "alias", "new"), local));
+  const child = join(home, "coordinator");
+  mkdirSync(child, { mode: 0o700 });
+  writeFileSync(join(home, "prior"), "1\n");
+  symlinkSync(join(home, "prior"), join(child, ".agentorg-coordinator"));
+  assert.throws(() => checkDesktopHome(home, true), /marker/);
+  assert.equal(readFileSync(join(home, "prior"), "utf8"), "1\n");
+  assert.deepEqual(readdirSync(child), [".agentorg-coordinator"]);
+});
+
 test("detached roles take one canonical HTTPS or explicit loopback origin", () => {
   for (const mode of ["provider", "frontend", "connect"]) {
-    for (const origin of [coordinator, "https://coordinator.invalid:8443"])
+    for (const origin of [
+      coordinator,
+      "https://coordinator.invalid:8443",
+      "https://coordinator.invalid:7731",
+      "http://127.0.0.1:7731",
+    ])
       assert.equal(configOf({ mode, home, coordinator: origin }).mode, mode);
     for (const origin of [
       "http://coordinator.invalid",
@@ -127,6 +180,9 @@ test("static configuration rejects pairing material and cross-role options witho
     { mode: "local", home: "" },
     { mode: "connect", home },
     { mode: "local", home, assistant: true },
+    { mode: "coordinator", home, workFolders: true },
+    { mode: "local", home, embeddedOnly: true },
+    { mode: "connect", home, coordinator, computer: true },
   ])
     assert.throws(() => configOf(values), { message: "Invalid AgentOrg configuration." });
 });
