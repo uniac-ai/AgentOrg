@@ -137,6 +137,30 @@ test(
 );
 
 test(
+  "only the connected shell reports ready, even before the first agent list or any provider",
+  withGateway(async (gateway) => {
+    gateway.agents.clear();
+    gateway.setExecutors([]);
+    gateway.setAccount("none");
+    const release = gateway.hold("agents.list");
+    const page = await open(gateway, "#/team");
+    const ready = page.locator('[data-shell][data-shell-ready="true"]');
+    try {
+      await page.getByRole("main").waitFor();
+      assert.equal(await ready.count(), 1);
+      assert.equal(await page.getByText("No agents", { exact: true }).count(), 0);
+    } finally {
+      release();
+    }
+    await page.getByText("No agents", { exact: true }).waitFor();
+    gateway.endSessions();
+    await page.getByRole("main", { name: "Signed out" }).waitFor();
+    assert.equal(await page.locator("[data-shell-ready]").count(), 0);
+    await page.close();
+  }),
+);
+
+test(
   "back in reach, the notice and the blur go, and the page takes presses again",
   withGateway(async (gateway) => {
     const page = await open(gateway);
@@ -144,8 +168,10 @@ test(
     gateway.goAway();
     await button(page).waitFor();
     // Back, the client's own next try reaches it, within its longest wait.
+    assert.equal(await page.locator("[data-shell-ready]").count(), 0);
     gateway.goAway(false);
     await notice(page).waitFor({ state: "detached", timeout: 15_000 });
+    assert.equal(await page.locator('[data-shell][data-shell-ready="true"]').count(), 1);
     assert.equal(await page.locator("[data-offline-cover]").count(), 0);
     // The page is no longer inert (a hidden scroll-to-end button is, as its library makes it).
     assert.equal(await page.locator("main").evaluate((main) => !!main.closest("[inert]")), false);
@@ -161,6 +187,7 @@ test(
     await notice(page).waitFor();
     assert.equal((await notice(page).innerText()).trim(), "You're offline");
     await page.locator("[data-offline-cover]").waitFor({ state: "attached" });
+    assert.equal(await page.locator("[data-shell-ready]").count(), 0);
     gateway.goAway(false);
     await page.getByRole("main").waitFor({ timeout: 15_000 });
     await notice(page).waitFor({ state: "detached" });

@@ -13,7 +13,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, go, openSettings, useRoute, useSettings } from "../data.ts";
+import { api, go, openSettings, useConnection, useRoute, useSettings } from "../data.ts";
 import { Button } from "../ui/button.tsx";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip.tsx";
 import { AllChatsProvider, useAllChats } from "./all-chats.tsx";
@@ -368,12 +368,10 @@ function ShellBar({ notice, dismiss }: Required<Notice>) {
       <>
         <span className="min-w-0 flex-1 truncate">You're using your ChatGPT plan</span>
         <a
-          href={USAGE}
-          target="_blank"
-          rel="noreferrer"
+          {...USAGE.link}
           className="shrink-0 text-muted-foreground underline underline-offset-2 hover:text-foreground"
         >
-          Manage usage
+          {USAGE.label}
         </a>
         <Button variant="ghost" size="icon-xs" aria-label="Dismiss" onClick={dismiss}>
           <XIcon />
@@ -561,6 +559,7 @@ function usePeek(collapsed: boolean, side: number) {
 
 function Frame({ notice, dismiss }: Required<Notice>) {
   const route = useRoute();
+  const connection = useConnection();
   const collapsed = useCollapsed();
   // Where a page has its list beside what is chosen, the side is as wide as the person chose,
   // within what the frame, measured, has room for; narrower, the frame is laid out as it starts.
@@ -586,6 +585,7 @@ function Frame({ notice, dismiss }: Required<Notice>) {
         <div
           ref={shell}
           data-shell
+          data-shell-ready={connection === "open" ? "true" : undefined}
           data-collapsed={collapsed || undefined}
           data-peek={peek || undefined}
           data-instant={openedAway || undefined}

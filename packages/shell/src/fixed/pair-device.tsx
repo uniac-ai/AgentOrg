@@ -6,6 +6,10 @@ import { rowClass, Section } from "./parts.tsx";
 
 const ROLES = {
   desktop: ["Desktop app", "Owner access and execution on the paired Mac."],
+  "desktop-computer": [
+    "Desktop app with work folders",
+    "Owner access and execution. Turn on work folders on the paired Mac.",
+  ],
   provider: ["Execution provider", "Execution only. No owner access."],
   frontend: ["Frontend", "Owner access to agents, chats and settings."],
 } as const;
@@ -14,12 +18,21 @@ type Role = keyof typeof ROLES;
 export function PairDevice() {
   const connection = useConnection();
   const { open, listing } = useSettings();
+  if (!open || connection !== "open") return null;
+  return <DeviceChoices key={String(listing)} />;
+}
+
+/** Only a fresh coordinator response can offer the additional role. Keep no list of devices. */
+function DeviceChoices() {
   const access = useLoad(async () => {
-    await api.call("$devices", "list");
-    return true;
+    const reply = await api.call<{ computer?: true }>("$devices", "list");
+    return { folders: reply.computer === true };
   }, []);
   const [role, setRole] = useState<Role>("desktop");
-  if (!open || !access.value || connection !== "open") return null;
+  if (!access.value) return null;
+  const roles = Object.entries(ROLES).filter(
+    ([id]) => id !== "desktop-computer" || access.value?.folders,
+  );
   return (
     <Section title="Pair a device">
       <div
@@ -31,7 +44,7 @@ export function PairDevice() {
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {Object.entries(ROLES).map(([id, [title]]) => (
+            {roles.map(([id, [title]]) => (
               <SelectItem key={id} value={id}>
                 {title}
               </SelectItem>
@@ -39,7 +52,7 @@ export function PairDevice() {
           </SelectContent>
         </Select>
       </div>
-      <Invitation role={role} key={`${role}-${listing}`} />
+      <Invitation role={role} key={role} />
     </Section>
   );
 }

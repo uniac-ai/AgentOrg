@@ -268,6 +268,31 @@ test(
 );
 
 test(
+  "one agent with no chats has a conversation in the same card that remains after removal",
+  withGateway(async (gateway) => {
+    for (const id of gateway.agents.keys()) if (id !== "a-research") gateway.agents.delete(id);
+    gateway.noChats();
+    const page = await open(gateway);
+    const card = page.locator("main [data-list] + div");
+    const chat = conversation(page, "Research");
+    await chat.getByRole("textbox", { name: "Message" }).waitFor();
+    assert.equal(await page.locator('[data-shell][data-shell-ready="true"]').count(), 1);
+    assert.equal(await rows(page).count(), 0);
+    assert.equal(await card.getByRole("button", { name: "Create agent" }).count(), 0);
+    const before = await card.boundingBox();
+    assert.ok(before);
+    gateway.agents.clear();
+    gateway.changed();
+    await chat.waitFor({ state: "detached" });
+    await list(page).getByText("No chats", { exact: true }).waitFor();
+    assert.equal(await anyConversation(page).count(), 0);
+    assert.equal(await card.count(), 1);
+    assert.deepEqual(await card.boundingBox(), before);
+    await page.close();
+  }),
+);
+
+test(
   "with no agents at all, the chat page says there are no chats, with no way to make one there",
   withGateway(async (gateway) => {
     gateway.agents.clear();

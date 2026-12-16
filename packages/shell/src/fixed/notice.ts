@@ -1,10 +1,15 @@
 // What a chat's own line ends with when its problem is one the plan's page can fix.
 
-/** Where ChatGPT shows the person's plan usage. */
-export const USAGE = "https://chatgpt.com/settings/usage";
+/** A direct link in every placement so the browser can identify the person's navigation. */
+export const USAGE = {
+  label: "Manage usage",
+  link: {
+    href: "https://chatgpt.com/settings/usage",
+    target: "_blank",
+    rel: "noopener noreferrer",
+  },
+} as const;
 
 /** The way out of a problem, where the plan's page is one: for the plan's limit. */
 export const fixOf = (problem: { code: string }) =>
-  problem.code === "usage_limit"
-    ? { label: "Manage usage", run: () => void window.open(USAGE, "_blank", "noopener,noreferrer") }
-    : undefined;
+  problem.code === "usage_limit" ? USAGE : undefined;

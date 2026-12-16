@@ -15,36 +15,45 @@ export const SIDE_PART =
   "away:-translate-x-[calc(var(--side)+24px)] away:transition-[translate] away:duration-200 away:ease-out peek:translate-x-0 motion-reduce:duration-0";
 
 /**
- * The page's list, under the strip and over the row of places. Beside what is chosen it is as wide
- * as the frame's side; alone, as the page. Put away from `beside` what is chosen, it is off the
- * window's left edge, and looked at it lies over the page at the frame's side, on the ground, with
- * a line and a shadow at its end. Beside what is chosen, the line between the two is the handle
- * that makes it wider or narrower. A sideways scroll over it changes the place: the frame finds it
- * by its mark.
+ * A split page always has a list and a card, even before a selection or with nothing to select.
+ * The list can slide away and come back over the card without moving it. Narrower, the chosen
+ * detail takes the list's place. The frame finds the list by its mark for sideways scrolling.
  */
-export function ListPanel({
+export function PageFrame({
+  ref,
   label,
-  beside,
+  split,
+  list,
+  cardClassName,
   children,
 }: {
+  ref: React.Ref<HTMLDivElement>;
   label: string;
-  /** Something is chosen, and shown where there is room beside the list. */
-  beside: boolean;
-  children: React.ReactNode;
+  split: boolean;
+  list: React.ReactNode;
+  cardClassName?: string;
+  children: React.ReactElement | null;
 }) {
   return (
-    <section
-      aria-label={label}
-      data-list
-      className={cn(
-        "flex min-h-0 min-w-0 flex-1 flex-col wide:pt-[var(--strip)] wide:pb-[var(--foot)] split:relative split:w-[var(--side)] split:flex-none",
-        beside &&
-          `away:absolute away:inset-y-0 away:left-0 away:z-30 away:w-[var(--side)] away:flex-none away:border-r away:bg-[var(--ground)] peek:shadow-2xl ${SIDE_PART}`,
+    <div ref={ref} className="flex h-full min-h-0">
+      {(split || !children) && (
+        <section
+          aria-label={label}
+          data-list
+          className={cn(
+            "flex min-h-0 min-w-0 flex-1 flex-col wide:pt-[var(--strip)] wide:pb-[var(--foot)] split:relative split:w-[var(--side)] split:flex-none",
+            "away:absolute away:inset-y-0 away:left-0 away:z-30 away:w-[var(--side)] away:flex-none away:border-r away:bg-[var(--ground)] peek:shadow-2xl",
+            SIDE_PART,
+          )}
+        >
+          {list}
+          <SideHandle />
+        </section>
       )}
-    >
-      {children}
-      <SideHandle />
-    </section>
+      {(split || children) && (
+        <div className={cn("flex flex-1", PAGE_CARD, cardClassName)}>{children}</div>
+      )}
+    </div>
   );
 }
 
@@ -80,5 +89,5 @@ export function ListHead({ label, add, onAdd }: { label: string; add: string; on
  * window draws them over the page (`--corner`). On a phone it has the page to its edges, with no
  * line or corners.
  */
-export const PAGE_CARD =
+const PAGE_CARD =
   "min-w-0 overflow-hidden bg-[var(--canvas)] wide:mx-1.5 wide:mt-[var(--strip)] wide:mb-[var(--foot)] wide:rounded-xl wide:border wide:shadow-[var(--card-shadow)] split:mt-1.5 split:mb-3 split:ml-0 away:mt-[calc(6px+min(var(--corner),46px))] away:mb-1.5";

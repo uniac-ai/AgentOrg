@@ -186,6 +186,37 @@ for (const [where, width] of [
   );
 
 test(
+  "a stopped agent still has one Team row without its detail, and removing it keeps the split card",
+  withGateway(async (gateway) => {
+    for (const id of gateway.agents.keys()) if (id !== "a-weekly") gateway.agents.delete(id);
+    gateway.refuseEvery("agents.get", "unavailable", "Detail unavailable.");
+    const page = await open(gateway);
+    const entries = page.locator(
+      'section[data-list][aria-label="Team"] ul[aria-label="Agents"] > li',
+    );
+    const card = page.locator("main [data-list] + div");
+    await row(page, "Weekly report").waitFor();
+    await until(() => gateway.calls.some((c) => c.slot === "agents" && c.method === "get"), true);
+    assert.equal(await entries.count(), 1);
+    assert.equal(await heading(page, "Weekly report").count(), 0);
+    assert.equal(await team(page).getByText("No agents").count(), 0);
+    gateway.answerAgain("agents.get");
+    gateway.changed();
+    await stateOf(page).getByText("Stopped", { exact: true }).waitFor();
+    const box = await card.boundingBox();
+    assert.ok(box);
+    gateway.agents.clear();
+    gateway.changed();
+    await team(page).getByText("No agents", { exact: true }).waitFor();
+    assert.equal(await entries.count(), 0);
+    assert.equal(await heading(page, "Weekly report").count(), 0);
+    assert.equal(await card.count(), 1);
+    assert.deepEqual(await card.boundingBox(), box);
+    await page.close();
+  }),
+);
+
+test(
   "with no agents, the team page says so with Create beside it; when they can't be read, it says that",
   withGateway(async (gateway) => {
     gateway.agents.clear();
@@ -199,6 +230,7 @@ test(
     page = await open(gateway);
     await team(page).getByText("Can't be read right now", { exact: true }).waitFor();
     assert.equal(await team(page).getByText("No agents").count(), 0);
+    assert.equal(await page.locator("main [data-list] + div").count(), 1);
     await page.close();
   }),
 );

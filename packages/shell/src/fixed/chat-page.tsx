@@ -16,7 +16,7 @@ import { ChatList } from "./chat-parts.tsx";
 import { Compose } from "./compose.tsx";
 import { Computer, hasComputer, surfacesOf } from "./computer.tsx";
 import { useComputers } from "./computers.tsx";
-import { ListHead, ListPanel, PAGE_CARD } from "./page-frame.tsx";
+import { ListHead, PageFrame } from "./page-frame.tsx";
 import { Nothing, UNREAD } from "./parts.tsx";
 import { setKept, useCollapsed, useSide, useSplit } from "./split.ts";
 import { Thread } from "./thread.tsx";
@@ -74,67 +74,69 @@ export function ChatPage({ agent }: { agent?: string | undefined }) {
   const named = agent && agents.byId.has(agent) ? agent : undefined;
   const open = named ?? (split ? (first.current ?? fresh) : back ? undefined : fresh);
   const watched = open ? agents.byId.get(open) : undefined;
-  // Where there is room for both, the list is there whether or not it is put away: put away, it
-  // is off the window's edge until it is looked at.
-  const listing = split || !watched;
   // With nothing to list, it says so: the same words whether or not there are agents, and no way to
   // make one here. Agents that can't be read say that.
   const nothing = agents.unread ? UNREAD : listed && chats.length === 0 ? "No chats" : undefined;
   return (
-    <div ref={ref} className="flex h-full min-h-0">
-      {listing && (
-        <ListPanel label="Chats" beside={!!watched}>
-          <ListHead label="Chats" add="Message" onAdd={() => setComposing(true)} />
-          {chats.length > 0 && (
-            <ChatList
-              chats={chats}
-              current={split ? open : undefined}
-              onOpen={(id) => go({ screen: "chat", agent: id })}
-              onEmpty={() => go({ screen: "chat" })}
-              className="no-bar min-h-0 flex-1 overflow-y-auto px-2 pb-24"
-            />
-          )}
-          {nothing && (
-            <div className="flex items-center gap-4 px-[18px]">
-              <Nothing>{nothing}</Nothing>
-            </div>
-          )}
-        </ListPanel>
-      )}
-      {open && watched && (
-        // One card: the conversation, and past a line what is open beside it.
-        <div className={`flex flex-1 ${PAGE_CARD}`}>
-          <section
-            aria-label={`Conversation with ${watched.entry.name}`}
-            className="flex min-w-0 flex-1 flex-col overflow-hidden"
-          >
-            <Thread
-              key={open}
-              agent={facedOf(watched)}
-              chat={chats.find((chat) => chat.agent.id === open)}
-              page={
-                split
-                  ? { details }
-                  : {
-                      back: () => {
-                        setBack(true);
-                        go({ screen: "chat" });
-                      },
-                    }
-              }
-            />
-          </section>
-          {split && (
-            <Beside
-              room={beyond}
-              details={detailed && details ? open : undefined}
-              onClose={() => setDetailed(false)}
-            />
-          )}
-        </div>
-      )}
+    <>
+      <PageFrame
+        ref={ref}
+        label="Chats"
+        split={split}
+        list={
+          <>
+            <ListHead label="Chats" add="Message" onAdd={() => setComposing(true)} />
+            {chats.length > 0 && (
+              <ChatList
+                chats={chats}
+                current={split ? open : undefined}
+                onOpen={(id) => go({ screen: "chat", agent: id })}
+                onEmpty={() => go({ screen: "chat" })}
+                className="no-bar min-h-0 flex-1 overflow-y-auto px-2 pb-24"
+              />
+            )}
+            {nothing && (
+              <div className="flex items-center gap-4 px-[18px]">
+                <Nothing>{nothing}</Nothing>
+              </div>
+            )}
+          </>
+        }
+      >
+        {open && watched ? (
+          <>
+            <section
+              aria-label={`Conversation with ${watched.entry.name}`}
+              className="flex min-w-0 flex-1 flex-col overflow-hidden"
+            >
+              <Thread
+                key={open}
+                agent={facedOf(watched)}
+                chat={chats.find((chat) => chat.agent.id === open)}
+                page={
+                  split
+                    ? { details }
+                    : {
+                        back: () => {
+                          setBack(true);
+                          go({ screen: "chat" });
+                        },
+                      }
+                }
+              />
+            </section>
+            {split && (
+              <Beside
+                room={beyond}
+                details={detailed && details ? open : undefined}
+                onClose={() => setDetailed(false)}
+              />
+            )}
+          </>
+        ) : null}
+      </PageFrame>
       <Compose open={composing} onOpenChange={setComposing} />
-    </div>
+    </>
   );
 }
 

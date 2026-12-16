@@ -9,7 +9,7 @@ export function ExecutionPicker() {
   const options = offersFor(draft, catalog);
   const active = currentOffer(draft, catalog);
   const held = draft.execution;
-  const peers = !active && held ? [...options, held.offer] : options;
+  const unavailable = active ? undefined : held;
   const label = held?.label ?? "None";
   return (
     <div className="flex w-full min-w-0 items-center px-3 py-3.5 [@media(max-height:540px)]:py-2 md:pr-6">
@@ -59,7 +59,7 @@ export function ExecutionPicker() {
           )}
           {options.map((offer) => (
             <option key={offer.choice.executor} value={offer.choice.executor}>
-              {providerLabel(offer, peers)}
+              {providerLabel(offer, options, unavailable)}
             </option>
           ))}
         </select>

@@ -153,6 +153,10 @@ test(
       (await chatgpt.innerText()).split("\n").filter((word) => word.trim()),
       ["ChatGPT", "sam@example.com", "Plus", "Manage usage", "Sign out"],
     );
+    const usage = chatgpt.getByRole("link", { name: "Manage usage" });
+    assert.equal(await usage.getAttribute("href"), "https://chatgpt.com/settings/usage");
+    assert.equal(await usage.getAttribute("target"), "_blank");
+    assert.equal(await usage.getAttribute("rel"), "noopener noreferrer");
     for (const state of ["ineligible", "signed_in", "signed_out"] as const) {
       gateway.setAccount(state);
       if (state === "signed_in") {

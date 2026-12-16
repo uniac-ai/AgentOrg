@@ -2007,7 +2007,7 @@ if (wants("thread"))
         if (!gateway) await inDesign(page, "Plan limit");
         await panel(page)
           .getByRole("alert")
-          .getByRole("button", { name: "Manage usage" })
+          .getByRole(gateway ? "link" : "button", { name: "Manage usage" })
           .waitFor();
       });
       await one("refused", undefined, async (page, gateway) => {

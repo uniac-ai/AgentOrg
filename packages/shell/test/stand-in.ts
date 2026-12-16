@@ -661,6 +661,9 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
   const planCancellations = { accepted: 0, rejected: 0 };
   const assigned = new Map<string, string>();
   let pairing = false;
+  let allowComputer = false;
+  const folders = new Map<string, { provider: string; name: string }[]>();
+  const macs = new Map<string, string>();
   const replies = new Map<string, { captured: () => void; released: Promise<void> }>();
   /**
    * The model account: how it stands, and whether its own process has connected. Signed in,
@@ -1066,15 +1069,21 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
         if (refused.length > 0)
           throw new Refusal("invalid", refused.map((problem) => problem.message).join(" "));
         const held = agentOf(agent);
+        const folder = folders.get(held.agent)?.find((one) => one.provider === unit.provider);
+        if (unit.unit === "work-folder") {
+          if (!folder || held.units?.some((one) => macs.has(one.provider)))
+            throw new Refusal("forbidden", "The work folder is unavailable.");
+          macs.set(folder.provider, folder.name);
+        }
         const instance = `i-added-${++added}`;
+        const title = UNITS.find((c) => c.id === unit.unit)?.title ?? offeredTitle(unit.unit);
         // At `at`, its place from the top, or below the rest.
         const units = [...(held.units ?? [])];
         units.splice(typeof at === "number" ? at : units.length, 0, {
           instance,
           provider: unit.provider,
           unit: unit.unit,
-          title:
-            UNITS.find((c) => c.id === unit.unit)?.title ?? offeredTitle(unit.unit) ?? unit.unit,
+          title: folder ? "Agent work folder" : (title ?? unit.unit),
           values: unit.values ?? {},
           needs: {},
           status: { state: "connected" as const },
@@ -1380,9 +1389,27 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
     method: string,
     input: Record<string, unknown>,
   ): unknown => {
+    if (slot === "$catalog" && method === "units") {
+      const agent = agentOf(input.agent);
+      const choices = folders.get(agent.agent) ?? [];
+      const held = agent.units?.find((one) => macs.has(one.provider));
+      if (!held) return { folders: choices };
+      return {
+        folders: [],
+        held: {
+          instance: held.instance,
+          name: macs.get(held.provider),
+          available: choices.some((one) => one.provider === held.provider),
+        },
+      };
+    }
     if (slot === "$devices" && pairing) {
-      if (method === "list") return { devices: [] };
-      if (method === "invite" && ["desktop", "frontend", "provider"].includes(String(input.role)))
+      if (method === "list") return { devices: [], ...(allowComputer ? { computer: true } : {}) };
+      if (
+        method === "invite" &&
+        (["desktop", "frontend", "provider"].includes(String(input.role)) ||
+          (allowComputer && input.role === "desktop-computer"))
+      )
         return { origin: "Coordinator preview", code: "••••" };
     }
     if (slot === "$plan") {
@@ -1970,8 +1997,13 @@ export async function standIn(options: { creatables?: Creatable[] } = {}) {
       plans.set(executor, state);
       catalogChanged();
     },
-    enablePairing() {
+    enablePairing(options?: { computer?: boolean }) {
       pairing = true;
+      allowComputer = options?.computer === true;
+    },
+    setFolders(agent: string, choices: { provider: string; name: string }[]) {
+      folders.set(agent, choices);
+      catalogChanged();
     },
     /** Hold just the next already-computed reply and let later reads pass it. */
     holdReply(name: string) {

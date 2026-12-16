@@ -294,6 +294,57 @@ test(
 );
 
 test(
+  "Desktop app requests work folders only by a fresh explicit invitation",
+  withGateway(async (gateway) => {
+    gateway.setAccount("none");
+    gateway.enablePairing({ computer: true });
+    const page = await open(gateway);
+    await agentsRead(page);
+    await page
+      .getByRole("navigation", { name: "Main" })
+      .getByRole("button", { name: "Settings" })
+      .click();
+    await section(page, "Account");
+    const account = settings(page);
+    const device = account.getByRole("combobox", { name: "Device" });
+    const invite = account.getByRole("button", { name: "Get pairing code" });
+    const shown = account.getByText("Coordinator address", { exact: true });
+    const calls = () =>
+      gateway.calls
+        .filter((c) => c.slot === "$devices" && c.method === "invite")
+        .map((c) => c.input);
+    const select = async (name: string) => {
+      await device.click();
+      await page.getByRole("option", { name, exact: true }).click();
+    };
+    await device.getByText("Desktop app", { exact: true }).waitFor();
+    assert.equal((await device.textContent())?.trim(), "Desktop app");
+    await invite.click();
+    await shown.waitFor();
+    await select("Desktop app with work folders");
+    await shown.waitFor({ state: "detached" });
+    await account
+      .getByText("Owner access and execution. Turn on work folders on the paired Mac.", {
+        exact: true,
+      })
+      .waitFor();
+    assert.deepEqual(calls(), [{ role: "desktop" }]);
+    await invite.click();
+    await shown.waitFor();
+    await select("Desktop app");
+    await shown.waitFor({ state: "detached" });
+    assert.deepEqual(calls(), [{ role: "desktop" }, { role: "desktop-computer" }]);
+    await select("Desktop app with work folders");
+    // The coordinator can withdraw the option even after this sheet opened.
+    gateway.enablePairing();
+    await invite.click();
+    await account.getByText("Couldn’t get a pairing code.", { exact: true }).waitFor();
+    assert.equal(await shown.count(), 0);
+    await page.close();
+  }),
+);
+
+test(
   "Account scopes sign-out by provider and reveals a short-lived invitation only deliberately",
   withGateway(async (gateway) => {
     gateway.setAccount("none");
@@ -326,6 +377,7 @@ test(
     await invite.click();
     await shown.waitFor();
     await account.getByRole("combobox", { name: "Device" }).click();
+    assert.equal(await page.getByRole("option", { name: /work folders/ }).count(), 0);
     await page.getByRole("option", { name: "Execution provider" }).click();
     await shown.waitFor({ state: "detached" });
     await account.getByText(/Execution only/).waitFor();

@@ -182,12 +182,10 @@ function AccountTab() {
 function ManageUsage() {
   return (
     <a
-      href={USAGE}
-      target="_blank"
-      rel="noreferrer"
+      {...USAGE.link}
       className="text-[13px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
     >
-      Manage usage
+      {USAGE.label}
     </a>
   );
 }

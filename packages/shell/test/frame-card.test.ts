@@ -84,6 +84,64 @@ const light = (page: Page) =>
     document.documentElement.dataset.theme = "light";
   });
 
+for (const screen of ["team", "chat"]) {
+  test(
+    `${screen} with no agents keeps its card through collapse, pointer and keyboard peek and resize`,
+    withGateway(async (gateway) => {
+      gateway.agents.clear();
+      gateway.notes.set("ui/list-collapsed", true);
+      const page = await open(gateway, 1200, 900, `#/${screen}`);
+      const list = page.locator("main [data-list]");
+      const card = page.locator("main [data-list] + div");
+      const handle = page.getByRole("separator", { name: "List width" });
+      await list.getByText(screen === "team" ? "No agents" : "No chats", { exact: true }).waitFor();
+      await away(page);
+      await page.locator("[data-shell]:not([data-instant])").waitFor();
+      assert.equal(await card.count(), 1);
+      assert.equal(await card.locator(":scope > *").count(), 0);
+      const full = { x: 6, y: 6, width: 1188, height: 888 };
+      assert.deepEqual(await card.boundingBox(), full);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      assert.equal(await handle.count(), 0);
+
+      await page.mouse.move(8, 300);
+      await looked(page);
+      assert.deepEqual((await side(page)).list, [0, 0, 300, 900]);
+      assert.deepEqual(await card.boundingBox(), full);
+      await page.mouse.move(720, 300);
+      await away(page);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      await page.keyboard.press("Tab");
+      await looked(page);
+      assert.equal(await page.locator(":focus").getAttribute("aria-label"), "Show list");
+      assert.deepEqual((await side(page)).list, [0, 0, 300, 900]);
+      assert.deepEqual(await card.boundingBox(), full);
+      await page.keyboard.press("Enter");
+      await handle.waitFor();
+      assert.equal(await card.locator(":scope > *").count(), 0);
+      assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 894, height: 882 });
+
+      await page.getByRole("button", { name: "Hide list" }).click();
+      await page.mouse.move(720, 300);
+      await away(page);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      for (const width of [895, 640, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await card.waitFor({ state: "detached" });
+        assert.equal((await list.boundingBox())?.width, width);
+        assert.equal(await handle.count(), 0);
+        assert.equal(await page.getByRole("button", { name: /^(Hide|Show) list$/ }).count(), 0);
+      }
+      await page.setViewportSize({ width: 896, height: 900 });
+      await card.waitFor();
+      await away(page);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      assert.deepEqual(await card.boundingBox(), { x: 6, y: 6, width: 884, height: 888 });
+      await page.close();
+    }),
+  );
+}
+
 test(
   "wide, the list is on the ground at the left, 300 wide under the frame's rows, and the conversation is a card beside it, 6 from the window's top and side and 12 from its foot, with a thin line, 14 px corners and a slight shadow, in dark and in light",
   withGateway(async (gateway) => {

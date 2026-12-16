@@ -285,20 +285,26 @@ export function currentOffer(draft: Draft, catalog: Catalog) {
   );
 }
 
-/** Display only the shortest distinguishing suffix of a duplicate's public executor id. */
-export function providerLabel(offer: Offer, peers: Offer[]) {
+/** Keep literal names and the unavailable selection clear of generated labels. */
+export function providerLabel(offer: Offer, options: Offer[], unavailable?: Draft["execution"]) {
+  const peers = unavailable ? [...options, unavailable.offer] : options;
+  const name = offer.executorName;
   const { executor } = offer.choice;
-  const same = peers.filter(
-    (p) => p.executorName === offer.executorName && p.choice.executor !== executor,
-  );
-  if (!same.length) return offer.executorName;
-  let n = 4;
-  while (
-    n < executor.length &&
-    same.some((p) => p.choice.executor.slice(-n) === executor.slice(-n))
-  )
-    n++;
-  return `${offer.executorName} · ${executor.slice(-n)}`;
+  const same = peers.filter((p) => p.executorName === name && p.choice.executor !== executor);
+  if (!same.length && name !== unavailable?.label) return name;
+
+  const taken = new Set(peers.map((p) => p.executorName));
+  if (unavailable) taken.add(unavailable.label);
+  for (let n = 4; n < executor.length; n++) {
+    const suffix = executor.slice(-n);
+    const label = `${name} · ${suffix}`;
+    if (!taken.has(label) && !same.some((p) => p.choice.executor.endsWith(suffix))) return label;
+  }
+  // Even the full public id can be part of a supplied name.
+  const full = `${name} · ${executor}`;
+  let label = full;
+  for (let n = 2; taken.has(label); n++) label = `${full} (${n})`;
+  return label;
 }
 
 // Reattachment can change the revision. Only restore answers to the same questions.

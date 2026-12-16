@@ -9,7 +9,7 @@ import { useBuilding } from "./building.tsx";
 import type { AgentEntry } from "./data.ts";
 import { Face } from "./face.tsx";
 import { needsOf, useLogin } from "./login.tsx";
-import { ListHead, ListPanel, PAGE_CARD } from "./page-frame.tsx";
+import { ListHead, PageFrame } from "./page-frame.tsx";
 import { Nothing, UNREAD } from "./parts.tsx";
 import { useSplit } from "./split.ts";
 import { useAgents } from "./watch.tsx";
@@ -64,9 +64,6 @@ export function TeamPage({
   const [ref, split] = useSplit<HTMLDivElement>();
   // Wide, it opens on the first agent; narrower, on the list until one is chosen.
   const chosen = agent ?? (split ? agents.list[0]?.agent : undefined);
-  // Where there is room for both, the list is there whether or not it is put away: put away, it
-  // is off the window's edge until it is looked at.
-  const listing = split || !chosen;
   // With nothing to list, it says which nothing it is.
   const nothing = agents.unread
     ? UNREAD
@@ -74,9 +71,13 @@ export function TeamPage({
       ? "No agents"
       : undefined;
   return (
-    <div ref={ref} className="flex h-full min-h-0">
-      {listing && (
-        <ListPanel label="Team" beside={!!chosen}>
+    <PageFrame
+      ref={ref}
+      label="Team"
+      split={split}
+      cardClassName="@container/main relative flex-col"
+      list={
+        <>
           <ListHead label="Agents" add="Create" onAdd={building.show} />
           {nothing ? (
             <div className="flex items-center gap-4 px-[18px]">
@@ -103,10 +104,11 @@ export function TeamPage({
               ))}
             </ul>
           )}
-        </ListPanel>
-      )}
-      {chosen && (
-        <div className={`@container/main relative flex flex-1 flex-col ${PAGE_CARD}`}>
+        </>
+      }
+    >
+      {chosen ? (
+        <>
           {!split && (
             <header className="flex h-12 shrink-0 items-center px-2">
               <Button
@@ -122,8 +124,8 @@ export function TeamPage({
           <div className="min-h-0 flex-1">
             <AgentPage key={chosen} agent={chosen} tab={tab} />
           </div>
-        </div>
-      )}
-    </div>
+        </>
+      ) : null}
+    </PageFrame>
   );
 }

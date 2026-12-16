@@ -65,10 +65,10 @@ test(
         assert.equal(box.x, SIDE + 12, `${width}: beside the row of places`);
         assert.equal(box.y + box.height, 900 - 10, `${width}: level with the row's places`);
       }
-      assert.equal(
-        await notice.getByRole("link", { name: "Manage usage" }).getAttribute("href"),
-        "https://chatgpt.com/settings/usage",
-      );
+      const usage = notice.getByRole("link", { name: "Manage usage" });
+      assert.equal(await usage.getAttribute("href"), "https://chatgpt.com/settings/usage");
+      assert.equal(await usage.getAttribute("target"), "_blank");
+      assert.equal(await usage.getAttribute("rel"), "noopener noreferrer");
       // With a chat open, the bar is above the places at every width, a gap or more short of the
       // panel, and nothing of it is under it.
       await page.getByRole("button", { name: /^Chats/ }).click();

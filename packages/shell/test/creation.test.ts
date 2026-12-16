@@ -127,3 +127,26 @@ test("only duplicate names get public suffixes, extended through collisions", ()
   assert.equal(stack.providerLabel(a, [a, b]), "Pine · 12a7c");
   assert.equal(stack.providerLabel(b, [b, a]), "Pine · 32a7c");
 });
+
+test("a literal provider name reserves even a full suffix, in any catalog order", () => {
+  const named = (executor: string, executorName = "Pine") => ({
+    ...willow,
+    executorName,
+    choice: { executor, revision: "r1" },
+  });
+  const a = named("ab1234");
+  const b = named("xyz1234");
+  const literals = [
+    named("one", "Pine · b1234"),
+    named("two", "Pine · ab1234"),
+    named("three", "Pine · ab1234 (2)"),
+    named("four", "Pine · z1234"),
+  ];
+  const offers = [a, b, ...literals];
+  for (const peers of [offers, [...offers].reverse()]) {
+    assert.deepEqual(
+      offers.map((offer) => stack.providerLabel(offer, peers)),
+      ["Pine · ab1234 (3)", "Pine · yz1234", ...literals.map((offer) => offer.executorName)],
+    );
+  }
+});
