@@ -222,12 +222,11 @@ test(
     await button(page).click();
     await window(page).getByRole("region", { name: "Research's computer" }).waitFor();
     assert.equal(await side(page).count(), 0);
-    // With no floating chat beside it, the window ends where the page ends.
-    const [shown, room] = await Promise.all([
-      window(page).boundingBox(),
-      page.evaluate(() => innerWidth - 20),
-    ]);
-    assert.equal(Math.round((shown?.x ?? 0) + (shown?.width ?? 0)), room);
+    // A single pane fills the window, including at widths just below the split.
+    for (const width of [800, 895, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      assert.deepEqual(await window(page).boundingBox(), { x: 0, y: 0, width, height: 900 });
+    }
     await page.close();
   }),
 );

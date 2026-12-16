@@ -1,10 +1,7 @@
-// Whether a page has room for its list beside what is chosen in it, by the page's own width.
+// A single frame measurement drives navigation and both pages on every resize.
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
-/**
- * The width, in pixels, from which a page holds its list and what is chosen side by side: the
- * `split` variant in styles.css, which the frame and the page's parts are laid out by.
- */
+/** Minimum width in CSS pixels for the two-pane layout and the native Mac dashboard. */
 export const SPLIT = 896;
 
 /** A ref for the page, whether it is wide enough for both, and its width, measured as it changes. */

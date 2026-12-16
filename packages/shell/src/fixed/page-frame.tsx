@@ -20,14 +20,12 @@ export const SIDE_PART =
  * detail takes the list's place. The frame finds the list by its mark for sideways scrolling.
  */
 export function PageFrame({
-  ref,
   label,
   split,
   list,
   cardClassName,
   children,
 }: {
-  ref: React.Ref<HTMLDivElement>;
   label: string;
   split: boolean;
   list: React.ReactNode;
@@ -35,7 +33,7 @@ export function PageFrame({
   children: React.ReactElement | null;
 }) {
   return (
-    <div ref={ref} className="flex h-full min-h-0">
+    <div className="flex h-full min-h-0">
       {(split || !children) && (
         <section
           aria-label={label}
@@ -84,10 +82,8 @@ export function ListHead({ label, add, onAdd }: { label: string; add: string; on
 /**
  * A card: what the page shows, on the canvas, with a thin line, 14 px corners and a slight shadow.
  * Beside the list it is 6 from the window's top and side and from the next card, and 12 from its
- * foot, level with the row of places; alone, it is between the strip and that row. With the list
- * put away it has the window, 6 from each edge, and starts under a window's own buttons where the
- * window draws them over the page (`--corner`). On a phone it has the page to its edges, with no
- * line or corners.
+ * foot, level with the row of places. Collapse changes the leading edge only. Native buttons
+ * occupy the corner of the card without pushing it down. In one pane the page has no border.
  */
 const PAGE_CARD =
-  "min-w-0 overflow-hidden bg-[var(--canvas)] wide:mx-1.5 wide:mt-[var(--strip)] wide:mb-[var(--foot)] wide:rounded-xl wide:border wide:shadow-[var(--card-shadow)] split:mt-1.5 split:mb-3 split:ml-0 away:mt-[calc(6px+min(var(--corner),46px))] away:mb-1.5";
+  "min-w-0 overflow-hidden bg-[var(--canvas)] wide:mx-1.5 wide:mt-1.5 wide:mb-3 wide:rounded-xl wide:border wide:shadow-[var(--card-shadow)] split:ml-0";

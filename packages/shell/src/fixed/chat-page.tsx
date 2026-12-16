@@ -18,25 +18,28 @@ import { Computer, hasComputer, surfacesOf } from "./computer.tsx";
 import { useComputers } from "./computers.tsx";
 import { ListHead, PageFrame } from "./page-frame.tsx";
 import { Nothing, UNREAD } from "./parts.tsx";
-import { setKept, useCollapsed, useSide, useSplit } from "./split.ts";
+import { setKept } from "./split.ts";
 import { Thread } from "./thread.tsx";
 import { facedOf, useAgents } from "./watch.tsx";
 
-export function ChatPage({ agent }: { agent?: string | undefined }) {
+export function ChatPage({
+  agent,
+  split,
+  room,
+}: {
+  agent?: string | undefined;
+  split: boolean;
+  room: number;
+}) {
   const { chats, hidden, listed } = useAllChats();
   const agents = useAgents();
-  const [ref, split, width] = useSplit<HTMLDivElement>();
   // Wide, the open computer is shown here, beside the conversation, and not in the layer.
   const { showOnPage, shown, close } = useComputers();
   useLayoutEffect(() => {
     showOnPage(split);
     return () => showOnPage(false);
   }, [split, showOnPage]);
-  // What the page has beyond what it keeps beside its sidebar: its list, unless that is put away,
-  // and a conversation.
-  const collapsed = useCollapsed();
-  const side = useSide();
-  const beyond = width - (collapsed ? 0 : side) - CONVERSATION;
+  const beyond = room - CONVERSATION;
   // Its agent's details are shown there too, in the computer's place, which a computer opened after
   // them takes. The face opens and closes them where the page has room for their column.
   const [detailed, setDetailed] = useState(false);
@@ -80,7 +83,6 @@ export function ChatPage({ agent }: { agent?: string | undefined }) {
   return (
     <>
       <PageFrame
-        ref={ref}
         label="Chats"
         split={split}
         list={

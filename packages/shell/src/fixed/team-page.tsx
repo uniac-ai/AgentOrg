@@ -11,7 +11,6 @@ import { Face } from "./face.tsx";
 import { needsOf, useLogin } from "./login.tsx";
 import { ListHead, PageFrame } from "./page-frame.tsx";
 import { Nothing, UNREAD } from "./parts.tsx";
-import { useSplit } from "./split.ts";
 import { useAgents } from "./watch.tsx";
 
 /** One agent in the list: its face with its state's mark, its name, and how it stands. */
@@ -55,13 +54,14 @@ function AgentRow({
 export function TeamPage({
   agent,
   tab,
+  split,
 }: {
   agent?: string | undefined;
   tab?: AgentTab | undefined;
+  split: boolean;
 }) {
   const agents = useAgents();
   const building = useBuilding();
-  const [ref, split] = useSplit<HTMLDivElement>();
   // Wide, it opens on the first agent; narrower, on the list until one is chosen.
   const chosen = agent ?? (split ? agents.list[0]?.agent : undefined);
   // With nothing to list, it says which nothing it is.
@@ -72,7 +72,6 @@ export function TeamPage({
       : undefined;
   return (
     <PageFrame
-      ref={ref}
       label="Team"
       split={split}
       cardClassName="@container/main relative flex-col"
