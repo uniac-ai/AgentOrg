@@ -7,16 +7,8 @@ struct Chooser: View {
 
     func makeWindow() -> NSWindow {
         let view = NSHostingView(rootView: self)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
-                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.title = "AgentOrg"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
-        window.contentView = view
-        return window
+        view.setFrameSize(view.fittingSize)
+        return NSWindow.launcher(view)
     }
 
     private var dark: Bool { scheme == .dark }

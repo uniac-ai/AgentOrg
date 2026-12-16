@@ -52,7 +52,7 @@ jobs:
         run: |
           xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
             -module-cache-path "$RUNNER_TEMP/swift-cache" \
-            Sources/{Desktop,Launcher,LauncherProtocol,RuntimeSession,Dashboard,WorkFolders}.swift Tests/*.swift \
+            Sources/{Desktop,Launcher,LauncherProtocol,RuntimeSession,Dashboard,DashboardFrame,WorkFolders}.swift Tests/*.swift \
             -o "$RUNNER_TEMP/desktop-tests"
           "$RUNNER_TEMP/desktop-tests"
       - name: Select the reviewed desktop computer commit

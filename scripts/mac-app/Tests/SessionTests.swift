@@ -46,6 +46,7 @@ private final class Preview: DashboardPresenter {
 private struct SessionTests {
     @MainActor
     static func main() throws {
+        checkDashboardFrame()
         let session = RuntimeSession()
         let first = Stub()
         let second = Stub()

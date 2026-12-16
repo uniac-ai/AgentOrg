@@ -69,20 +69,7 @@ private final class AgentOrg: NSObject, NSApplicationDelegate, NSWindowDelegate,
     func reveal() {
         guard let window, let dashboard else { return }
         chooserFrame = window.frame
-        let visible = window.screen?.visibleFrame ?? window.frame
-        window.contentView = nil
-        window.styleMask.remove(.fullSizeContentView)
-        window.styleMask.insert(.resizable)
-        window.titlebarAppearsTransparent = false
-        window.titleVisibility = .visible
-        window.isMovableByWindowBackground = false
-        window.contentMinSize = NSSize(width: 390, height: 360)
-        var frame = window.frameRect(forContentRect: dashboard.view.frame)
-        frame.size.width = min(frame.width, visible.width)
-        frame.size.height = min(frame.height, visible.height)
-        frame.origin = NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
-        window.setFrame(frame.integral, display: true)
-        window.contentView = dashboard.view
+        window.showDashboard(DashboardFrame(dashboard.view))
         window.makeFirstResponder(dashboard.view)
         stopItem.title = desktop.mode == .local ? "Stop and return to setup" : "Disconnect and return to setup"
         stopItem.isHidden = false
@@ -110,16 +97,9 @@ private final class AgentOrg: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func restoreChooser() {
-        guard let window, let chooserFrame else { return }
+        guard let window, let chooser, let chooserFrame else { return }
         self.chooserFrame = nil
-        window.contentMinSize = .zero
-        window.styleMask.remove(.resizable)
-        window.styleMask.insert(.fullSizeContentView)
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
-        window.setFrame(window.constrainFrameRect(chooserFrame, to: window.screen), display: true)
-        window.contentView = chooser
+        window.restoreLauncher(chooser, frame: chooserFrame)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

@@ -126,6 +126,7 @@ final class DashboardView: NSObject, WKNavigationDelegate, WKUIDelegate {
     // An isolated observer waits for the next marker transition, including
     // removal and replacement in one turn. No page-to-native API is installed.
     private static let transition = #"""
+    document.documentElement.style.setProperty("--corner", corner);
     const find = () => document.querySelector('[data-shell][data-shell-ready="true"]');
     const shell = find();
     if (Boolean(shell) !== connected) return Boolean(shell);
@@ -145,7 +146,8 @@ final class DashboardView: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     private func waitForShell(_ navigation: WKNavigation) {
         guard committed === navigation, dashboard.page(at: view.url) == .shell else { return }
-        view.callAsyncJavaScript(Self.transition, arguments: ["connected": authenticated],
+        let state: [String: Any] = ["connected": authenticated, "corner": "\(Int(DashboardFrame.corner))px"]
+        view.callAsyncJavaScript(Self.transition, arguments: state,
                                  in: nil, in: .defaultClient) { [weak self] result in
             guard let self, self.committed === navigation,
                   self.dashboard.page(at: self.view.url) == .shell else { return }
