@@ -13,10 +13,10 @@ const endpoints = {
   provider: describeInterface(unitProvider),
   capabilities: describeInterface(capabilityProvider),
 };
-const names = ["provider", "capabilities"] as const;
+export const computerRoles = ["provider", "capabilities"] as const;
 
 function compatible(hub: RegistrationHub, provider: string) {
-  return names.every((name) => {
+  return computerRoles.every((name) => {
     const actual = hub.state.declaration(provider, "export", name)?.iface;
     const expected = endpoints[name];
     return actual?.id === expected.id && actual.hash === expected.hash;
@@ -24,21 +24,28 @@ function compatible(hub: RegistrationHub, provider: string) {
 }
 
 export function computerReady(hub: Hub, provider: string, management: string): boolean {
+  return hub.connected(provider) && computerGranted(hub, provider, management);
+}
+
+export function computerGranted(hub: Hub, provider: string, management: string): boolean {
   return (
     !!management &&
     hub.connected(management) &&
-    hub.connected(provider) &&
     compatible(hub, provider) &&
-    roleBindings(hub.state.bindings(management), management, provider, names).complete
+    roleBindings(hub.state.bindings(management), management, provider, computerRoles).complete
   );
 }
 
 /** Check both declarations and commit the pair without yielding to another registration. */
-export function registerComputer(hub: RegistrationHub, provider: string, management: string): void {
+export function checkComputer(hub: RegistrationHub, provider: string, management: string): void {
   if (!management) throw new Refused("not_connected", "Management is unavailable.");
   if (!hub.connected(provider))
     throw new Refused("not_connected", "The computer provider is disconnected.");
   if (!compatible(hub, provider))
     throw new Refused("version_mismatch", "This computer provider lacks a required interface.");
-  hub.state.exposePair(PERSON, { provider, to: management, exports: names });
+}
+
+export function registerComputer(hub: RegistrationHub, provider: string, management: string): void {
+  checkComputer(hub, provider, management);
+  hub.state.exposePair(PERSON, { provider, to: management, exports: computerRoles });
 }

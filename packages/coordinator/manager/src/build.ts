@@ -20,6 +20,7 @@ import {
 import { type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
 import type { AgentEnd, Choice } from "./agent.js";
+import type { ComputerRequest } from "./computers.js";
 import {
   agentsUnit,
   SKILL as CONTROL_SKILL,
@@ -150,6 +151,7 @@ interface Taken {
 /** One application under way: what it made goes in `undo`, and origins are kept at the end. */
 interface Work {
   agent: string;
+  computer?: ComputerRequest;
   name: string;
   caller: string;
   record: TheAgent;
@@ -400,10 +402,10 @@ export function createBuild(parts: BuildParts) {
   ];
 
   /** Every unit on offer now; a provider that doesn't answer offers none. */
-  const catalog = async (): Promise<Offer[]> => {
+  const catalog = async (setup = false): Promise<Offer[]> => {
     const [providerName, others] = await Promise.all([
       hub.nameOf(self),
-      capabilityEnd.unitsOffered(),
+      capabilityEnd.unitsOffered(setup),
     ]);
     const offers = others.flat();
     const kinds = offers.map((offer) => offer.unit).filter((unit) => slotFieldOf(unit));
@@ -636,7 +638,21 @@ export function createBuild(parts: BuildParts) {
         results: unit.results.map((result) => result.kind),
       })),
     };
-    const placing = await place(input.unit, input.needs ?? {}, taken, await catalog(), undefined);
+    const placing = await place(
+      input.unit,
+      input.needs ?? {},
+      taken,
+      await catalog(true),
+      undefined,
+    );
+    if (
+      hub.computers?.family(input.unit.provider) &&
+      (Object.keys(input.unit.values ?? {}).length ||
+        Object.keys(input.unit.secrets ?? {}).length ||
+        Object.keys(input.needs ?? {}).length ||
+        record.units.some((u) => hub.computers?.family(u.provider)))
+    )
+      placing.problems.push({ message: "An agent can have one work folder, with no settings." });
     if (placing.placed && isAgentsUnit(placing.placed.offer))
       placing.problems.push(...reachProblems(placing.placed.values, reachOf(record)));
     // Its place: never above a unit it needs.
@@ -930,6 +946,7 @@ export function createBuild(parts: BuildParts) {
         needs[kind] = giver.instance;
         handles[kind] = handle;
       }
+      work.computer = hub.computers?.begin(offer.provider, agent);
       const applied = await call.apply({
         unit: offer.unit.id,
         values,
@@ -940,17 +957,22 @@ export function createBuild(parts: BuildParts) {
         // Not for a child: a folder by a name it chose could be another agent's.
         ...(record.parent ? {} : { agentName: work.name }),
       });
-      undo.push(async () => {
-        try {
-          await call.remove({ instance: applied.instance });
-        } catch (error) {
-          log.warn(`Removing a unit: ${messageOf(error)}`);
-          await hub.closeAll([
-            ...applied.connections,
-            ...(applied.capability?.actor ? [{ connection: applied.capability.actor }] : []),
-          ]);
-        }
-      });
+      work.computer?.accept(applied);
+      if (!work.computer)
+        undo.push(async () => {
+          try {
+            await call.remove({ instance: applied.instance });
+          } catch (error) {
+            log.warn(`Removing a unit: ${messageOf(error)}`);
+            await hub.closeAll(
+              [
+                ...applied.connections,
+                ...(applied.capability?.actor ? [{ connection: applied.capability.actor }] : []),
+              ],
+              offer.provider,
+            );
+          }
+        });
       const slots = applied.connections.map((one) => one.slot).sort();
       if (slots.join() !== [...worked.slots].sort().join())
         throw new Refused(
@@ -964,6 +986,7 @@ export function createBuild(parts: BuildParts) {
           `${offer.unit.title} didn't give the results it said it would.`,
         );
       for (const { slot, connection, target } of applied.connections) {
+        if (work.computer) continue;
         await hub.exposeConnection(agent, connection, slot);
         work.origins[connection] = {
           provider: offer.provider,
@@ -1056,7 +1079,7 @@ export function createBuild(parts: BuildParts) {
       });
     }
 
-    if (made) {
+    if (made && !work.computer) {
       const instance = made.instance;
       record.units.push(made);
       undo.push(() => {
@@ -1127,6 +1150,19 @@ export function createBuild(parts: BuildParts) {
       ...records.templates,
     });
 
+  // The folder has only its private tools child. Keep the row out of shared
+  // records across awaits, and restore the old list on a failed durable save.
+  function saveFolders(record: TheAgent, units: TheUnitRecord[]) {
+    const previous = record.units;
+    record.units = units;
+    try {
+      save();
+    } catch (error) {
+      record.units = previous;
+      throw error;
+    }
+  }
+
   /** Remove a unit and what it made; a provider that has lost it leaves only the connections. */
   const dropUnit = async (agent: string, record: TheAgent, unit: TheUnitRecord) => {
     weighed.delete(unit.instance);
@@ -1144,24 +1180,38 @@ export function createBuild(parts: BuildParts) {
       save();
       return;
     }
-    const built = record.capabilities.filter((one) => one.from === unit.instance);
     const provider = capabilityEnd.unitProviders().find((one) => one.actor === unit.provider);
+    if (hub.computers?.family(unit.provider)) {
+      const [link] = unit.connections;
+      if (!link) throw new Refused("state", "Missing work folder connection.");
+      // A live activation must acknowledge its exact retirement. A missing
+      // provider or an unknown instance is not that acknowledgement.
+      await hub.computers.remove(unit.provider, agent, link.connection, async () => {
+        if (!provider) throw new Refused("state", "The computer is unavailable.");
+        await provider.call.remove({ instance: unit.providerInstance });
+      });
+      return saveFolders(
+        record,
+        record.units.filter((one) => one !== unit),
+      );
+    }
+    const built = record.capabilities.filter((one) => one.from === unit.instance);
+    const children = [
+      ...unit.connections,
+      ...built.flatMap(({ actor }) => (actor ? [{ connection: actor }] : [])),
+    ];
     let removed = false;
-    try {
-      if (provider) {
+    if (provider) {
+      try {
         await provider.call.remove({ instance: unit.providerInstance });
         removed = true;
+      } catch (error) {
+        // A unit that can't go stays whole, the person's slots to it with it.
+        if (!alreadyGone(error)) throw error;
       }
-    } catch (error) {
-      // A unit that can't go stays whole, the person's slots to it with it.
-      if (!alreadyGone(error)) throw error;
     }
     // A provider that has lost it leaves the Actors: its connections, and what it built.
-    if (!removed)
-      await hub.closeAll([
-        ...unit.connections,
-        ...built.flatMap(({ actor }) => (actor ? [{ connection: actor }] : [])),
-      ]);
+    if (!removed) await hub.closeAll(children, unit.provider);
     // The person's slots to what it built went with the Actors. One that is left is taken off,
     // and only while it is still bound to what the unit made: a name the Hub has freed can be
     // another export's by now.
@@ -1509,6 +1559,8 @@ export function createBuild(parts: BuildParts) {
           creatable.capability?.id,
         );
         if (problems.length) throw refusal(problems);
+        if (placed.some(({ offer }) => hub.computers?.family(offer.provider)))
+          throw new Refused("forbidden", "Add a computer after creating the agent.");
 
         const undo: Work["undo"] = [];
         const pending =
@@ -1633,9 +1685,16 @@ export function createBuild(parts: BuildParts) {
         const unit = await run(work, placed, (ref) =>
           record.units.find((one) => one.instance === ref),
         );
-        if (unit && at !== undefined) placeAt(record, unit.instance, at);
-        keepOrigins(work);
-        save();
+        if (work.computer) {
+          if (!unit) throw new Refused("state", "Missing work folder.");
+          const units = record.units.slice();
+          units.splice(at ?? units.length, 0, unit);
+          work.computer.commit(() => saveFolders(record, units));
+        } else {
+          if (unit && at !== undefined) placeAt(record, unit.instance, at);
+          keepOrigins(work);
+          save();
+        }
         await changed(agent);
         if (unit) return { instance: unit.instance };
         return {

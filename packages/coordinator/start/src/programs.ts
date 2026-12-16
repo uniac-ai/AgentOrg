@@ -146,6 +146,7 @@ export function startManagement(
     providers: { agents?: string; mcp?: string };
     managerFor: (actor: string, credential: string) => NonNullable<ManagerOptions["authority"]>;
     registerComputer?: (management: string) => void;
+    computers?: (management: string) => ManagerOptions["computers"];
     templates: NonNullable<ManagerOptions["templates"]>;
     capabilityTemplates: NonNullable<ManagerOptions["capabilityTemplates"]>;
     listWaitMs?: number;
@@ -164,6 +165,7 @@ export function startManagement(
     if (authority.provider !== agents) throw new Error("The agent provider does not match.");
     const prepared = await prepareManager({
       authority,
+      computers: options.computers?.(actorId),
       hubUrl,
       actorId,
       credential,

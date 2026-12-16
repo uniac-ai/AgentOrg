@@ -88,6 +88,34 @@ test("a lost owner activation reply is recoverable without a second grant", asyn
   assert.deepEqual(restored.resolve({ pending }), { state: "absent" });
 });
 
+test("paired handoff retires only its embedded view, and revocation retires both kinds", async (t) => {
+  const { enroll, signIn, origin } = fixture(t);
+  const { pending, session } = enroll.claim({
+    role: "frontend",
+    code: enroll.invite("frontend").code,
+  });
+  await enroll.ready({ pending });
+  const browser = signIn.redeem(enroll.open({ session }).code);
+  const first = enroll.open({ session, embedded: true });
+  const view = signIn.redeem(first.code, origin);
+  assert.ok(signIn.isSession(view, origin));
+  const second = enroll.open({ session, embedded: true });
+  assert.ok(!signIn.isSession(view, origin));
+  enroll.retire(first);
+  const next = signIn.redeem(second.code, origin);
+  assert.ok(signIn.isSession(next, origin));
+  enroll.retire(second);
+  assert.ok(!signIn.isSession(next, origin));
+  assert.ok(signIn.isSession(browser));
+  assert.throws(() => enroll.open({ session, embedded: "yes" }));
+  const last = enroll.open({ session, embedded: true });
+  const [owner] = enroll.list().devices;
+  assert.ok(owner);
+  enroll.revoke({ id: owner.id });
+  assert.equal(signIn.redeem(last.code, origin), undefined);
+  assert.ok(!signIn.isSession(browser));
+});
+
 test("activation spends the preparation once and leaves earlier grants intact", async (t) => {
   const { enroll } = fixture(t);
   const claim = () => enroll.claim({ role: "frontend", code: enroll.invite("frontend").code });

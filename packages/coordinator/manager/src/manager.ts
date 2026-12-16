@@ -20,6 +20,7 @@ import { createActivity } from "./activity.js";
 import { createAgentEnd } from "./agent.js";
 import { createAnswers } from "./answers.js";
 import { createBuild, type PlacementAuthority } from "./build.js";
+import type { ComputerAuthority } from "./computers.js";
 import { createControl } from "./control.js";
 import { createHubEnd } from "./hub.js";
 import { createMounts } from "./mounts.js";
@@ -32,6 +33,7 @@ const ACTIVITY = "activity.jsonl";
 
 export interface ManagerOptions {
   authority?: PlacementAuthority | undefined;
+  computers?: ComputerAuthority;
   hubUrl: string;
   /** Its own Actor, bound to `hub.actors@1`, `hub.grants@1` and `hub.bindings@1`, which make it a manager. */
   actorId: string;
@@ -164,6 +166,7 @@ async function connectManager(
       skills,
       tools,
       skillTools: tools,
+      ...(options.computers && { computerActors: hubActors }),
     },
     log,
     start(ctx) {
@@ -175,6 +178,7 @@ async function connectManager(
       const hubEnd = createHubEnd({
         self: options.actorId,
         managedProvider: options.authority?.provider,
+        computers: options.computers,
         hub,
         records,
         save,
@@ -185,7 +189,14 @@ async function connectManager(
         const { id, hash } = describeInterface(iface);
         return ctx
           .exposed()
-          .filter(({ described }) => described.id === id && described.hash === hash)
+          .filter(
+            ({ described, provider }) =>
+              described.id === id &&
+              described.hash === hash &&
+              (!hubEnd.computers?.family(provider.actor) ||
+                (hubEnd.computers.available(provider.actor) &&
+                  (provider.export === "provider" || provider.export === "capabilities"))),
+          )
           .map(({ provider, call }) => ({ actor: provider.actor, call: call as unknown as T }));
       };
       /** What every one of these answers; one that doesn't is logged and left out. */
@@ -512,6 +523,7 @@ async function connectManager(
       // On an existing home calls can arrive immediately after hello. Publish
       // every handler together, only once the owner and manager routes agree.
       const serve = () => {
+        if (hubEnd.computers) ctx.exports.computerActors?.implement(hubEnd.computers.actors);
         ctx.exports.tools.implement({
           list: async (_, { caller }) => ({
             tools: [...(await control.list(caller)), ...offers.list(caller)],

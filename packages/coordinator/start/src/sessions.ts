@@ -39,6 +39,7 @@ export function createSessions(
       record: RecordOfAgent;
       runtime: Runtime;
       ready: boolean;
+      lifetime?: AbortController;
       handle: ReturnType<AgentData["assign"]>;
     }
   >();
@@ -79,6 +80,7 @@ export function createSessions(
     delete r.scope;
     initial.delete(r);
     cancelNotice(scope);
+    stores.get(scope)?.lifetime?.abort();
     stores.delete(scope);
     data.revoke(r.agent);
     hub.revoke(r.agent);
@@ -129,6 +131,7 @@ export function createSessions(
       }
     };
     drains.set(agent, stop);
+    stores.get(scope)?.lifetime?.abort();
     return stop;
   }
   async function release(r: RecordOfAgent) {
@@ -436,6 +439,16 @@ export function createSessions(
     assigned(agent: string) {
       const r = records.get(agent);
       return !!r && committed(r) && (!access || access.connected());
+    },
+    // A durable placement can outlive its execution. A live child cannot.
+    assignment(agent: string): AbortSignal | undefined {
+      const r = records.get(agent);
+      if (!r?.scope || closing || !committed(r) || (access && !access.connected()) || !active(r))
+        return;
+      const session = current(r.scope);
+      if (!session) return;
+      session.lifetime ??= new AbortController();
+      return session.lifetime.signal;
     },
     // Called during both agent and store hello, before assign can reply.
     leaseExecutor(actor: string) {

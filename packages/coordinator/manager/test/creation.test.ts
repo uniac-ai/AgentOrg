@@ -40,6 +40,7 @@ function setup(authority?: PlacementAuthority, saving?: () => void) {
     actor: "maker",
     call: {
       creatable: async () => ({ creatables: rows }),
+      status: async () => ({ state: "stopped" as const }),
       async allocate(input: (typeof allocations)[number]) {
         allocations.push(input);
         return { agent: "made", chat: "chat", assignment: "original" };
@@ -169,6 +170,28 @@ function managed(activate = () => {}, saving?: () => void) {
     },
   };
 }
+
+test("Team lists only managed agents with open actors, including a stopped agent", async () => {
+  const f = managed();
+  const actors = await f.hub.openActors();
+  actors.set("computer", { name: "Computer" });
+  actors.set("made", { name: "Scout" });
+  const list = async () => (await f.agents.list({}, owner)).agents;
+  assert.deepEqual(await list(), []);
+  assert.deepEqual(f.allocations, []);
+  await f.create();
+  const saved = structuredClone(f.agentsKept);
+  const rows = await list();
+  assert.deepEqual(
+    rows.map(({ agent, status }) => [agent, status.state]),
+    [["made", "stopped"]],
+  );
+  assert.equal((await f.agents2.list({}, owner)).agents.length, 1);
+  actors.delete("made");
+  assert.deepEqual(await list(), []);
+  assert.deepEqual(f.agentsKept, saved);
+  assert.equal(f.allocations.length, 1);
+});
 
 test("an activation failure compensates the saved row without giving a first tree", async () => {
   const f = managed(() => {

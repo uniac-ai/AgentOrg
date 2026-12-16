@@ -145,6 +145,7 @@ export async function startPlacement(
     managerFor: (actor: string, credential: string) => sessions.managerFor(actor, credential),
     leaseExecutor: (actor: string) => sessions.leaseExecutor(actor),
     assigned: (agent: string) => sessions.assigned(agent),
+    assignment: (agent: string): AbortSignal | undefined => sessions.assignment(agent),
     ready: (executor: string) => executors.ready(executor),
   };
 }

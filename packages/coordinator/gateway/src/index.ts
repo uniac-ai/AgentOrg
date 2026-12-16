@@ -1,4 +1,5 @@
 export { type PersonSide, type Socket, serveSocket } from "./api.js";
+export { validateEnrollment } from "./devices.js";
 export {
   FRONTEND_CONTRACT,
   frontendOf,

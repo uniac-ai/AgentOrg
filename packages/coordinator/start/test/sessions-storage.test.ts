@@ -186,6 +186,29 @@ function setup(t: test.TestContext, late = false) {
   };
 }
 
+test("a work folder loses its exact assignment before drain and cannot follow a return", async (t) => {
+  const f = setup(t);
+  const a = f.add("one");
+  const sibling = f.add("two");
+  assert.equal(f.sessions.assignment(a.agent), undefined);
+  await f.place(a);
+  await f.place(sibling);
+  const first = f.sessions.assignment(a.agent);
+  const other = f.sessions.assignment(sibling.agent);
+  assert(first && other);
+  const stop = f.sessions.serial(a.agent, f.sessions.release);
+  await f.drain.entered;
+  assert(first.aborted);
+  assert.equal(f.sessions.assignment(a.agent), undefined);
+  assert.equal(f.sessions.assignment(sibling.agent), other);
+  assert(!other.aborted);
+  f.drain.resume();
+  await stop;
+  await f.place(a);
+  const next = f.sessions.assignment(a.agent);
+  assert(next && next !== first && !next.aborted);
+});
+
 test("only the exact storage removal ends an assignment and expires its handle", async (t) => {
   const f = setup(t);
   const a = f.add("one"),

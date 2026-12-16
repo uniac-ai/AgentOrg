@@ -29,6 +29,7 @@ import {
 import { type Export, type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
 import type { BaseOffer, Choice } from "./agent.js";
+import type { ComputerAccess } from "./computers.js";
 import { schemaOf, secretsSchemaOf, settle, slotFieldOf } from "./form.js";
 import {
   type Activity,
@@ -188,6 +189,7 @@ export interface AnswerParts<A extends Listed, U extends Listed> {
   log: Log;
   /** The hub end's calls it makes. */
   hubEnd: {
+    computers?: ComputerAccess;
     /** An Actor's name on the Hub. */
     nameOf(actor: string): Promise<string>;
     /** The connections a living agent has now, each as its slot and provider. */
@@ -564,7 +566,12 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
           surfaces?: z.infer<typeof LiveSurface>[];
         } = DOWN;
         try {
-          const answer = await capabilityEnd.statusOf(unit);
+          const [child] = unit.connections;
+          const answer = hubEnd.computers?.family(unit.provider)
+            ? child && hubEnd.computers.held(unit.provider, child.connection, agent, child.slot)
+              ? { state: "connected" as const, connections: [], detail: undefined }
+              : undefined
+            : await capabilityEnd.statusOf(unit);
           if (answer && "now" in answer && answer.now) await keep(agent, unit, answer.now);
           if (answer)
             status = {
@@ -754,13 +761,28 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
     check: (input) => check(input),
     create: (input, { caller }) => build.create(input, caller),
     async addUnit(input, { caller }) {
-      const added = await build.serial(input.agent, () => build.addUnit(input, caller));
+      const add = (provider: string) =>
+        build.serial(input.agent, () =>
+          build.addUnit({ ...input, unit: { ...input.unit, provider } }, caller),
+        );
+      const added = await (hubEnd.computers?.run(
+        input.unit.provider,
+        input.agent,
+        caller,
+        build.serial,
+        add,
+      ) ?? add(input.unit.provider));
       // An agents unit added reaches the agents it may talk to.
       if (input.unit.unit === AGENTS_UNIT)
         await build.reachAgents((_, holder) => holder === input.agent);
       return added;
     },
-    removeUnit: (input) => build.serial(input.agent, () => build.removeUnit(input)),
+    removeUnit: (input, { caller }) =>
+      build.serial(input.agent, () => {
+        const unit = recordOf(input.agent).units.find((item) => item.instance === input.instance);
+        if (unit && caller !== PERSON_CALLER) hubEnd.computers?.exclude(unit.provider);
+        return build.removeUnit(input);
+      }),
     activity: (input) => activity.read(input),
     async live({ agent, instance, surface, mode }) {
       const record = recordOf(agent);
@@ -1202,6 +1224,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
       return {
         connections: await Promise.all(
           Object.entries(records.connections).flatMap(([connection, origin]) => {
+            if (hubEnd.computers?.family(connection)) return [];
             const actor = actors.get(connection);
             return actor
               ? [
@@ -1218,6 +1241,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
       };
     },
     async get({ connection }) {
+      hubEnd.computers?.exclude(connection);
       const origin = originOf(connection);
       return {
         connection,
@@ -1227,6 +1251,7 @@ export function createAnswers<A extends Listed, U extends Listed>(parts: AnswerP
       };
     },
     async remove({ connection }, { caller }) {
+      hubEnd.computers?.exclude(connection);
       const origin = originOf(connection);
       if (agentOf(caller) && origin.madeBy !== caller)
         throw new Refused("unknown", `You have no connection ${connection}.`);

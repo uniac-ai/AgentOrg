@@ -7,6 +7,7 @@
 import type { hubActors, hubBindings, hubGrants } from "@agentorg/interfaces";
 import { type Log, NotConnected, OutcomeUnknown, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
+import { type ComputerAuthority, computerAccess } from "./computers.js";
 import {
   AGENTS_EXPORT,
   AGENTS_REACH,
@@ -46,6 +47,7 @@ export interface HubEndParts {
   self: string;
   /** Its colocated maker checks the current assignment before giving the person Work. */
   managedProvider?: string | undefined;
+  computers?: ComputerAuthority;
   /** Its three Hub slots' calls, as this Hub connection has them. */
   hub: { actors: Actors; grants: Grants; bindings: Bindings };
   records: TheRecords;
@@ -60,6 +62,7 @@ export interface HubEndParts {
  */
 export function createHubEnd(parts: HubEndParts) {
   const { self, hub, records, save, log } = parts;
+  const computers = parts.computers && computerAccess(parts.computers, records);
 
   /** `hub.actors@1`'s `get`. */
   const actorOf = (input: Parameters<Actors["get"]>[0]) => hub.actors.get(input);
@@ -81,6 +84,7 @@ export function createHubEnd(parts: HubEndParts) {
   const nameOf = async (actor: string) => (await hub.actors.get({ actorId: actor })).name;
 
   const exposeConnection = async (agent: string, connection: string, as?: string) => {
+    computers?.exclude(connection);
     const { slot } = await hub.grants.expose({
       provider: connection,
       export: TOOLS_EXPORT,
@@ -96,13 +100,17 @@ export function createHubEnd(parts: HubEndParts) {
       await hub.actors.close({ actorId: what });
     });
   /** Connect the person to an export of an Actor made for an agent; it gives the person's slot. */
-  const reachPerson = async (provider: string, exported: string) =>
-    (await hub.grants.expose({ provider, export: exported, to: PERSON_CALLER })).slot;
+  const reachPerson = async (provider: string, exported: string) => {
+    computers?.exclude(provider);
+    return (await hub.grants.expose({ provider, export: exported, to: PERSON_CALLER })).slot;
+  };
   /**
    * Take one of those slots off the person, if it is still bound to `provider`. One that has
    * gone, or whose name another Actor's export has since been given, is left alone.
    */
   const unreachPerson = async (slot: string, provider: string) => {
+    // Scoped children lose their bindings together when the exact child is closed.
+    if (computers?.family(provider)) return;
     const { bindings } = await hub.bindings.list({ actor: PERSON_CALLER });
     if (!bindings.some((one) => one.slot === slot && one.provider === provider)) return;
     await hub.grants.unexpose({ to: PERSON_CALLER, slot }).catch((error) => {
@@ -136,6 +144,7 @@ export function createHubEnd(parts: HubEndParts) {
       (binding) =>
         binding.consumer === agent &&
         binding.interface === TOOLS &&
+        !computers?.family(binding.provider) &&
         !madeWork(agent, binding) &&
         !(binding.provider === self && binding.export === SKILL_TOOLS_EXPORT),
     );
@@ -149,8 +158,13 @@ export function createHubEnd(parts: HubEndParts) {
     (binding.slot === chatSlot(binding.provider) &&
       binding.export === records.agents[binding.provider]?.chat);
 
-  const closeAll = async (connections: { connection: string }[]) => {
-    for (const { connection } of connections) await hub.actors.close({ actorId: connection });
+  const closeAll = async (connections: { connection: string }[], provider: string) => {
+    for (const { connection } of connections) {
+      if (computers && (computers.family(provider) || computers.family(connection))) {
+        if (provider !== connection && computers.family(connection) === provider)
+          parts.computers?.close(provider, connection);
+      } else await hub.actors.close({ actorId: connection });
+    }
   };
 
   /**
@@ -297,7 +311,7 @@ export function createHubEnd(parts: HubEndParts) {
         if (record.provider === parts.managedProvider && held.from === agent) continue;
         // One with no Actor has nothing to reach.
         const { actor: its, person } = held;
-        if (!its || !person) continue;
+        if (!its || !person || computers?.family(its)) continue;
         const unit = record.units.find((one) => one.instance === held.from);
         // One the agent holds of itself has its operations in the agent's own `tools`.
         const operations =
@@ -339,6 +353,7 @@ export function createHubEnd(parts: HubEndParts) {
   };
 
   return {
+    computers,
     actorOf,
     closeActor,
     expose,

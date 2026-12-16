@@ -74,6 +74,29 @@ test("the coordinator serves a page with management, placement and MCP, keeping 
   assert.equal(ids.size, 2);
 });
 
+test("embedded Local preserves dormant browser state and the same management identity", async (t) => {
+  const options = setup(t);
+  mkdirSync(options.home);
+  const file = join(options.home, "sessions.json");
+  const prior = JSON.stringify({ at: "http://127.0.0.1:31001", hashes: ["dormant"] });
+  writeFileSync(file, prior);
+  const managers = new Set<string>();
+  for (let boot = 0; boot < 2; boot++) {
+    const app = await startCoordinator({ ...options, embeddedOnly: true, port: undefined });
+    try {
+      const programs = await app.firstRun;
+      assert(programs);
+      managers.add(programs.management);
+      assert.throws(() => app.signInUrl());
+      assert.equal(typeof app.embeddedTicket(), "string");
+    } finally {
+      await app.close();
+    }
+    assert.equal(readFileSync(file, "utf8"), prior);
+  }
+  assert.equal(managers.size, 1);
+});
+
 test("a failed management start leaves no gateway or locked home", async (t) => {
   const options = setup(t);
   const folder = join(options.home, "programs");

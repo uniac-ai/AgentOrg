@@ -2,10 +2,21 @@ import { randomUUID } from "node:crypto";
 import type { Hub } from "@agentorg/hub";
 import { llmSession, PERSON, providerLogin } from "@agentorg/interfaces";
 import { describeInterface } from "@agentorg/sdk";
-import { type Device, Devices, denied, hash, isToken, type Role, token } from "./devices.js";
+import {
+  type ComputerRecord,
+  type Device,
+  Devices,
+  denied,
+  hash,
+  isToken,
+  type Role,
+  token,
+} from "./devices.js";
+import { type Computer, enrolledComputers } from "./enrolled-computer.js";
 import type { SignIn } from "./signin.js";
 
 export type { Role } from "./devices.js";
+export type { Computer } from "./enrolled-computer.js";
 export interface Placement {
   register(executor: string): Promise<void>;
   current(choice: { executor: string; revision: string }): boolean;
@@ -18,12 +29,14 @@ type Claim = {
   identity: string;
   chatgpt?: Actor;
   executor?: Actor;
+  computer?: Actor;
   session?: string;
   pending: string;
 };
-type Pair = { executor: string; chatgpt: string };
+type Pair = { executor: string; chatgpt: string; computer?: ComputerRecord };
 type Pending = {
   pair?: Pair & { id: string };
+  policy?: Computer;
   records: Device[];
   expires: number;
   timer: NodeJS.Timeout;
@@ -50,29 +63,46 @@ export class Enrollment {
   readonly #hub: Hub;
   readonly #signIn: SignIn;
   readonly #placement: () => Placement | undefined;
+  readonly #computer: () => Computer | undefined;
   readonly #revoked: (id: string) => void;
   readonly #devices: Devices;
   readonly #issued = new Map<string, { role: Role; expires: number }>();
   readonly #pending = new Map<string, Pending>();
   readonly #now: () => number;
+  readonly #roots: ReturnType<typeof enrolledComputers>;
+  readonly #stopRoots: () => void;
+
+  static local(hub: Hub) {
+    const active = (id: string) => hub.state.actor(id).state !== "closed";
+    return Devices.local(hub.state.home, (row) => {
+      if (row.role === "pending") return false;
+      if (row.role === "provider") return active(row.executor) && active(row.chatgpt);
+      if (row.role === "computer") return active(row.actorId);
+      return true;
+    });
+  }
 
   constructor(
     hub: Hub,
     signIn: SignIn,
-    origin: string,
+    origin: string | Devices,
     placement: () => Placement | undefined,
     revoked: (id: string) => void,
     now: () => number = Date.now,
+    computer: () => Computer | undefined = () => undefined,
   ) {
     this.#hub = hub;
     this.#signIn = signIn;
     this.#placement = placement;
+    this.#computer = computer;
     this.#revoked = revoked;
     this.#now = now;
-    this.#devices = new Devices(hub.state.home, origin);
+    this.#devices = typeof origin === "string" ? new Devices(hub.state.home, origin) : origin;
+    // Check identities before retiring any staged row. A family cannot double as an executor.
+    this.#roots = enrolledComputers(hub, this.#devices, computer, this.admit, now);
     for (const item of this.#devices.providers()) {
       for (const id of [item.executor, item.chatgpt])
-        if (hub.state.actor(id).package !== "external") throw denied();
+        if (hub.state.actor(id).package !== "external" || hub.state.actorRoot(id)) throw denied();
     }
     // Run before starting placement. A crash must not promote a partly registered executor.
     for (const record of this.#devices.providers()) {
@@ -80,6 +110,7 @@ export class Enrollment {
       this.#retire(record);
       this.#devices.remove(record.id);
     }
+    this.#stopRoots = this.#roots.watch();
   }
 
   // Revoke retires actors before removing the ledger entry. A failed write must not revive them.
@@ -88,7 +119,9 @@ export class Enrollment {
     this.#hub.state.actor(chatgpt).state !== "closed";
 
   /** Only this origin's pair can join. A lease also needs an assignment on a completed pair. */
-  readonly admit = (actor: string, leased: boolean) => {
+  readonly admit = (actor: string, leased: boolean): boolean => {
+    const root = this.#hub.state.actorRoot(actor);
+    if (root) return !leased && this.#roots.allows(root, actor);
     const executor = leased ? this.#placement()?.leaseExecutor(actor) : undefined;
     return this.#devices.providers().some((row) => {
       if (row.origin !== this.#devices.origin) return false;
@@ -102,7 +135,13 @@ export class Enrollment {
   };
 
   invite(role: unknown) {
-    if (role !== "desktop" && role !== "frontend" && role !== "provider") throw denied();
+    if (
+      role !== "desktop" &&
+      role !== "frontend" &&
+      role !== "provider" &&
+      (role !== "desktop-computer" || !this.#computer())
+    )
+      throw denied();
     const code = token();
     this.#issued.set(hash(code), { role, expires: this.#now() + ttl });
     if (this.#issued.size > maxPending)
@@ -111,14 +150,30 @@ export class Enrollment {
   }
 
   identify(input: unknown) {
-    const { nonce } = fields(input, "nonce");
+    const { nonce, actorId } = fields(input, "nonce", "actorId");
     if (!isToken(nonce)) throw denied();
+    if (actorId !== undefined) {
+      if (typeof actorId !== "string") throw denied();
+      this.#roots.challenge(actorId, nonce, this.#now() + ttl);
+    }
     return { signature: this.#devices.proof(nonce) };
+  }
+
+  /** Only an explicit attempt after this exact channel's hello can register a reserved root. */
+  activate(input: unknown) {
+    const { actorId, credential, nonce } = fields(input, "actorId", "credential", "nonce");
+    if (typeof actorId !== "string" || !isToken(credential) || !isToken(nonce)) throw denied();
+    return this.#roots.activate(actorId, credential, nonce);
   }
 
   /** Only the holder of a fresh, role-specific invitation can obtain these initial identities. */
   claim(input: unknown): Claim {
-    const { role, code, name = "Executor" } = fields(input, "code", "role", "name");
+    const {
+      role,
+      code,
+      name = "Executor",
+      computer,
+    } = fields(input, "code", "role", "name", "computer");
     if (
       !isToken(code) ||
       typeof name !== "string" ||
@@ -130,7 +185,17 @@ export class Enrollment {
     const invitation = hash(code);
     const invite = this.#issued.get(invitation);
     this.#issued.delete(invitation);
-    if (!invite || invite.role !== role || invite.expires <= this.#now()) throw denied();
+    if (computer !== undefined && (role !== "desktop" || computer !== true)) throw denied();
+    if (
+      !invite ||
+      (invite.role === "desktop-computer" ? !computer : invite.role !== role) ||
+      invite.expires <= this.#now() ||
+      role === "desktop-computer"
+    )
+      throw denied();
+    const entitled = invite.role === "desktop-computer";
+    const policy = entitled ? this.#computer() : undefined;
+    if (entitled && !policy) throw denied();
     const { origin, identity } = this.#devices;
     if (this.#pending.size >= maxPending) throw denied();
     const reply: Claim = { identity, pending: token() };
@@ -155,9 +220,23 @@ export class Enrollment {
       try {
         reply.executor = state.createActor(PERSON, { name });
         pair = { id: randomUUID(), executor: reply.executor.actorId, chatgpt };
-        // The only durable pre-activation entry allows a restart to close both actors.
-        this.#devices.add([{ ...pair, name, origin, role: "pending" }]);
-        records.push({ ...pair, name, origin, role: "provider", activation });
+        if (policy) {
+          const id = randomUUID();
+          reply.computer = this.#roots.issue(id, name, policy);
+          pair.computer = { id, actorId: reply.computer.actorId };
+          records.push({ ...pair.computer, name, origin, role: "computer", activation });
+        }
+        // A single pending entry lets a restart retire every actor before starting placement.
+        this.#devices.stage({ ...pair, name, origin, role: "pending" });
+        records.push({
+          id: pair.id,
+          executor: pair.executor,
+          chatgpt,
+          name,
+          origin,
+          role: "provider",
+          activation,
+        });
       } catch (error) {
         if (pair) this.#retire(pair);
         else state.closeActor(PERSON, chatgpt);
@@ -174,16 +253,20 @@ export class Enrollment {
       }
     }, ttl);
     timer.unref();
-    this.#pending.set(key, { pair, records, timer, expires: this.#now() + ttl });
+    this.#pending.set(key, { pair, records, policy, timer, expires: this.#now() + ttl });
     return reply;
   }
 
-  #retire({ executor, chatgpt }: Pair) {
+  #retire({ executor, chatgpt, computer }: Pair) {
     const { state } = this.#hub;
     try {
       if (state.actor(executor).state !== "closed") state.closeActor(PERSON, executor);
     } finally {
-      if (state.actor(chatgpt).state !== "closed") state.closeActor(PERSON, chatgpt);
+      try {
+        if (state.actor(chatgpt).state !== "closed") state.closeActor(PERSON, chatgpt);
+      } finally {
+        if (computer) this.#roots.retire(computer);
+      }
     }
   }
 
@@ -216,6 +299,8 @@ export class Enrollment {
     attempt.starting = true;
     const commit = () => {
       if (this.#pending.get(key) !== attempt || this.#now() >= attempt.expires) throw denied();
+      const root = attempt.pair?.computer;
+      if (root) this.#roots.dormant(root, attempt.policy);
       this.#devices.add(attempt.records, attempt.pair?.id);
       clearTimeout(attempt.timer);
       this.#pending.delete(key);
@@ -299,14 +384,24 @@ export class Enrollment {
   }
 
   open(input: unknown) {
-    const { session } = fields(input, "session");
+    const { session, embedded } = fields(input, "session", "embedded");
     const device = isToken(session) && this.#devices.owner(session);
-    if (!device) throw denied();
-    return { code: this.#signIn.code(device.id) };
+    if (!device || (embedded !== undefined && embedded !== true)) throw denied();
+    const code = embedded
+      ? this.#signIn.embeddedCode(this.#devices.origin, device.id)
+      : this.#signIn.code(device.id);
+    return { code };
+  }
+
+  retire(input: unknown) {
+    const { code } = fields(input, "code");
+    if (!isToken(code)) throw denied();
+    this.#signIn.retireEmbedded(code);
+    return {};
   }
 
   list() {
-    return { devices: this.#devices.list() };
+    return { devices: this.#devices.list(), ...(this.#computer() ? { computer: true } : {}) };
   }
 
   revoke(input: unknown) {
@@ -314,12 +409,17 @@ export class Enrollment {
     const record = typeof id === "string" && this.#devices.get(id);
     if (!record || record.role === "pending") throw denied();
     if (record.role === "provider") this.#retire(record);
+    if (record.role === "computer") this.#roots.retire(record);
     this.#devices.remove(record.id);
-    if (record.role === "owner") this.#revoked(record.id);
+    if (record.role === "owner") {
+      this.#signIn.retireView(record.id);
+      this.#revoked(record.id);
+    }
     return {};
   }
 
   close() {
+    this.#stopRoots();
     this.#issued.clear();
     for (const id of this.#pending.keys()) {
       try {

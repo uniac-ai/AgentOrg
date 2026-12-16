@@ -22,12 +22,13 @@ import { connect } from "@agentorg/sdk/client";
 import { WebSocketServer } from "ws";
 import { MAX_MESSAGE, type PersonSide, serveSocket } from "./api.js";
 import { catalog, isPlan } from "./catalog.js";
+import { dashboard } from "./dashboard.js";
 import { denied } from "./devices.js";
-import { Enrollment, type Placement, type Role } from "./enrollment.js";
+import { type Computer, Enrollment, type Placement, type Role } from "./enrollment.js";
 import { LIVE_MAX, pipeLive, type Ticket } from "./live.js";
 import { Notes } from "./notes.js";
 import { oauthRoute } from "./oauth.js";
-import { deviceCall, ownerSockets, pair } from "./pairing.js";
+import { deviceCall, deviceCommands, ownerSockets, pair } from "./pairing.js";
 import { SignIn } from "./signin.js";
 
 /**
@@ -47,6 +48,16 @@ const SLOTS = {
   skills,
 };
 const STATIC = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "static");
+const DESKTOP_PAGES = new Set([
+  "/",
+  "/index.html",
+  "/app.js",
+  "/app.css",
+  "/icon-16.png",
+  "/icon-32.png",
+  "/signin",
+  "/signin.js",
+]);
 /**
  * The contract between this core and the frontend it serves, as packages/app's README writes it. A
  * frontend says the one it speaks in its `frontend.json`; one with none speaks the first.
@@ -113,6 +124,8 @@ export interface GatewayOptions<P extends Started> {
   port?: number;
   /** The port a fresh home starts on, `DEFAULT_PORT` by default; 0 for any free one. For tests. */
   defaultPort?: number;
+  /** Private desktop composition. Ignore the browser home and admit the local view by pipe. */
+  embeddedOnly?: boolean;
   /** A trusted HTTPS reverse proxy preserves Host and Origin. The listener remains local. */
   publicOrigin?: string;
   /** Explicit distribution launches accept one-use pairing, without the legacy OAuth route. */
@@ -135,6 +148,7 @@ export interface GatewayOptions<P extends Started> {
       catalogChanged?: () => void;
       providePlacement?: (placement: Placement) => void;
       provideManagement?: (actor: string) => void;
+      provideComputer?: (policy: Computer) => void;
     },
   ) => Promise<P>;
 }
@@ -151,6 +165,8 @@ export interface Gateway<P> {
   readonly firstRun: Promise<P | undefined>;
   /** A fresh one-time sign-in address, `<url>/signin#<code>`. */
   signInUrl(): string;
+  /** Single use, on this child's local origin, handed to the native window over its pipe. */
+  embeddedTicket(): string;
   /** The local owner's private pipe can bootstrap a frontend-free coordinator. */
   invite(role: Role): { origin: string; code: string };
   /** Serve `path` with `route`, for another part of the app. */
@@ -199,10 +215,12 @@ export async function startGateway<P extends Started>(
 ): Promise<Gateway<P>> {
   const { hub, hubUrl, closeListener, startPrograms } = options;
   const { publicOrigin } = options;
+  const desktop = options.embeddedOnly === true;
   const external = publicOrigin === undefined ? undefined : URL.parse(publicOrigin);
   const before = hub.state.declaration(PERSON, "slot", "creation");
   const expected = describeInterface(creation);
   if (
+    (desktop && (!options.frontend || publicOrigin !== undefined)) ||
     (publicOrigin !== undefined &&
       (!external ||
         external.origin !== publicOrigin ||
@@ -227,38 +245,76 @@ export async function startGateway<P extends Started>(
   const sessions = join(home, "sessions.json");
   let enrollment: Enrollment | undefined;
   let placement: Placement | undefined;
+  let computer: Computer | undefined;
   let management: string | undefined;
   const signIn = new SignIn({
     active: (id) => enrollment?.active(id) === true,
-    kept: {
-      read() {
-        try {
-          return (JSON.parse(readFileSync(sessions, "utf8")) as { hashes?: unknown }).hashes;
-        } catch {
-          // None kept, or none that reads back.
-          return undefined;
-        }
-      },
-      write(hashes) {
-        try {
-          writePrivate(sessions, `${JSON.stringify({ at: origin, hashes })}\n`);
-        } catch {
-          // A home that can't be written still signs the tab in: only the next start forgets it.
-        }
-      },
-    },
+    kept: desktop
+      ? undefined
+      : {
+          read() {
+            try {
+              return (JSON.parse(readFileSync(sessions, "utf8")) as { hashes?: unknown }).hashes;
+            } catch {
+              // None kept, or none that reads back.
+              return undefined;
+            }
+          },
+          write(hashes) {
+            try {
+              writePrivate(sessions, `${JSON.stringify({ at: origin, hashes })}\n`);
+            } catch {
+              // A home that can't be written still signs the tab in: only the next start forgets it.
+            }
+          },
+        },
   });
   const credential = readFileSync(join(home, "person-credential"), "utf8").trim();
   const owners = ownerSockets(signIn);
   /** The app's own notes: what the shell remembers. */
   const notes = new Notes(join(home, "app-notes.json"));
+  let origin = "";
+  const server = createServer((request, response) => {
+    if (!origin) return void response.writeHead(503).end();
+    void handle(request, response).catch(() => {
+      if (!response.headersSent) response.writeHead(500);
+      response.end();
+    });
+  });
+  const listenOn = (port: number) =>
+    new Promise<void>((done, failed) => {
+      server.once("error", failed);
+      server.listen(port, "127.0.0.1", () => done());
+    });
+  let local: ReturnType<typeof Enrollment.local> | undefined;
+  if (desktop) {
+    // Reserve the exact enrolled port before a person hello can change any grants.
+    // An unavailable address is a startup failure even when the shell could use another.
+    try {
+      if (options.enrollment) local = Enrollment.local(hub);
+      if (
+        options.port === DEFAULT_PORT ||
+        (local?.port && options.port && local.port !== options.port)
+      )
+        throw denied();
+      await listenOn(local?.port ?? options.port ?? 0);
+    } catch {
+      await closeListener();
+      hub.close();
+      throw new Error("The desktop coordinator could not use its local enrollment address.");
+    }
+  }
   const person = await connect({
     hubUrl,
     actorId: PERSON,
     credential,
     slots: SLOTS,
-  }).catch((error) => {
-    void closeListener();
+  }).catch(async (error) => {
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    }
+    await closeListener();
     hub.close();
     throw error;
   });
@@ -325,7 +381,12 @@ export async function startGateway<P extends Started>(
         availability.changed();
       },
       provideManagement: (actor) => {
+        if (actor !== management) computer = undefined;
         management = actor;
+        availability.changed();
+      },
+      provideComputer: (policy) => {
+        computer = policy;
         availability.changed();
       },
     }).catch((error: unknown) => {
@@ -334,43 +395,48 @@ export async function startGateway<P extends Started>(
     });
 
   /** The app's own pages: scripts and styles from here only, framed by nothing. */
-  const appCsp = [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
-    "connect-src 'self'",
-    "frame-src 'none'",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'self'",
-    "frame-ancestors 'none'",
-  ].join("; ");
+  const appCsp = (target: string) =>
+    [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data:",
+      `connect-src 'self' ${target.replace(/^http/, "ws")}`,
+      "frame-src 'none'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+    ].join("; ");
   // Where ChatGPT sends the browser back after sign-in.
   const routes = new Map<string, Route>();
-  if (!options.enrollment) routes.set("/oauth/chatgpt", oauthRoute(personSide));
-  let origin = "";
+  if (!options.enrollment && !desktop) routes.set("/oauth/chatgpt", oauthRoute(personSide));
   const targetOf = (request: IncomingMessage) => {
     const host = request.headers.host;
     if (host && origin && host === origin.slice("http://".length)) return origin;
     return host && external && host === external.host ? publicOrigin : undefined;
   };
 
-  const server = createServer((request, response) => {
-    void handle(request, response).catch(() => {
-      if (!response.headersSent) response.writeHead(500);
-      response.end();
-    });
-  });
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
     // Loopback only answers its own name: a page that rebinds DNS to 127.0.0.1 gets nothing.
     const target = targetOf(request);
     if (!target) return void response.writeHead(421).end();
     const url = URL.parse(request.url ?? "/", target);
     if (!url || url.origin !== target) return void response.writeHead(400).end();
+    if (desktop && request.headers.authorization !== undefined)
+      return void response.writeHead(403).end();
     if (url.pathname.startsWith("/provider/") && enrollment && target === (publicOrigin ?? origin))
       return pair(enrollment, request, response, readBody);
-    const route = routes.get(url.pathname);
+    if (desktop) {
+      if (
+        (request.headers.origin !== undefined && request.headers.origin !== origin) ||
+        (request.method === "POST"
+          ? request.url !== "/api/session" || request.headers["content-type"] !== "application/json"
+          : !DESKTOP_PAGES.has(request.url ?? ""))
+      )
+        return void response.writeHead(403).end();
+    }
+    const route = !desktop && routes.get(url.pathname);
     if (route) return route(request, response, url);
     if (url.pathname === "/api/session" && request.method === "POST") {
       // Same-origin only: a cross-site form can't trade a code it saw.
@@ -382,13 +448,13 @@ export async function startGateway<P extends Started>(
       } catch {
         return void response.writeHead(400).end();
       }
-      const session = signIn.redeem(code);
+      const session = signIn.redeem(code, target);
       if (!session) return void response.writeHead(403).end();
       // In the body, for the shell's own storage: a cookie would reach every port on 127.0.0.1.
       response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       return void response.end(JSON.stringify({ session }));
     }
-    if (url.pathname === "/api/code" && request.method === "POST") {
+    if (!desktop && url.pathname === "/api/code" && request.method === "POST") {
       // The CLI's way to sign a browser in again: a fresh code, for its token only.
       if (target !== origin || !signIn.isCli(request.headers.authorization))
         return void response.writeHead(401).end();
@@ -414,15 +480,35 @@ export async function startGateway<P extends Started>(
     }
     response.writeHead(200, {
       "Content-Type": contentType(file),
-      "Content-Security-Policy": appCsp,
+      "Content-Security-Policy": appCsp(target),
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
-      "Cache-Control": "no-cache",
+      "Cache-Control": desktop ? "no-store" : "no-cache",
     });
     response.end(request.method === "HEAD" ? undefined : body);
   };
   const sockets = new WebSocketServer({ noServer: true, maxPayload: READ_MAX });
+  // A channel or route replacement cannot inherit the preceding manager's authority.
+  const unwatchManager = hub.onDisconnected((id) => {
+    if (id === management) computer = undefined;
+  });
+  const unwatchRoute = hub.state.onBindingsRemoved((removed) => {
+    if (removed.some((b) => b.consumer === PERSON && b.slot === "agents")) computer = undefined;
+  });
+  // Only a verified, current person route may advertise or initialize a desktop role.
+  const currentComputer = () => {
+    if (!computer?.setup || !management || !hub.connected(management)) return;
+    const binding = hub.state.binding(PERSON, "agents");
+    if (
+      binding?.provider === management &&
+      binding.export === "agents" &&
+      !binding.exposed &&
+      !binding.mismatched
+    )
+      return computer;
+  };
+  const page = dashboard(hub.state, personSide, currentComputer);
   const lives = new WebSocketServer({ noServer: true, maxPayload: LIVE_MAX });
   const providers = new WebSocketServer({ noServer: true, maxPayload: READ_MAX });
   server.on("upgrade", (request, socket, head) => {
@@ -434,18 +520,27 @@ export async function startGateway<P extends Started>(
       admit &&
       target === (publicOrigin ?? origin) &&
       request.url === "/provider/hub" &&
+      (!desktop || request.headers.authorization === undefined) &&
       request.headers.origin === undefined
     )
       return providers.handleUpgrade(request, socket, head, (ws) =>
         acceptWebSocket(hub, ws, admit),
       );
     const url = target && URL.parse(request.url ?? "/", target);
-    const cli = target === origin && signIn.isCli(request.headers.authorization);
+    const cli =
+      target === origin &&
+      (!desktop || (request.url === "/api" && request.headers.origin === undefined)) &&
+      signIn.isCli(request.headers.authorization);
     const allowed =
       url &&
       url.origin === target &&
       (url.pathname === "/api" || url.pathname === "/live") &&
-      (cli || request.headers.origin === target);
+      (cli ||
+        (request.headers.origin === target &&
+          (!desktop ||
+            (request.headers.authorization === undefined &&
+              request.url === url.pathname + url.search &&
+              (url.pathname === "/live" || !url.search)))));
     if (!allowed) {
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       return;
@@ -455,7 +550,7 @@ export async function startGateway<P extends Started>(
       return lives.handleUpgrade(request, socket, head, (ws) =>
         pipeLive(ws, {
           cli,
-          isSession: (session) => owners.admit(ws, session),
+          isSession: (session) => owners.admit(ws, session, url.origin),
           ticket: async () =>
             (await personSide.call("agents", "live", {
               agent: query.get("agent"),
@@ -469,17 +564,23 @@ export async function startGateway<P extends Started>(
     sockets.handleUpgrade(request, socket, head, (ws) => {
       let served: ReturnType<typeof serveSocket> | undefined;
       const serve = () => {
+        const socket = {
+          send: (text: string) => ws.send(text),
+          close: (code?: number, reason?: string) => ws.close(code, reason),
+        };
+        if (desktop && cli) {
+          served = serveSocket(socket, { person: deviceCommands(enrollment) });
+          return;
+        }
         const plan = availability.forOwner();
-        served = serveSocket(
-          { send: (text) => ws.send(text), close: (code, reason) => ws.close(code, reason) },
-          {
-            person: {
-              ...personSide,
-              call: (slot, method, input) =>
-                slot === "$plan" ? plan(method, input) : personSide.call(slot, method, input),
-            },
+        const side = cli ? personSide : page;
+        served = serveSocket(socket, {
+          person: {
+            ...side,
+            call: (slot, method, input) =>
+              slot === "$plan" ? plan(method, input) : side.call(slot, method, input),
           },
-        );
+        });
       };
       // The CLI is in by its token; a tab says its session first, or is closed.
       if (cli) serve();
@@ -498,7 +599,7 @@ export async function startGateway<P extends Started>(
         } catch {
           // Not a hello.
         }
-        if (hello?.op !== "hello" || !owners.admit(ws, hello.session))
+        if (hello?.op !== "hello" || !owners.admit(ws, hello.session, url.origin))
           return ws.close(SIGN_IN_AGAIN, "Sign in again");
         serve();
         ws.send(JSON.stringify({ op: "hello" }));
@@ -513,30 +614,27 @@ export async function startGateway<P extends Started>(
     });
   });
 
-  const listenOn = (port: number) =>
-    new Promise<void>((done, failed) => {
-      server.once("error", failed);
-      server.listen(port, "127.0.0.1", () => done());
-    });
   // With no port asked for, the one the kept sessions were given at, so a tab left open is still
   // signed in; else the default; and if that can't be had either, any free one.
-  const kept = keptPort(sessions);
-  const fresh = options.defaultPort ?? DEFAULT_PORT;
-  await (options.port === undefined
-    ? (kept === undefined || kept === fresh
-        ? listenOn(fresh)
-        : listenOn(kept).catch(() => listenOn(fresh))
-      ).catch(() => listenOn(0))
-    : listenOn(options.port)
-  ).catch(async (error) => {
-    person.close();
-    await closeListener();
-    hub.close();
-    throw error;
-  });
+  if (!desktop) {
+    const kept = keptPort(sessions);
+    const fresh = options.defaultPort ?? DEFAULT_PORT;
+    await (options.port === undefined
+      ? (kept === undefined || kept === fresh
+          ? listenOn(fresh)
+          : listenOn(kept).catch(() => listenOn(fresh))
+        ).catch(() => listenOn(0))
+      : listenOn(options.port)
+    ).catch(async (error) => {
+      person.close();
+      await closeListener();
+      hub.close();
+      throw error;
+    });
+  }
   const { port } = server.address() as AddressInfo;
   // At another address the kept sessions are dropped, before anything is answered.
-  if (keptPort(sessions) !== port) rmSync(sessions, { force: true });
+  if (!desktop && keptPort(sessions) !== port) rmSync(sessions, { force: true });
   origin = `http://127.0.0.1:${port}`;
   writePrivate(join(home, "cli-token"), `${signIn.cliToken}\n`);
   writePrivate(
@@ -559,6 +657,7 @@ export async function startGateway<P extends Started>(
   });
   const close = () => {
     closing ??= (async () => {
+      signIn.retireView("");
       // A first run still going finishes first, so it isn't cut off half way.
       const programs = await ran;
       const ours = (file: string, text: string) => {
@@ -587,6 +686,8 @@ export async function startGateway<P extends Started>(
       server.closeAllConnections();
       await serverClosed;
       enrollment?.close();
+      unwatchManager();
+      unwatchRoute();
       availability.close();
       await programs?.close();
       person.close();
@@ -602,9 +703,11 @@ export async function startGateway<P extends Started>(
       enrollment = new Enrollment(
         hub,
         signIn,
-        publicOrigin ?? origin,
+        local?.open(origin) ?? publicOrigin ?? origin,
         () => placement,
         owners.revoke,
+        Date.now,
+        currentComputer,
       );
     } catch {
       await close();
@@ -618,7 +721,14 @@ export async function startGateway<P extends Started>(
     hubUrl,
     hub,
     firstRun: ran,
-    signInUrl: () => `${origin}/signin#${signIn.code()}`,
+    signInUrl: () => {
+      if (desktop) throw denied();
+      return `${origin}/signin#${signIn.code()}`;
+    },
+    embeddedTicket: () => {
+      if (closing || !desktop) throw denied();
+      return signIn.embeddedCode(origin);
+    },
     invite: (role) => {
       if (!enrollment) throw denied();
       return enrollment.invite(role);
