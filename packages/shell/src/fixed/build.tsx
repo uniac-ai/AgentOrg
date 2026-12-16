@@ -182,30 +182,43 @@ const CREATE = {
 export function BuildDialog() {
   const { open, hide, draft, choosing } = useBuilding();
   const template = (draft?.mode ?? choosing?.mode) === "template";
-  // Whether what an agent can do is open: closed each time the window opens. `moving` is the
-  // moment after it opens or closes, in which the window's width takes time; a page that is
-  // resized changes the window's width at once.
-  const [detail, setDetail] = useState(false);
-  const [moving, setMoving] = useState(false);
-  const settle = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // The detail stays drawn during the width transition, including while it closes.
+  const dialog = useRef<HTMLDivElement>(null);
+  const [panel, setPanel] = useState({ detail: false, moving: false });
+  const { detail, moving } = panel;
   const [wasOpen, setWasOpen] = useState(open);
   if (wasOpen !== open) {
     setWasOpen(open);
-    if (open) {
-      setDetail(false);
-      setMoving(false);
-    }
+    if (open) setPanel({ detail: false, moving: false });
   }
-  useEffect(() => () => clearTimeout(settle.current), []);
-  const toggle = (next: boolean) => {
-    setMoving(true);
-    clearTimeout(settle.current);
-    settle.current = setTimeout(() => setMoving(false), 400);
-    setDetail(next);
-  };
+  useLayoutEffect(() => {
+    if (!open || template || !panel.moving) return;
+    // Only this toggle can settle its own motion. A reversal replaces the transition.
+    const settle = () =>
+      setPanel((current) => (current === panel ? { ...panel, moving: false } : current));
+    const width = dialog.current
+      ?.getAnimations()
+      .find((one) => one instanceof CSSTransition && one.transitionProperty === "width");
+    // There is no width transition when stacked, hidden or using reduced motion.
+    if (!width) return settle();
+    const before = window.innerWidth;
+    const resize = () => {
+      if (window.innerWidth !== before) settle();
+    };
+    width.addEventListener("finish", settle);
+    width.addEventListener("cancel", settle);
+    window.addEventListener("resize", resize);
+    return () => {
+      width.removeEventListener("finish", settle);
+      width.removeEventListener("cancel", settle);
+      window.removeEventListener("resize", resize);
+    };
+  }, [open, template, panel]);
+  const toggle = (next: boolean) => setPanel({ detail: next, moving: true });
   return (
     <Dialog open={open} onOpenChange={(next) => !next && hide()}>
       <DialogContent
+        ref={dialog}
         asWindow
         // Its close is in its head, in line with the title.
         showCloseButton={false}
