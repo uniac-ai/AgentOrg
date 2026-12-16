@@ -247,6 +247,7 @@ export class HubState {
   readonly #removedListeners = new Set<(bindings: readonly BindingRecord[]) => void>();
   /** Events waiting for the transaction they belong to; sent after it commits. */
   #outbox?: (() => void)[];
+  #staging?: string;
 
   private constructor(home: string, events: StateEvents) {
     this.home = home;
@@ -536,7 +537,80 @@ export class HubState {
           .prepare("INSERT INTO pending_exposures (provider) VALUES (?)")
           .run(identity.actorId);
       }
-      stage(identity);
+      this.#staging = identity.actorId;
+      try {
+        stage(identity);
+      } finally {
+        this.#staging = undefined;
+      }
+      return identity;
+    });
+  }
+
+  /** Reserve only the actor being issued. Closing a family never frees its reservation. */
+  reserveActorRoot(caller: string, root: string, key?: string): void {
+    this.#require(caller, "actors");
+    if (
+      this.#staging !== root ||
+      this.actor(root).state !== "created" ||
+      this.bindings(root).length ||
+      key === ""
+    )
+      throw new Refused("forbidden", "Only a fresh unbound actor can become a root.");
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS actor_families (
+      actor TEXT PRIMARY KEY NOT NULL REFERENCES actors(id),
+      root TEXT NOT NULL REFERENCES actors(id),
+      reservation TEXT UNIQUE CHECK (reservation IS NULL OR actor = root)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS actor_families_by_root ON actor_families(root);`);
+    this.#db
+      .prepare("INSERT INTO actor_families (actor, root, reservation) VALUES (?, ?, ?)")
+      .run(root, root, key ?? null);
+  }
+
+  #hasFamilies() {
+    return this.#db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'actor_families'")
+      .get();
+  }
+
+  reservedActor(key: string): string | undefined {
+    if (!this.#hasFamilies()) return;
+    return this.#db.prepare("SELECT root FROM actor_families WHERE reservation = ?").get(key)
+      ?.root as string | undefined;
+  }
+
+  /** Historical membership includes closed actors. It grants no access. */
+  actorRoot(actor: string): string | undefined {
+    if (!this.#hasFamilies()) return;
+    return this.#db.prepare("SELECT root FROM actor_families WHERE actor = ?").get(actor)?.root as
+      | string
+      | undefined;
+  }
+
+  isChildActor(parent: string, actor: string): boolean {
+    return (
+      parent !== actor &&
+      this.actorRoot(actor) === parent &&
+      this.actor(parent).state !== "closed" &&
+      this.actor(actor).state !== "closed"
+    );
+  }
+
+  /** Creation and attribution commit together. Children start unbound and cannot nest. */
+  createChildActor(caller: string, parent: string, input: { name: string }) {
+    this.#require(caller, "actors");
+    if (
+      "bindings" in input ||
+      this.actorRoot(parent) !== parent ||
+      this.actor(parent).state === "closed"
+    )
+      throw new Refused("forbidden", "An unbound child requires a live root.");
+    return this.#outerTransaction(() => {
+      const identity = this.createActor(caller, { name: input.name });
+      this.#db
+        .prepare("INSERT INTO actor_families (actor, root) VALUES (?, ?)")
+        .run(identity.actorId, parent);
       return identity;
     });
   }
@@ -560,20 +634,44 @@ export class HubState {
   /** Close an Actor for good: its bindings both ways and its declarations go. */
   closeActor(caller: string, actorId: string): void {
     this.#require(caller, "actors");
-    const actor = this.actor(actorId);
     if (actorId === HUB || actorId === PERSON)
       throw new Refused("forbidden", `${this.named(actorId)} is built in and can't be closed.`);
-    if (actor.state === "closed") return;
+    if (this.actorRoot(actorId) === actorId) this.closeActorFamily(caller, actorId);
+    else this.#transaction(() => this.#closeActor(caller, actorId));
+  }
+
+  closeActorFamily(caller: string, parent: string): void {
+    this.#closeFamily(caller, parent, true);
+  }
+
+  closeActorChildren(caller: string, parent: string): void {
+    this.#closeFamily(caller, parent, false);
+  }
+
+  #closeFamily(caller: string, parent: string, includeRoot: boolean): void {
+    this.#require(caller, "actors");
+    if (this.actorRoot(parent) !== parent)
+      throw new Refused("forbidden", "Only a reserved root can retire a family.");
     this.#transaction(() => {
-      this.#db.prepare("UPDATE actors SET state = 'closed' WHERE id = ?").run(actorId);
-      this.#removeBindings("consumer = ? OR provider = ?", actorId, actorId);
-      this.#db.prepare("DELETE FROM declarations WHERE actor = ?").run(actorId);
-      this.#audit(caller, "actor.close", { actorId });
-      this.#emit(() => this.#events.exportsChanged?.(actorId));
-      this.#emit(() => this.#events.actorChanged?.(actorId));
-      this.#emit(() => this.#events.closed?.(actorId));
-      for (const listener of this.#closedListeners) this.#emit(() => listener(actorId));
+      const members = this.#db
+        .prepare("SELECT actor FROM actor_families WHERE root = ?")
+        .all(parent);
+      for (const row of members) {
+        if (includeRoot || row.actor !== parent) this.#closeActor(caller, String(row.actor));
+      }
     });
+  }
+
+  #closeActor(caller: string, actorId: string) {
+    if (this.actor(actorId).state === "closed") return;
+    this.#db.prepare("UPDATE actors SET state = 'closed' WHERE id = ?").run(actorId);
+    this.#removeBindings("consumer = ? OR provider = ?", actorId, actorId);
+    this.#db.prepare("DELETE FROM declarations WHERE actor = ?").run(actorId);
+    this.#audit(caller, "actor.close", { actorId });
+    this.#emit(() => this.#events.exportsChanged?.(actorId));
+    this.#emit(() => this.#events.actorChanged?.(actorId));
+    this.#emit(() => this.#events.closed?.(actorId));
+    for (const listener of this.#closedListeners) this.#emit(() => listener(actorId));
   }
 
   /**
@@ -867,6 +965,8 @@ export class HubState {
   }
 
   #insertBinding(wiring: Wiring, madeBy: string) {
+    if (wiring.provider === HUB && this.actorRoot(wiring.consumer))
+      throw new Refused("forbidden", "Scoped actors cannot hold Hub management bindings.");
     const iface = this.#ends(wiring);
     if (this.binding(wiring.consumer, wiring.slot))
       throw new Refused(
@@ -1024,23 +1124,42 @@ export class HubState {
     return this.#outerTransaction(() => {
       const { provider, peer } = input;
       if (!provider || !peer || provider === peer || !input.exports.length) return false;
-      const table = this.#db
-        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pending_exposures'")
-        .get();
-      if (!table) return false;
-      const pending = this.#db
-        .prepare(
-          `SELECT provider FROM pending_exposures JOIN actors ON id = provider
-           WHERE provider IN (?, ?) AND state != 'closed'`,
-        )
-        .all(provider, peer);
-      if (pending.length !== 2) return false;
-      this.#db
-        .prepare("DELETE FROM pending_exposures WHERE provider IN (?, ?)")
-        .run(provider, peer);
+      if (this.actorRoot(provider) || this.actorRoot(peer) || !this.#consumeInitial(provider, peer))
+        return false;
       apply(this.#exposureSlots(caller, input));
       return true;
     });
+  }
+
+  /** A reserved root can initialize its own grants once, in the same transaction. */
+  initializeActorExposures(
+    caller: string,
+    input: Exposures,
+    apply: (slots: readonly string[]) => undefined,
+  ): boolean {
+    return this.#outerTransaction(() => {
+      const { provider } = input;
+      if (!provider || !input.exports.length || this.actorRoot(provider) !== provider) return false;
+      if (!this.#consumeInitial(provider)) return false;
+      apply(this.#exposureSlots(caller, input));
+      return true;
+    });
+  }
+
+  #consumeInitial(provider: string, peer = provider): boolean {
+    const table = this.#db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pending_exposures'")
+      .get();
+    if (!table) return false;
+    const pending = this.#db
+      .prepare(
+        `SELECT provider FROM pending_exposures JOIN actors ON id = provider
+         WHERE provider IN (?, ?) AND state != 'closed'`,
+      )
+      .all(provider, peer);
+    if (pending.length !== (provider === peer ? 1 : 2)) return false;
+    this.#db.prepare("DELETE FROM pending_exposures WHERE provider IN (?, ?)").run(provider, peer);
+    return true;
   }
 
   /** A name free on `to`: `base`, else `base_2`, `base_3`…, each within the longest name. */

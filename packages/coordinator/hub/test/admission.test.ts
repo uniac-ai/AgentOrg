@@ -26,6 +26,7 @@ function fixture(t: test.TestContext) {
     name: string,
     proof: string,
     admit?: (actor: string, leased: boolean) => boolean,
+    target = actorId,
   ) {
     const [local, remote] = memoryPair();
     channels.push(hub.accept(remote, admit));
@@ -33,7 +34,7 @@ function fixture(t: test.TestContext) {
     const stream = client.open();
     const writer = stream.writable.getWriter();
     const declares = { exports: { [name]: marker } };
-    await writer.write(encodeFrame({ op: "hello", actorId, credential: proof, declares }));
+    await writer.write(encodeFrame({ op: "hello", actorId: target, credential: proof, declares }));
     await writer.close();
     const body = parseBody(await new FrameReader(stream.readable).next());
     assert.ok("error" in body || "result" in body);
@@ -41,6 +42,89 @@ function fixture(t: test.TestContext) {
   }
   return { hub, actorId, credential, hello };
 }
+
+test("a completed permanent admission identifies one channel on one listener", async (t) => {
+  const { hub, actorId, credential, hello } = fixture(t);
+  const policy = () => true;
+  const first = await hello("first", credential, policy);
+  await first.client.ping();
+  const generation = hub.admitted(actorId, policy);
+  assert.ok(generation);
+  assert.equal(
+    hub.admitted(actorId, () => true),
+    undefined,
+  );
+  const second = await hello("second", credential, policy);
+  await second.client.ping();
+  const next = hub.admitted(actorId, policy);
+  assert.ok(next && next !== generation);
+  const raw = await hello("raw", credential);
+  await raw.client.ping();
+  assert.equal(hub.admitted(actorId, policy), undefined);
+});
+
+for (const local of [false, true]) {
+  test(`scoped ${local ? "local" : "enrolled"} hello requires its exact root and live child guard`, async (t) => {
+    const { hub, hello } = fixture(t);
+    const { state } = hub;
+    const root = state.createStagedActor(PERSON, { name: "Root", initialize: false }, (fresh) => {
+      state.reserveActorRoot(PERSON, fresh.actorId);
+    });
+    const child = state.createChildActor(PERSON, root.actorId, { name: "Child" });
+    const join = (who: typeof root, admit?: () => boolean) =>
+      hello("slot", who.credential, admit, who.actorId);
+    const policy = local ? undefined : () => true;
+    assert.equal((await join(root)).outcome, "forbidden");
+    const end = local ? hub.allowLocalFamily(root.actorId) : undefined;
+    const parent = await join(root, policy);
+    assert.equal(parent.outcome, "accepted");
+    await parent.client.ping();
+    assert.equal((await join(root, policy)).outcome, "forbidden");
+    assert.equal((await join(child, policy)).outcome, "forbidden");
+    let authorized = false;
+    const release = hub.guardChildren(root.actorId, (id) => authorized && id === child.actorId);
+    assert.equal((await join(child, policy)).outcome, "forbidden");
+    authorized = true;
+    assert.equal((await join(child, () => true)).outcome, "forbidden");
+    if (!local) assert.equal((await join(child)).outcome, "forbidden");
+    assert.equal((await join(child, policy)).outcome, "accepted");
+    release();
+    end?.();
+    assert.equal((await join(root)).outcome, "forbidden");
+  });
+}
+
+test("a child loses dispatch when the exact caller is no longer authorized after input validation", async (t) => {
+  const { hub, actorId, credential, hello } = fixture(t);
+  const { state } = hub;
+  const root = state.createStagedActor(PERSON, { name: "Root", initialize: false }, (fresh) => {
+    state.reserveActorRoot(PERSON, fresh.actorId);
+  });
+  const child = state.createChildActor(PERSON, root.actorId, { name: "Child" });
+  const policy = () => true;
+  const parent = await hello("slot", root.credential, policy, root.actorId);
+  await parent.client.ping();
+  const seen: string[] = [];
+  hub.guardChildren(root.actorId, (id, caller, slot) => {
+    if (id !== child.actorId) return false;
+    if (!caller) return true;
+    if (caller !== actorId || slot !== "files") return false;
+    seen.push(slot);
+    return seen.length === 1;
+  });
+  const provider = await hello("store", child.credential, policy, child.actorId);
+  await provider.client.ping();
+  state.expose(PERSON, { provider: child.actorId, export: "store", to: actorId, as: "files" });
+  const consumer = await hello("client", credential);
+  const stream = consumer.client.open();
+  const writer = stream.writable.getWriter();
+  await writer.write(encodeFrame({ op: "call", slot: "files", method: "get" }));
+  await writer.write(encodeFrame({ input: { key: "example" } }));
+  await writer.close();
+  const body = parseBody(await new FrameReader(stream.readable).next());
+  assert.ok("error" in body && body.error.name === "NotConnected");
+  assert.deepEqual(seen, ["files", "files"]);
+});
 
 for (const leased of [false, true]) {
   const kind = leased ? "leased" : "permanent";
