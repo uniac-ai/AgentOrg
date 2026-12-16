@@ -1,16 +1,26 @@
 # AgentOrg on Mac
 
-The desktop app runs on Apple silicon with macOS 14 or later. The ZIP includes Node, a coordinator, the browser frontend and an execution provider. No global install or computer service is needed.
+The desktop app runs on Apple silicon with macOS 14 or later. The ZIP includes Node, a coordinator, an in-app dashboard, an execution provider and a private computer service. No separate installation is needed.
 
 ## Open the app
 
 1. Download `AgentOrg-0.0.46-mac-arm64.zip` and `SHA256SUMS` from the same desktop release. In the download folder, run `shasum -a 256 AgentOrg-0.0.46-mac-arm64.zip` and compare the result with the ZIP entry in the checksum file.
 2. Extract the ZIP into a new folder such as `~/Applications/AgentOrg 0.0.46/`. The earlier Terminal installer can replace `AgentOrg.app` placed directly in `/Applications` or `~/Applications`. Open `AgentOrg.app`. Check the release notes for signing status. macOS may warn that it cannot verify the developer. Only open software you trust. See [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445).
-3. Choose **Run on this Mac** to start a local coordinator, or **Connect to an existing coordinator** to use another one. For the latter, an owner opens **Settings → Account → Pair a device**, chooses **Desktop app** and selects **Get pairing code**. Enter the exact coordinator address and the one-use code on the Mac within two minutes. This grants owner access and adds the Mac as an execution provider.
-4. Open Create. The lower bar selects an available execution provider. Choose another there if needed. With none connected, Create stays disabled.
-5. Select **Continue with ChatGPT**. Finish sign-in in the system browser on the selected provider's Mac. Return to AgentOrg, name your agent, select **Create**, then send a message in the conversation. If the sign-in tab closes early, cancel in AgentOrg and retry. Signing in never submits your draft.
+3. Choose **Run on this Mac** to start a local coordinator, or **Connect to an existing coordinator** to use another one. For the latter, an owner opens **Settings → Account → Pair a device**, chooses **Desktop app** or **Desktop app with work folders** and selects **Get pairing code**. Enter the exact coordinator address and the one-use code on the Mac within two minutes. Both choices grant owner access and add the Mac as an execution provider. Only the second can also offer work folders.
+4. The app opens to **Chats**. In **Team**, select **+** to open **Create**. The lower bar selects an available execution provider. Choose another there if needed. With none connected, Create stays disabled.
+5. If **Continue with ChatGPT** appears, select it and finish sign-in in the system browser on the selected provider's Mac. In AgentOrg, name your agent, select **Create**, then send a message in the conversation. If the sign-in tab closes early, cancel in AgentOrg and retry. Signing in never submits your draft.
 
-Use **Open AgentOrg** in the app to reopen the dashboard. Quit to stop the processes the app started. A remote coordinator keeps running. On the next launch choose the same mode and coordinator to reconnect. If the saved pairing is no longer valid, ask the owner for a fresh code. Re-pairing creates a new registration. It does not restore a revoked grant.
+Use the AgentOrg menu to stop or disconnect and return to setup. Quit to stop the processes the app started. A remote coordinator keeps running. Choose the same mode and coordinator on the next launch. If the saved pairing is invalid, ask the owner for a fresh code. Re-pairing creates a new registration.
+
+## Optional work folders
+
+Work folders start off. Existing pairings stay unchanged. To offer folders from a connected Mac, the coordinator owner must choose **Desktop app with work folders** when issuing a fresh invitation. If that choice is missing, check that the coordinator supports work folders.
+
+1. On the Mac that will hold the files, open **AgentOrg → This Mac…** after the dashboard connects. Check the coordinator and turn on **Agent work folders**.
+2. In **Team**, select the intended agent. Under **Setup → Built from**, choose **Add a unit → Agent work folder**. Check both the agent and the Mac before choosing **Save**. Each agent can have one work folder at a time.
+3. The agent can work with regular files at the top level of its own app-managed folder. This permission gives no access to other folders, the screen or a terminal.
+
+To withdraw one agent’s access, remove the unit in Setup. To stop sharing from this Mac, turn off **Agent work folders**. You can keep chatting. Turning it back on requires a fresh grant for each agent. Remove any unavailable unit before adding it again.
 
 ## Run separate processes
 
@@ -89,7 +99,7 @@ The examples use loopback on one machine. For another computer, configure the co
 
 ## Manage access and data
 
-Run these commands next to the active coordinator using its own home. Choose the ID from the list. Owner access and execution are separate entries. Revoking owner access ends the paired browser sessions. Revoking a provider ends its assignments. It does not delete conversations.
+Run these commands next to the active coordinator using its own home. Choose the ID from the list. Owner access, execution and any paired computer access have separate entries. Revoking computer access leaves chat paired. Revoking owner access ends the paired browser sessions. Revoking a provider ends its assignments. It does not delete conversations.
 
 ```sh
 node coordinator/agentorg/place.mjs --home /absolute/data/coordinator --devices
