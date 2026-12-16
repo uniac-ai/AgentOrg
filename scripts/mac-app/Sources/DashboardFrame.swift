@@ -28,11 +28,8 @@ extension NSWindow {
         toolbar = row
         isMovableByWindowBackground = false
         contentMinSize = DashboardFrame.minimum
-        var target = frameRect(forContentRect: content.frame)
-        target.size.width = max(minSize.width, min(target.width, visible.width))
-        target.size.height = max(minSize.height, min(target.height, visible.height))
-        target.origin = NSPoint(x: visible.midX - target.width / 2, y: visible.midY - target.height / 2)
-        setFrame(target.integral, display: true)
+        let requested = frameRect(forContentRect: content.frame).size
+        setFrame(DashboardFrame.fitted(requested, in: visible, minimum: minSize), display: true)
         contentView = content
     }
 
@@ -53,6 +50,17 @@ extension NSWindow {
 final class DashboardFrame: NSView {
     static let minimum = NSSize(width: 896, height: 540)
     static let corner: CGFloat = 88
+
+    // Rounding the whole rect outwards adds a point when the centered origin is a half point.
+    static func fitted(_ requested: NSSize, in visible: NSRect, minimum: NSSize) -> NSRect {
+        let area = NSIntegralRectWithOptions(visible, .alignAllEdgesInward)
+        let width = max(minimum.width, min(requested.width, area.width))
+        let height = max(minimum.height, min(requested.height, area.height))
+        // Keep the window controls reachable even when the desktop is smaller than the minimum.
+        let x = max(area.minX, (area.midX - width / 2).rounded())
+        let y = min(area.maxY - height, (area.midY - height / 2).rounded())
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
 
     init(_ page: NSView) {
         super.init(frame: page.frame)

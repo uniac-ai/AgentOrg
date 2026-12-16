@@ -4,6 +4,23 @@ import AppKit
 // controls used by the app with a plain content view in place of WebKit.
 @MainActor
 func checkDashboardFrame() {
+    let minimum = NSSize(width: 896, height: 540)
+    let standard = NSSize(width: 1120, height: 760)
+    func checkFit(_ request: NSSize, _ visible: NSRect, _ expected: NSRect) {
+        let actual = DashboardFrame.fitted(request, in: visible, minimum: minimum)
+        precondition(actual == expected, "Dashboard fit \(actual), expected \(expected) in \(visible)")
+    }
+    checkFit(NSSize(width: 800, height: 400), NSRect(x: -1471, y: -989, width: 1441, height: 901),
+             NSRect(x: -1199, y: -809, width: 896, height: 540))
+    checkFit(standard, NSRect(x: 0, y: 0, width: 1441, height: 901),
+             NSRect(x: 161, y: 71, width: 1120, height: 760))
+    let smaller = NSRect(x: -1001, y: -651, width: 1001, height: 651)
+    checkFit(standard, smaller, smaller)
+    checkFit(standard, NSRect(x: 0.25, y: 0.5, width: 1001.5, height: 640.75),
+             NSRect(x: 1, y: 1, width: 1000, height: 640))
+    checkFit(standard, NSRect(x: -801, y: -501, width: 801, height: 501),
+             NSRect(x: -801, y: -540, width: 896, height: 540))
+
     NSApplication.shared.setActivationPolicy(.prohibited)
     let chooser = NSView(frame: NSRect(x: 0, y: 0, width: 498, height: 472))
     let window = NSWindow.launcher(chooser)
@@ -13,8 +30,12 @@ func checkDashboardFrame() {
     let content = DashboardFrame(page)
     window.showDashboard(content)
     let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
-    precondition(window.contentMinSize == NSSize(width: 896, height: 540))
-    precondition(window.frame.size == window.contentMinSize && page.frame.size == window.frame.size)
+    precondition(window.contentMinSize == minimum,
+                 "Content minimum \(window.contentMinSize), expected \(minimum)")
+    precondition(window.frame.size == window.contentMinSize,
+                 "Window \(window.frame.size), content minimum \(window.contentMinSize), frame minimum \(window.minSize)")
+    precondition(page.frame.size == window.frame.size,
+                 "Page \(page.frame.size), content \(content.frame.size), window \(window.frame.size)")
     for width in [1120, 896, 1120] {
         let size = NSSize(width: width, height: 560)
         window.setContentSize(size)
