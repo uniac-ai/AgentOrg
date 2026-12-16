@@ -5,7 +5,7 @@
 // Below the split threshold the single pane ends at the bottom navigation.
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { browser, type Gateway, SESSION, withBrowser, withGateway } from "./build-kit.ts";
 
 withBrowser();
@@ -82,6 +82,23 @@ const light = (page: Page) =>
   page.evaluate(() => {
     document.documentElement.dataset.theme = "light";
   });
+const windowControls = (page: Page) =>
+  page.evaluate(() => {
+    document.documentElement.style.setProperty("--corner", "88px");
+    document.documentElement.setAttribute("data-window-controls", "");
+  });
+async function corners(card: Locator, topLeft: string, rest = "14px") {
+  const radii = await card.evaluate((node) => {
+    const style = getComputedStyle(node);
+    return [
+      style.borderTopLeftRadius,
+      style.borderTopRightRadius,
+      style.borderBottomRightRadius,
+      style.borderBottomLeftRadius,
+    ];
+  });
+  assert.deepEqual(radii, [topLeft, rest, rest, rest]);
+}
 
 for (const screen of ["team", "chat"]) {
   test(
@@ -102,11 +119,15 @@ for (const screen of ["team", "chat"]) {
       assert.deepEqual(await card.boundingBox(), full);
       assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
       assert.equal(await handle.count(), 0);
+      await corners(card, "14px");
+      await windowControls(page);
+      await corners(card, "8px");
 
       await page.mouse.move(8, 300);
       await looked(page);
       assert.deepEqual((await side(page)).list, [0, 0, 300, 900]);
       assert.deepEqual(await card.boundingBox(), full);
+      await corners(card, "8px");
       await page.mouse.move(720, 300);
       await away(page);
       assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
@@ -119,6 +140,7 @@ for (const screen of ["team", "chat"]) {
       await handle.waitFor();
       assert.equal(await card.locator(":scope > *").count(), 0);
       assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 894, height: 882 });
+      await corners(card, "14px");
 
       await page.getByRole("button", { name: "Hide list" }).click();
       await page.mouse.move(720, 300);
@@ -136,6 +158,21 @@ for (const screen of ["team", "chat"]) {
       await away(page);
       assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
       assert.deepEqual(await card.boundingBox(), { x: 6, y: 6, width: 884, height: 882 });
+      await corners(card, "8px");
+
+      // The banner takes the corner while it is present. The card stays collapsed.
+      const banner = page.getByRole("region", { name: "Set up" });
+      gateway.setAccount("signed_out");
+      await banner.waitFor();
+      assert.deepEqual(await card.boundingBox(), { x: 6, y: 54, width: 884, height: 834 });
+      await corners(card, "14px");
+      gateway.setAccount("signed_in");
+      await banner.waitFor({ state: "detached" });
+      await corners(card, "8px");
+
+      // Reserving the same horizontal space alone does not change a browser's card.
+      await page.evaluate(() => document.documentElement.removeAttribute("data-window-controls"));
+      await corners(card, "14px");
       await page.close();
     }),
   );
@@ -196,12 +233,16 @@ for (const screen of ["chat", "team"]) {
           : page.getByRole("heading", { name: "Reviewer", exact: true });
       await detail.waitFor();
       await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+      await windowControls(page);
+      assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 814, height: 742 });
+      await corners(card, "14px");
       for (const width of [895, 800, 640, 639, 390, 895]) {
         await page.setViewportSize({ width, height: 760 });
         await list.waitFor({ state: "detached" });
         assert.equal(await toggle.count(), 0);
         assert.deepEqual(await nav.boundingBox(), { x: 0, y: 704, width, height: 56 });
         assert.deepEqual(await card.boundingBox(), { x: 0, y: 0, width, height: 704 });
+        await corners(card, "0px", "0px");
         assert.ok(await detail.isVisible());
       }
       // Even at the widest single pane, keyboard focus must not repeat an inline label.
@@ -209,7 +250,6 @@ for (const screen of ["chat", "team"]) {
       await search.focus();
       await search.getByText("Search").waitFor();
       assert.equal(await page.getByRole("tooltip").count(), 0);
-      await page.evaluate(() => document.documentElement.style.setProperty("--corner", "88px"));
       await page.setViewportSize({ width: 896, height: 760 });
       await list.waitFor();
       assert.deepEqual(await toggle.boundingBox(), { x: 98, y: 10, width: 32, height: 32 });
@@ -219,13 +259,16 @@ for (const screen of ["chat", "team"]) {
       await away(page);
       const full = { x: 6, y: 6, width: 884, height: 742 };
       assert.deepEqual(await card.boundingBox(), full);
+      await corners(card, "8px");
       assert.ok(await detail.isVisible());
       await page.mouse.move(6, 320);
       await looked(page);
       assert.deepEqual(await card.boundingBox(), full);
+      await corners(card, "8px");
       await toggle.click();
       await page.getByRole("separator", { name: "List width" }).waitFor();
       assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 590, height: 742 });
+      await corners(card, "14px");
       await page.close();
     }),
   );

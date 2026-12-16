@@ -82,8 +82,8 @@ export function ListHead({ label, add, onAdd }: { label: string; add: string; on
 /**
  * A card: what the page shows, on the canvas, with a thin line, 14 px corners and a slight shadow.
  * Beside the list it is 6 from the window's top and side and from the next card, and 12 from its
- * foot, level with the row of places. Collapse changes the leading edge only. Native buttons
- * occupy the corner of the card without pushing it down. In one pane the page has no border.
+ * foot, level with the row of places. When the list is away and the card sits under the window
+ * controls, only its top left corner curves more tightly around the first button.
  */
 const PAGE_CARD =
-  "min-w-0 overflow-hidden bg-[var(--canvas)] wide:mx-1.5 wide:mt-1.5 wide:mb-3 wide:rounded-xl wide:border wide:shadow-[var(--card-shadow)] split:ml-0";
+  "min-w-0 overflow-hidden bg-[var(--canvas)] wide:mx-1.5 wide:mt-1.5 wide:mb-3 wide:rounded-xl wide:border wide:shadow-[var(--card-shadow)] split:ml-0 away:under-controls:rounded-tl-md";

@@ -127,6 +127,8 @@ final class DashboardView: NSObject, WKNavigationDelegate, WKUIDelegate {
     // removal and replacement in one turn. No page-to-native API is installed.
     private static let transition = #"""
     document.documentElement.style.setProperty("--corner", corner);
+    // data-window-controls indicates that the embedded window supplies native buttons.
+    document.documentElement.dataset.windowControls ??= "";
     const find = () => document.querySelector('[data-shell][data-shell-ready="true"]');
     const shell = find();
     if (Boolean(shell) !== connected) return Boolean(shell);
