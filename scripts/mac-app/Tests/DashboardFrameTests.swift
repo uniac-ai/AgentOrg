@@ -45,6 +45,7 @@ func checkDashboardFrame() {
                      "Expected an unshown resizable dashboard at \(size)")
         precondition(window.titleVisibility == .hidden && window.titlebarAppearsTransparent,
                      "Expected a hidden title and transparent title bar at \(size)")
+        precondition(window.toolbar == nil, "A toolbar would cover the page")
         precondition(window.titlebarSeparatorStyle == .none, "Unexpected title bar separator at \(size)")
         precondition(window.frame.size == size, "Window \(window.frame.size), expected \(size)")
         precondition(content.frame.size == size && page.window === window,
@@ -86,8 +87,12 @@ func checkDashboardFrame() {
                      "No drag space after \(previous) within \(DashboardFrame.corner) points")
         let gap = NSPoint(x: (previous + DashboardFrame.corner) / 2, y: y)
         checkHit(frame, gap, content, "Drag region after controls")
-        let toggle = NSPoint(x: DashboardFrame.corner + 26, y: size.height - 26)
-        checkHit(frame, toggle, page, "List toggle")
+        // The 32-point list and Search buttons start ten points below the top.
+        for inset: CGFloat in [11, 26, 41] {
+            let y = size.height - inset
+            checkHit(frame, NSPoint(x: DashboardFrame.corner + 26, y: y), page, "List toggle")
+            checkHit(frame, NSPoint(x: 300 - 26, y: y), page, "Search")
+        }
         checkHit(frame, NSPoint(x: 20, y: 80), page, "Page below controls")
     }
     precondition(missedHits.isEmpty, missedHits.joined(separator: "\n"))

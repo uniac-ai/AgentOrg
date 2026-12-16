@@ -21,11 +21,7 @@ extension NSWindow {
         let visible = screen?.visibleFrame ?? frame
         contentView = nil
         styleMask.insert(.resizable)
-        // Let AppKit align its buttons with the sidebar controls.
-        let row = NSToolbar(identifier: "Dashboard")
-        row.showsBaselineSeparator = false
-        toolbarStyle = .unified
-        toolbar = row
+        // A toolbar intercepts clicks intended for the page's top row.
         isMovableByWindowBackground = false
         contentMinSize = DashboardFrame.minimum
         let requested = frameRect(forContentRect: content.frame).size
@@ -36,7 +32,6 @@ extension NSWindow {
     func restoreLauncher(_ chooser: NSView, frame: NSRect) {
         contentView = nil
         contentMinSize = .zero
-        toolbar = nil
         styleMask.remove(.resizable)
         isMovableByWindowBackground = true
         setFrame(constrainFrameRect(frame, to: screen), display: true)
