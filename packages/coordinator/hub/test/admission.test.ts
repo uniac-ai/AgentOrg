@@ -29,16 +29,32 @@ function fixture(t: test.TestContext) {
     target = actorId,
   ) {
     const [local, remote] = memoryPair();
-    channels.push(hub.accept(remote, admit));
+    const channel = hub.accept(remote, admit);
+    channels.push(channel);
     const client = new Session(local, { client: true });
     const stream = client.open();
     const writer = stream.writable.getWriter();
     const declares = { exports: { [name]: marker } };
-    await writer.write(encodeFrame({ op: "hello", actorId: target, credential: proof, declares }));
-    await writer.close();
-    const body = parseBody(await new FrameReader(stream.readable).next());
-    assert.ok("error" in body || "result" in body);
-    return { client, outcome: "error" in body ? body.error.code : "accepted" };
+    // A reply body and even a transport ping can arrive before the Hub finishes hello.
+    let unsubscribe!: () => void;
+    const ready = new Promise<boolean>((resolve) => {
+      unsubscribe = hub.onConnected((actor) => {
+        if (actor === target) resolve(true);
+      });
+    });
+    try {
+      await writer.write(
+        encodeFrame({ op: "hello", actorId: target, credential: proof, declares }),
+      );
+      await writer.close();
+      const body = parseBody(await new FrameReader(stream.readable).next());
+      assert.ok("error" in body || "result" in body);
+      if ("error" in body) return { client, outcome: body.error.code };
+      assert.ok(await Promise.race([ready, channel.closed]), "Channel closed before admission");
+      return { client, outcome: "accepted" };
+    } finally {
+      unsubscribe();
+    }
   }
   return { hub, actorId, credential, hello };
 }
