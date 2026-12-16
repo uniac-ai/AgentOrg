@@ -36,43 +36,65 @@ func checkDashboardFrame() {
                  "Window \(window.frame.size), content minimum \(window.contentMinSize), frame minimum \(window.minSize)")
     precondition(page.frame.size == window.frame.size,
                  "Page \(page.frame.size), content \(content.frame.size), window \(window.frame.size)")
+    var missedHits: [String] = []
     for width in [1120, 896, 1120] {
         let size = NSSize(width: width, height: 560)
         window.setContentSize(size)
         content.layoutSubtreeIfNeeded()
-        precondition(!window.isVisible && window.styleMask.contains(.resizable))
-        precondition(window.titleVisibility == .hidden && window.titlebarAppearsTransparent)
-        precondition(window.titlebarSeparatorStyle == .none && window.frame.size == size)
-        precondition(content.frame.size == size && page.window === window)
+        precondition(!window.isVisible && window.styleMask.contains(.resizable),
+                     "Expected an unshown resizable dashboard at \(size)")
+        precondition(window.titleVisibility == .hidden && window.titlebarAppearsTransparent,
+                     "Expected a hidden title and transparent title bar at \(size)")
+        precondition(window.titlebarSeparatorStyle == .none, "Unexpected title bar separator at \(size)")
+        precondition(window.frame.size == size, "Window \(window.frame.size), expected \(size)")
+        precondition(content.frame.size == size && page.window === window,
+                     "Dashboard \(content.frame.size), expected \(size) in the same window")
 
         guard let frame = content.superview else { preconditionFailure("Missing window frame") }
         let top = content.safeAreaInsets.top
-        precondition(top > 0)
+        precondition(top > 0, "Expected a top inset at \(size), got \(top)")
+        func checkHit(_ root: NSView, _ point: NSPoint, _ expected: NSView, _ label: String) {
+            let hit = root.hitTest(point)
+            if hit === expected { return }
+            let kind = hit.map { String(describing: type(of: $0)) } ?? "none"
+            let target = expected.convert(expected.bounds, to: nil)
+            missedHits.append("\(label) at \(point) hit \(kind), target \(target), window \(size), top \(top)")
+        }
         var previous: CGFloat = 0
         for kind in buttons {
             guard let button = window.standardWindowButton(kind) else {
-                preconditionFailure("Missing native window control")
+                preconditionFailure("Missing native window control \(kind) at \(size)")
             }
             let rect = button.convert(button.bounds, to: nil)
-            precondition(button.isEnabled && !button.isHiddenOrHasHiddenAncestor)
-            precondition(rect.minX >= previous && rect.maxX <= DashboardFrame.corner)
-            precondition(rect.minY >= size.height - top && rect.maxY <= size.height)
+            precondition(button.isEnabled && !button.isHiddenOrHasHiddenAncestor,
+                         "Inactive window control \(kind) at \(rect) in \(size)")
+            precondition(rect.minX >= previous && rect.maxX <= DashboardFrame.corner,
+                         "Control \(rect) outside \(previous)...\(DashboardFrame.corner) at \(size)")
+            precondition(rect.minY >= size.height - top && rect.maxY <= size.height,
+                         "Control \(rect) outside the top \(top) points at \(size)")
             // Start at the common ancestor so an overlapping title bar or
             // content view cannot intercept clicks on an enabled button.
-            let center = NSPoint(x: rect.midX, y: rect.midY)
-            precondition(frame.hitTest(center) === button)
+            checkHit(frame, NSPoint(x: rect.midX, y: rect.midY), button, "Window control \(kind)")
             previous = rect.maxX
         }
-        precondition(page.frame == content.bounds)
-        // A drag at the corner must not take the list toggle or the page below it.
-        let left = NSPoint(x: 6, y: size.height - top / 2)
-        let toggle = NSPoint(x: DashboardFrame.corner + 26, y: left.y)
-        precondition(frame.hitTest(left) === content)
-        precondition(frame.hitTest(toggle) === page)
-        precondition(frame.hitTest(NSPoint(x: 6, y: 80)) === page)
+        precondition(page.frame == content.bounds, "Page \(page.frame), expected \(content.bounds)")
+        // AppKit may reserve the outer edge for resizing. Check our routing there
+        // directly, then test the actual gap between the controls and the page.
+        let y = size.height - top / 2
+        checkHit(content, NSPoint(x: 6, y: y), content, "Left drag region")
+        precondition(previous < DashboardFrame.corner,
+                     "No drag space after \(previous) within \(DashboardFrame.corner) points")
+        let gap = NSPoint(x: (previous + DashboardFrame.corner) / 2, y: y)
+        checkHit(frame, gap, content, "Drag region after controls")
+        let toggle = NSPoint(x: DashboardFrame.corner + 26, y: size.height - 26)
+        checkHit(frame, toggle, page, "List toggle")
+        checkHit(frame, NSPoint(x: 20, y: 80), page, "Page below controls")
     }
+    precondition(missedHits.isEmpty, missedHits.joined(separator: "\n"))
     window.restoreLauncher(chooser, frame: initial)
-    precondition(window.contentView === chooser && window.frame.size == initial.size)
-    precondition(!window.isVisible && !window.styleMask.contains(.resizable) && window.toolbar == nil)
+    precondition(window.contentView === chooser, "Missing restored chooser")
+    precondition(window.frame.size == initial.size, "Chooser \(window.frame.size), expected \(initial.size)")
+    precondition(!window.isVisible && !window.styleMask.contains(.resizable) && window.toolbar == nil,
+                 "Expected an unshown fixed-size chooser without a dashboard toolbar")
     print("PASS integrated window controls, desktop minimum, drag region and restoration")
 }
