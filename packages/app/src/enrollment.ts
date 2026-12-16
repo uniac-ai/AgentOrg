@@ -22,6 +22,15 @@ const opaque = z.string().min(1).max(1024);
 const actor = z.strictObject({ actorId: opaque, credential: opaque });
 const actors = z.strictObject({ chatgpt: actor, executor: actor });
 const owner = z.strictObject({ session: opaque });
+const ticket = z.strictObject({ code: opaque });
+// Keep a validated code for retirement before checking the rest of the embedded reply.
+const embeddedReply = z.looseObject(ticket.shape);
+const presentation = z.strictObject({
+  label: z
+    .string()
+    .regex(/^Mac · [0-9A-F]{6,32}$/)
+    .optional(),
+});
 // Validate the optional reservation separately. A damaged computer record cannot
 // revoke a still-valid owner or executor, or turn an older pair into a new grant.
 const target = z.strictObject({
@@ -51,25 +60,27 @@ export class PairingError extends Error {
 // One native window per child. Even a reply that arrives during shutdown must be
 // retired, but it must never be handed to a closing view.
 function embeddedView(
-  issue: () => Promise<string>,
+  issue: () => Promise<z.infer<typeof embeddedReply>>,
   retire: (code: string) => Promise<void>,
   signal?: AbortSignal,
 ) {
-  let opening: Promise<string> | undefined;
+  let opening: ReturnType<typeof issue> | undefined;
   let closing: Promise<void> | undefined;
   async function close() {
-    const code = await opening?.catch(() => undefined);
-    if (code) await retire(code);
+    const reply = await opening?.catch(() => undefined);
+    if (reply) await retire(reply.code);
   }
   return {
-    async open() {
+    async open(): Promise<Readonly<{ code: string; label?: string }>> {
       if (opening || closing) throw new PairingError();
       signal?.throwIfAborted();
       opening = issue();
-      const code = await opening;
+      const { code, ...fields } = await opening;
       signal?.throwIfAborted();
       if (closing) throw new PairingError();
-      return code;
+      const parsed = presentation.safeParse(fields);
+      if (!parsed.success) throw new PairingError();
+      return Object.freeze({ code, ...parsed.data });
     },
     close: () => (closing ??= close()),
   };
@@ -364,13 +375,12 @@ export async function pair(
       await authenticate(identity);
       signal?.throwIfAborted();
       // Once dispatched, briefly allow the reply to finish so close can retire it.
-      const result = await post(
+      return post(
         "open",
         embedded ? { ...access, embedded: true } : access,
-        z.strictObject({ code: opaque }),
+        embedded ? embeddedReply : ticket,
         embedded ? AbortSignal.timeout(3000) : signal,
       );
-      return result.code;
     }
     async function retire(code: string) {
       const cleanup = AbortSignal.timeout(2000);
@@ -432,7 +442,7 @@ export async function pair(
       root,
       provider,
       computer: capable && reservation !== undefined ? prepareComputer : undefined,
-      open: access && (() => issue(false)),
+      open: access && (async () => (await issue(false)).code),
       embedded: role === "desktop" ? embeddedView(() => issue(true), retire, signal) : undefined,
       ready: () => (ready ??= commit()),
     };

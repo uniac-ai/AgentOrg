@@ -4,13 +4,16 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-async function dashboard(app) {
+async function dashboard(app, mode) {
   if (typeof app.url !== "string") throw new Error();
   const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{3,4})$/.exec(app.url)?.[1];
   if (!port || Number(port) < 1024 || Number(port) > 65535 || port === "7731") throw new Error();
-  const ticket = await app.embeddedTicket();
+  const { ticket, label } = await app.embeddedTicket();
   if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(ticket)) throw new Error();
-  return { event: "ready", port, ticket };
+  if (label === undefined) return { event: "ready", port, ticket };
+  if (mode !== "connect" || typeof label !== "string" || !/^Mac · [0-9A-F]{6,32}$/.test(label))
+    throw new Error();
+  return { event: "ready", port, ticket, label };
 }
 
 // Swift sends the first status only after the current document is authenticated.
@@ -97,7 +100,7 @@ export async function launch(input, start, event, signals = process) {
     if (shutdown.signal.aborted) return;
     // A successful start has already selected the device. Keep the origin on an open error.
     try {
-      const ready = await dashboard(app);
+      const ready = await dashboard(app, config.mode);
       if (shutdown.signal.aborted) return;
       folders = folderChannel(app.folders, shutdown.signal, event, failed);
       event(ready);

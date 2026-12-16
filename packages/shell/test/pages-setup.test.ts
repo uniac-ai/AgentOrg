@@ -2,11 +2,48 @@
 // and taking them off, and its model.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { newTemplate, panel, withBrowser } from "./build-kit.ts";
+import { agentsRead, newTemplate, panel, plus, withBrowser } from "./build-kit.ts";
 import { openSetup } from "./design/samples.ts";
 import { box, open, state, withGateway } from "./pages-kit.ts";
 
 withBrowser();
+
+test(
+  "Create and Setup identify the same Macs when their folders appear in reverse order",
+  withGateway(async (gateway) => {
+    const first = "Mac · 7B42A1";
+    const second = "Mac · 7B42A1B";
+    gateway.setExecutors([
+      { executor: "one", revision: "r1", name: first },
+      { executor: "two", revision: "r2", name: second },
+    ]);
+    const team = await open(gateway, "#/team");
+    await agentsRead(team);
+    await plus(team).click();
+    const picker = panel(team).getByRole("combobox", { name: "Execution provider" });
+    assert.deepEqual(await picker.selectOption({ label: first }), ["one"]);
+    assert.deepEqual(await picker.selectOption({ label: second }), ["two"]);
+    await team.close();
+
+    gateway.setFolders("a-reviewer", [
+      { provider: "folder_two", name: second },
+      { provider: "folder_one", name: first },
+    ]);
+    const page = await open(gateway, "#/a/a-reviewer");
+    const sheet = await openSetup(page, "Reviewer");
+    await sheet.getByRole("button", { name: "Add a unit" }).click();
+    const folder = (label: string) =>
+      page.getByRole("menuitem", { name: `Agent work folder · ${label}`, exact: true });
+    await folder(first).waitFor();
+    await folder(second).click();
+    const review = page.getByRole("dialog", { name: "Reviewer's agent work folder" });
+    const permission = `Let Reviewer read and edit files in its own folder on ${second}.`;
+    await review.getByText(permission, { exact: true }).waitFor();
+    await review.getByRole("button", { name: "Cancel" }).click();
+    assert.ok(!gateway.calls.some((call) => call.method === "addUnit" || call.method === "create"));
+    await page.close();
+  }),
+);
 
 test(
   "Setup confirms the selected Mac for one agent only, and a withdrawn folder needs Remove",

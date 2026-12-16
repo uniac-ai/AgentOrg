@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { Hub } from "@agentorg/hub";
 import { hubActors, llmSession, PERSON, providerLogin } from "@agentorg/interfaces";
@@ -78,11 +78,12 @@ function fixture(t: test.TestContext) {
     return enroll;
   }
   const enroll = open();
-  function claim() {
+  function claim(name?: string) {
     const { executor, chatgpt, computer, pending, session } = enroll.claim({
       role: "desktop",
       computer: true,
       code: enroll.invite("desktop-computer").code,
+      name,
     });
     assert.ok(executor && chatgpt && computer && session);
     const model = describeInterface(llmSession);
@@ -124,6 +125,98 @@ function fixture(t: test.TestContext) {
     expire: () => (now += 120_001),
   };
 }
+
+test("a Mac reserves the shortest unused owner prefix across active and staged names", (t) => {
+  const { records } = fixture(t);
+  const devices = new Devices(dirname(records), origin);
+  const id = "7b42a1bc-1234-4abc-9146-abcdef123456";
+  assert.equal(devices.macName(id), "Mac · 7B42A1");
+  devices.add([
+    {
+      role: "owner",
+      id: "12345678-1234-4abc-9146-abcdef123456",
+      origin,
+      name: "Mac · 7B42A1",
+      hash: token(),
+    },
+  ]);
+  assert.equal(devices.macName(id), "Mac · 7B42A1B");
+  devices.stage({
+    role: "pending",
+    id: "23456789-1234-4abc-9146-abcdef123456",
+    name: "Mac · 7B42A1B",
+    executor: "act_1234567890abcdef",
+    chatgpt: "act_2234567890abcdef",
+    origin,
+  });
+  assert.equal(devices.list().length, 1);
+  assert.equal(devices.macName(id), "Mac · 7B42A1BC");
+});
+
+test("a paired Mac keeps one label through reversed activation and provider loss", async (t) => {
+  const { enroll, claim, open, state, connect, registered } = fixture(t);
+  const first = claim();
+  const second = claim();
+  assert.throws(() => enroll.open({ session: first.session, embedded: true }));
+  for (const { pending } of [second, first]) await enroll.ready({ pending });
+  assert.equal(registered.size, 0);
+  const labels = new Set<string>();
+  for (const { session, executor, root } of [first, second]) {
+    const { label } = enroll.open({ session, embedded: true });
+    assert.ok(label);
+    const rows = enroll.list().devices.filter((row) => row.name === label);
+    assert.deepEqual(rows.map((row) => row.role).sort(), ["computer", "owner", "provider"]);
+    const owner = rows.find((row) => row.role === "owner");
+    assert.ok(owner);
+    assert.match(label, /^Mac · [0-9A-F]{6,32}$/);
+    assert.ok(`Mac · ${owner.id.replaceAll("-", "").toUpperCase()}`.startsWith(label));
+    assert.equal(state.actor(executor).name, label);
+    assert.equal(state.actor(root).name, label);
+    assert.deepEqual(Object.keys(enroll.open({ session })), ["code"]);
+    labels.add(label);
+  }
+  assert.equal(labels.size, 2);
+  for (const mac of [second, first]) {
+    connect(mac.root);
+    enroll.activate(mac.challenge());
+    assert.equal(state.actor(mac.root).name, state.actor(mac.executor).name);
+  }
+  const label = state.actor(first.executor).name;
+  const device = enroll.list().devices.find((row) => row.name === label && row.role === "provider");
+  assert.ok(device);
+  enroll.revoke({ id: device.id });
+  const restored = open();
+  assert.equal(restored.open({ session: first.session, embedded: true }).label, label);
+  assert.throws(() => restored.open({ session: token(), embedded: true }));
+});
+
+test("old desktops, explicit lookalikes and standalone providers keep their names", async (t) => {
+  const { claim, enroll, state, open } = fixture(t);
+  const legacy = claim("Executor");
+  const named = claim("Mac · 7B42A1");
+  for (const { pending } of [legacy, named]) await enroll.ready({ pending });
+  const restored = open();
+  for (const mac of [legacy, named]) {
+    const name = mac === legacy ? "Executor" : "Mac · 7B42A1";
+    assert.equal(state.actor(mac.executor).name, name);
+    assert.equal(state.actor(mac.root).name, name);
+    assert.deepEqual(Object.keys(restored.open({ session: mac.session, embedded: true })), [
+      "code",
+    ]);
+  }
+  for (const role of ["desktop", "provider"] as const) {
+    const reply = restored.claim({ role, code: restored.invite(role).code });
+    assert.ok(reply.executor);
+    assert.equal(state.actor(reply.executor.actorId).name, "Executor");
+  }
+  const plain = restored.claim({
+    role: "desktop",
+    code: restored.invite("desktop").code,
+    computer: true,
+  });
+  assert.ok(plain.executor && !plain.computer);
+  assert.match(state.actor(plain.executor.actorId).name, /^Mac · [0-9A-F]{6,32}$/);
+});
 
 test("desktop capability alone never upgrades a plain invitation", (t) => {
   const { enroll, open, registered } = fixture(t);

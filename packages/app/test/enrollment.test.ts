@@ -40,6 +40,7 @@ function setup(t: test.TestContext) {
     onReady: () => {},
     onOpen: () => {},
     embedded: false,
+    presentation: {} as Record<string, unknown>,
     supportsComputer: false,
     computer: undefined as { actorId: string; credential: string } | undefined,
     challenge: undefined as string | undefined,
@@ -94,7 +95,9 @@ function setup(t: test.TestContext) {
         state.embedded ? { session: "owner", embedded: true } : { session: "owner" },
       );
       state.onOpen();
-      return state.revoked ? new Response(null, { status: 403 }) : Response.json({ code: "short" });
+      return state.revoked
+        ? new Response(null, { status: 403 })
+        : Response.json({ code: "short", ...state.presentation });
     }
     if (pathname === "/provider/retire") {
       assert.deepEqual(input, { code: "short" });
@@ -265,7 +268,7 @@ test("a desktop adapter retires only its own confirmed embedded request", async 
   assert(view);
   state.embedded = true;
   calls.length = 0;
-  assert.equal(await view.open(), "short");
+  assert.deepEqual(await view.open(), { code: "short" });
   await assert.rejects(view.open(), PairingError);
   shutdown.abort();
   await Promise.all([view.close(), view.close()]);
@@ -276,6 +279,50 @@ test("a desktop adapter retires only its own confirmed embedded request", async 
     "/provider/identity",
     "/provider/retire",
   ]);
+});
+
+test("only an authenticated embedded Open presents a Mac label, also on reconnect", async (t) => {
+  const { config, request, state } = setup(t);
+  state.supportsComputer = true;
+  const opts = { computer: true } as const;
+  const first = await pair(config, "first", request, undefined, opts);
+  await first.ready();
+  assert(first.embedded && first.open);
+  state.presentation = { label: "Mac · 7B42A1" };
+  await assert.rejects(first.open(), PairingError);
+  state.embedded = true;
+  const reply = await first.embedded.open();
+  assert.deepEqual(reply, { code: "short", label: "Mac · 7B42A1" });
+  assert.ok(Object.isFrozen(reply));
+  await first.embedded.close();
+  for (const presentation of [state.presentation, {}]) {
+    state.presentation = presentation;
+    const saved = await pair(config, undefined, request, undefined, opts);
+    assert.equal(saved.root, first.root);
+    await saved.ready();
+    assert(saved.embedded);
+    assert.deepEqual(await saved.embedded.open(), { code: "short", ...presentation });
+    await saved.embedded.close();
+  }
+  assert.equal(state.retired, 3);
+});
+
+test("a malformed label cannot escape or prevent retirement of the issued code", async (t) => {
+  const { config, request, state } = setup(t);
+  state.supportsComputer = true;
+  state.embedded = true;
+  const invalid = [null, 1, {}, "", "Mac · abcdef", "Mac · ABCDE", "Mac · ABCDEF\n"];
+  invalid.push(`Mac · ${"F".repeat(33)}`);
+  const replies = [...invalid.map((label) => ({ label })), { label: "Mac · ABCDEF", extra: 1 }];
+  for (const [i, presentation] of replies.entries()) {
+    state.presentation = presentation;
+    const page = await pair(config, String(i), request, undefined, { computer: true });
+    await page.ready();
+    assert(page.embedded);
+    await assert.rejects(page.embedded.open(), PairingError);
+    await page.embedded.close();
+    assert.equal(state.retired, i + 1);
+  }
 });
 
 test("closing during issuance retires a delayed reply without handing off a ticket", async (t) => {

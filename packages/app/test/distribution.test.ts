@@ -210,7 +210,9 @@ test("a hosted Local restart requires embedded-only startup and leaves old brows
   assert.equal(state.embeddedOnly, true);
   assert.equal(await app.open(), false);
   assert(app.embeddedTicket);
-  assert.equal(await app.embeddedTicket(), "fixture");
+  const local = await app.embeddedTicket();
+  assert.deepEqual(local, { ticket: "fixture" });
+  assert.ok(Object.isFrozen(local));
   assert(app.folders);
   assert.equal(await app.folders.request("status"), "off");
   assert.equal(state.folderStarts, 0);
@@ -323,7 +325,7 @@ test("Connect confines the service to its paired root and presents only the loca
       }
       case "/provider/open":
         assert.deepEqual(request, { session: "owner", embedded: true });
-        return Response.json({ code: "upstream" });
+        return Response.json({ code: "upstream", label: "Mac · 7B42A1" });
       case "/provider/retire":
         assert.deepEqual(request, { code: "upstream" });
         return Response.json({});
@@ -349,7 +351,9 @@ test("Connect confines the service to its paired root and presents only the loca
   t.after(() => app.close());
   assert.equal(await app.open(), false);
   assert(app.embeddedTicket);
-  assert.equal(await app.embeddedTicket(), "local");
+  const handoff = await app.embeddedTicket();
+  assert.deepEqual(handoff, { ticket: "local", label: "Mac · 7B42A1" });
+  assert.ok(Object.isFrozen(handoff));
   assert.equal(await app.folders?.request("status"), "unpaired");
   assert.equal(state.folderStarts, 0);
   state.executor.end();

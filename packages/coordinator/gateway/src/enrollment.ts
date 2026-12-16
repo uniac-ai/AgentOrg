@@ -9,6 +9,7 @@ import {
   denied,
   hash,
   isToken,
+  matchesMac,
   type Role,
   token,
 } from "./devices.js";
@@ -171,15 +172,16 @@ export class Enrollment {
     const {
       role,
       code,
-      name = "Executor",
+      name: supplied,
       computer,
     } = fields(input, "code", "role", "name", "computer");
+    const requested = supplied === undefined ? "Executor" : supplied;
     if (
       !isToken(code) ||
-      typeof name !== "string" ||
-      !name.trim() ||
-      name.length > 64 ||
-      /[\p{Cc}\p{Cf}]/u.test(name)
+      typeof requested !== "string" ||
+      !requested.trim() ||
+      requested.length > 64 ||
+      /[\p{Cc}\p{Cf}]/u.test(requested)
     )
       throw denied();
     const invitation = hash(code);
@@ -201,10 +203,18 @@ export class Enrollment {
     const reply: Claim = { identity, pending: token() };
     const activation = { digest: hash(reply.pending), role: invite.role };
     const records: Device[] = [];
+    let name = requested;
     if (role !== "provider") {
+      let id = randomUUID();
+      if (role === "desktop" && computer === true && supplied === undefined) {
+        name = this.#devices.macName(id);
+      } else {
+        // A supplied lookalike stays literal even if its random owner ID would match.
+        while (matchesMac(id, name)) id = randomUUID();
+      }
       reply.session = token();
       records.push({
-        id: randomUUID(),
+        id,
         role: "owner",
         name: role === "desktop" ? name : "Frontend",
         origin,
@@ -383,13 +393,20 @@ export class Enrollment {
     return device?.role === "owner" && device.origin === this.#devices.origin;
   }
 
-  open(input: unknown) {
+  open(input: unknown): { code: string; label?: string } {
     const { session, embedded } = fields(input, "session", "embedded");
     const device = isToken(session) && this.#devices.owner(session);
     if (!device || (embedded !== undefined && embedded !== true)) throw denied();
     const code = embedded
       ? this.#signIn.embeddedCode(this.#devices.origin, device.id)
       : this.#signIn.code(device.id);
+    const role = device.activation?.role;
+    if (
+      embedded &&
+      (role === "desktop" || role === "desktop-computer") &&
+      matchesMac(device.id, device.name)
+    )
+      return { code, label: device.name };
     return { code };
   }
 

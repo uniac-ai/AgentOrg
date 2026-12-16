@@ -104,7 +104,7 @@ for (const close of ["EOF", "quit", "loss", "SIGTERM"]) {
     else if (close === "loss") h.lose();
     else h.signals.emit(close);
     await aborted;
-    finish.resolve(ticket);
+    finish.resolve({ ticket });
     await h.done;
     assert.equal(h.cleanups(), 1);
     assert.equal(h.opens(), 0);
@@ -123,7 +123,7 @@ test("after startup an exception opening the first dashboard is an open error", 
 
 for (const request of [local, connect]) {
   test(`embedded ${request.mode} sends one bounded handoff without a browser`, async () => {
-    const h = host(async () => ticket, undefined, request);
+    const h = host(async () => ({ ticket }), undefined, request);
     await once(h.signals, "ready");
     h.send({ action: "quit" });
     await h.done;
@@ -134,9 +134,31 @@ for (const request of [local, connect]) {
   });
 }
 
+test("only Connect may include the paired Mac name in the private ready frame", async () => {
+  for (const label of ["Mac · 7B42A1", `Mac · ${"A".repeat(32)}`]) {
+    const issue = async () => ({ ticket, label });
+    const h = host(issue, undefined, connect);
+    await Promise.race([once(h.signals, "ready"), h.done]);
+    assert.equal(h.messages[0]?.event, "ready");
+    h.send({ action: "quit" });
+    await h.done;
+    assert.deepEqual(h.messages, [{ event: "ready", port: "41500", ticket, label }]);
+    assert(Buffer.byteLength(JSON.stringify(h.messages[0])) + 1 <= 256);
+    const rejected = host(issue);
+    await rejected.done;
+    assert.deepEqual(rejected.messages, [{ event: "error", reason: "open" }]);
+  }
+  const invalid = [ticket, { ticket, label: 1 }, { ticket, label: "https://fixture.invalid" }];
+  for (const value of invalid) {
+    const h = host(async () => value, undefined, connect);
+    await h.done;
+    assert.deepEqual(h.messages, [{ event: "error", reason: "open" }]);
+  }
+});
+
 test("a second start or open cannot replace the running desktop session", async () => {
   for (const command of [local, { action: "open" }]) {
-    const h = host(async () => ticket);
+    const h = host(async () => ({ ticket }));
     await once(h.signals, "ready");
     h.send(command);
     await assert.rejects(h.done);
@@ -160,7 +182,7 @@ test("invalid dashboard destinations and ticket formats fail without exposing th
     const h = host(
       async () => {
         issued = true;
-        return ticket;
+        return { ticket };
       },
       undefined,
       local,
@@ -178,7 +200,7 @@ test("invalid dashboard destinations and ticket formats fail without exposing th
     `${ticket}x`,
     `${ticket.slice(1)}#`,
   ]) {
-    const h = host(async () => invalid);
+    const h = host(async () => ({ ticket: invalid }));
     await h.done;
     assert.deepEqual(h.messages, [{ event: "error", reason: "open" }]);
     assert.equal(h.opens(), 0);
@@ -189,7 +211,7 @@ test("invalid dashboard destinations and ticket formats fail without exposing th
 async function mounted(change) {
   const lost = Promise.withResolvers();
   const calls = [];
-  const h = host(async () => ticket, undefined, local, undefined, {
+  const h = host(async () => ({ ticket }), undefined, local, undefined, {
     lost: lost.promise,
     async request(value) {
       calls.push(value);
@@ -206,7 +228,7 @@ async function mounted(change) {
 }
 
 test("a desktop without folder support still reports status and keeps chat running", async () => {
-  const h = host(async () => ticket);
+  const h = host(async () => ({ ticket }));
   await once(h.signals, "ready");
   const reply = once(h.signals, "folders");
   h.send({ action: "folders", request: "1", value: "status" });

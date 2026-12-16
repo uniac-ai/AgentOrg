@@ -2,8 +2,8 @@ import Foundation
 
 private let example = String(repeating: "x", count: 42) + "_"
 
-func sampleDashboard() -> Dashboard {
-    Dashboard(port: "49157", ticket: example)!
+func sampleDashboard(label: String? = nil) -> Dashboard {
+    Dashboard(port: "49157", ticket: example, label: label)!
 }
 
 func checkDashboard() throws {
@@ -29,6 +29,27 @@ func checkDashboard() throws {
     precondition(events.count == 2)
     guard case .ready(let dashboard) = events[0], case .error(.pairing) = events[1]
     else { preconditionFailure("lost or reordered launcher frames") }
+
+    precondition(dashboard.label == nil)
+    func named(_ value: String) -> String {
+        ready.dropLast() + #","label":"\#(value)"}"#
+    }
+    for label in ["Mac · 7B42A1", "Mac · 7B42A19", "Mac · " + String(repeating: "F", count: 32)] {
+        let frame = named(label)
+        precondition(frame.utf8.count + 1 <= 256)
+        guard case .ready(let page) = try decode(frame).first else { preconditionFailure() }
+        precondition(page.label == label && page.bootstrap == dashboard.bootstrap)
+        precondition(page.takeTicket(at: page.bootstrap) == example)
+        page.invalidate()
+        precondition(page.label == nil)
+    }
+    for value in ["", "Mac · ABCDE", "Mac · abcdef", "Mac · 7B42A1 ", "Mac · 7B42A1\\n",
+                  "Mac · 7B42Ａ1", "Mac · " + String(repeating: "F", count: 33),
+                  "https://fixture.invalid", "Mac · 7B42A1,"] {
+        reject(named(value))
+    }
+    reject(named("Mac · 7B42A1").dropLast() + #","label":"Mac · 7B42A1"}"#)
+    reject(ready.dropLast() + #","label":null}"#)
 
     for frame in ["{}", #"{"event":"ready"}"#, #"{"event":"error","reason":"unknown"}"#,
                   failed.dropLast() + #","extra":"x"}"#, ready.dropLast() + #","port":"49157"}"#,

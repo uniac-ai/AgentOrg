@@ -23,7 +23,8 @@ struct WorkFoldersSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("This Mac").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text(folders.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("Coordinator · \(folders.owner)").foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -21,7 +21,7 @@ export interface Distribution {
   readonly url?: string;
   readonly closed: Promise<{ lost: boolean }>;
   /** Only the native host can request a private handoff. */
-  embeddedTicket?(): Promise<string>;
+  embeddedTicket?(): Promise<Readonly<{ ticket: string; label?: string }>>;
   readonly folders?: ReturnType<typeof folderControl>;
   /** A detached frontend retains its explicit browser command. */
   open(): Promise<boolean>;
@@ -221,7 +221,7 @@ async function local(config: Local, runtime: Runtime): Promise<Dashboard> {
       open: noBrowser,
       async embeddedTicket() {
         signal.throwIfAborted();
-        return app.embeddedTicket();
+        return Object.freeze({ ticket: app.embeddedTicket() });
       },
     };
   }
@@ -262,9 +262,9 @@ async function connected(
       if (!view) throw new PairingError();
       stops.push(view.close);
       dashboard.embeddedTicket = async () => {
-        const issued = await view.open();
+        const { code, ...presentation } = await view.open();
         signal.throwIfAborted();
-        return page.embeddedTicket(issued);
+        return Object.freeze({ ticket: page.embeddedTicket(code), ...presentation });
       };
     } else {
       const issue = pairing.open;

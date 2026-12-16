@@ -136,14 +136,14 @@ private struct SessionTests {
         // Launcher readiness does not select the address or reveal a page.
         let interrupted = Stub()
         desktop.launch(retry, child: interrupted)
-        let pending = sampleDashboard()
+        let pending = sampleDashboard(label: "Mac · ABCDEF")
         interrupted.reply?(.ready(pending))
         precondition(interrupted.requests.isEmpty && desktop.folders == nil)
         let stale = preview.ready
         let staleFailure = preview.failed
         precondition(preview.events == ["load"] && saved.isEmpty)
         desktop.stop()
-        precondition(pending.takeTicket(at: pending.bootstrap) == nil)
+        precondition(pending.takeTicket(at: pending.bootstrap) == nil && pending.label == nil)
         interrupted.exit?()
         precondition(preview.events == ["load", "dismiss"] && desktop.remembered == previous)
 
@@ -152,7 +152,7 @@ private struct SessionTests {
         let recovered = Stub()
         desktop.launch(retry, child: recovered)
         cancelled.reply?(.ready(sampleDashboard()))
-        recovered.reply?(.ready(sampleDashboard()))
+        recovered.reply?(.ready(sampleDashboard(label: "Mac · 7B42A1")))
         stale?()
         staleFailure?()
         precondition(preview.events == ["load", "dismiss", "load"])
@@ -168,6 +168,7 @@ private struct SessionTests {
         receive(interrupted, "0", "unavailable")
         receive(recovered, "1", "off")
         let control = desktop.folders!
+        precondition(control.title == "Mac · 7B42A1" && control.state == .off)
         control.setEnabled(true)
         receive(recovered, "2", "on")
         preview.disconnected?()
@@ -236,10 +237,18 @@ private struct SessionTests {
             child.exit?()
             precondition(quit && desktop.session.phase == .failed && desktop.message != nil)
         }
+        let mislabeled = Stub()
+        desktop.launch(request, child: mislabeled)
+        let previous = preview.events
+        mislabeled.reply?(.ready(sampleDashboard(label: "Mac · 7B42A1")))
+        precondition(desktop.session.phase == .stopping && desktop.folders == nil)
+        precondition(preview.events == previous)
+        mislabeled.exit?()
         let lost = Stub()
         desktop.launch(request, child: lost)
         lost.reply?(.ready(sampleDashboard()))
         preview.ready?()
+        precondition(desktop.folders?.title == "This Mac")
         lost.exit?()
         preview.failed?()
         precondition(preview.events.last == "dismiss" && desktop.session.phase == .failed)

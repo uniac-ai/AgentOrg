@@ -135,7 +135,8 @@ final class Desktop {
         guard session.child === child, session.phase != .stopping else { return }
         switch reply {
         case .ready(let page):
-            guard session.phase == .starting, dashboard == nil, let presenter else {
+            guard session.phase == .starting, dashboard == nil, let presenter,
+                  origin != nil || page.label == nil else {
                 receive(.error(.open), from: child)
                 return
             }
@@ -156,7 +157,8 @@ final class Desktop {
                     self.remembered = origin
                     self.saveOrigin(origin)
                 }
-                self.folders = WorkFolders(origin: origin, uncertain: { [weak self, weak child, weak page] in
+                self.folders = WorkFolders(origin: origin, label: page.label, uncertain: {
+                    [weak self, weak child, weak page] in
                     guard let self, let child, let page, self.dashboard === page else { return }
                     self.receive(.error(.startup), from: child)
                 }) { [weak child] request in

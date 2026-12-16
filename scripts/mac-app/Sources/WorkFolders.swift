@@ -35,6 +35,7 @@ final class WorkFolders {
         }
     }
 
+    let title: String
     let owner: String
     private(set) var state: State?
     private(set) var authenticated = true
@@ -45,7 +46,9 @@ final class WorkFolders {
     private let send: (Request) throws -> Void
     @ObservationIgnored private var deadline: Task<Void, Never>?
 
-    init(origin: String?, uncertain: @escaping () -> Void, send: @escaping (Request) throws -> Void) {
+    init(origin: String?, label: String? = nil, uncertain: @escaping () -> Void,
+         send: @escaping (Request) throws -> Void) {
+        title = label ?? "This Mac"
         // The submitted coordinator is a validated canonical origin. Keep the
         // explicit port visible to distinguish coordinators on the same host.
         owner = origin?.components(separatedBy: "://").last ?? "This Mac"

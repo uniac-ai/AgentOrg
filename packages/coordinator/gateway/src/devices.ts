@@ -66,6 +66,14 @@ const deviceId = (id: unknown): id is string =>
   typeof id === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id);
 
+// Only the public device row contributes to the label. Its saved spelling survives
+// independently of provider and computer revocation, even if a shorter prefix frees up.
+const macPrefix = "Mac · ";
+const shortest = macPrefix.length + 6;
+const macLabel = (id: string) => macPrefix + id.replaceAll("-", "").toUpperCase();
+export const matchesMac = (id: string, name: string) =>
+  name.length >= shortest && macLabel(id).startsWith(name);
+
 function validDevice(item: unknown): item is Device {
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
   const row = item as Record<string, unknown>;
@@ -215,6 +223,17 @@ export class Devices {
 
   stage(row: Pending) {
     this.add([{ ...row, proof: sign(null, staged(row), this.#key).toString("base64url") }]);
+  }
+
+  macName(id: string) {
+    // Pending providers reserve their name before asynchronous registration begins.
+    const used = new Set(this.#records.map((row) => row.name));
+    const label = macLabel(id);
+    for (let end = shortest; end <= label.length; end++) {
+      const name = label.slice(0, end);
+      if (!used.has(name)) return name;
+    }
+    throw denied();
   }
 
   list() {

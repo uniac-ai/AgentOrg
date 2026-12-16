@@ -69,9 +69,9 @@ struct LauncherReplies {
                 throw LauncherReply.Reason.startup
             }
             line.removeAll(keepingCapacity: true)
-            if fields.count == 3, fields["event"] == "ready",
+            if fields.count == (fields["label"] == nil ? 3 : 4), fields["event"] == "ready",
                let port = fields["port"], let ticket = fields["ticket"],
-               let dashboard = Dashboard(port: port, ticket: ticket) {
+               let dashboard = Dashboard(port: port, ticket: ticket, label: fields["label"]) {
                 emit(.ready(dashboard))
             } else if let reply = WorkFolders.Reply(fields) {
                 emit(.folders(reply))

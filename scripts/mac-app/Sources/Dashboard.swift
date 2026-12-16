@@ -7,11 +7,20 @@ final class Dashboard {
 
     let bootstrap: URL
     let port: Int
+    private(set) var label: String?
     private let root: String
     private var ticket: String?
     private var active = true
 
-    init?(port: String, ticket: String) {
+    init?(port: String, ticket: String, label: String? = nil) {
+        if let label {
+            let prefix = "Mac · "
+            let suffix = label.dropFirst(prefix.count)
+            guard label.hasPrefix(prefix), (6...32).contains(suffix.utf8.count),
+                  suffix.allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isLowercase })
+            else { return nil }
+        }
+        self.label = label
         guard let number = Int(port), String(number) == port,
               (1024...65535).contains(number), number != 7731,
               ticket.utf8.count == 43, ticket.allSatisfy({
@@ -62,6 +71,7 @@ final class Dashboard {
     func invalidate() {
         active = false
         ticket = nil
+        label = nil
     }
 }
 
