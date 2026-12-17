@@ -13,19 +13,19 @@ import {
   XIcon,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { USAGE } from "../app.tsx";
-import { api, go, openSettings, useRoute, useSettings } from "../data.ts";
+import { api, go, openSettings, useConnection, useRoute, useSettings } from "../data.ts";
 import { Button } from "../ui/button.tsx";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip.tsx";
 import { AllChatsProvider, useAllChats } from "./all-chats.tsx";
 import { BuildDialog } from "./build.tsx";
 import { BuildingProvider } from "./building.tsx";
 import { ChatPage } from "./chat-page.tsx";
-import { ChatsProvider, useChats } from "./chats.tsx";
+import { ChatsProvider } from "./chats.tsx";
 import { ComputerViews } from "./computer.tsx";
 import { ComputersProvider } from "./computers.tsx";
 import { Layer } from "./layer.tsx";
 import { LoginProvider, type LoginStatus, SignInBanner } from "./login.tsx";
+import { USAGE } from "./notice.ts";
 import { Offline, useOffline } from "./offline.tsx";
 import { SIDE_PART } from "./page-frame.tsx";
 import { PresenceProvider } from "./presence.tsx";
@@ -84,8 +84,8 @@ export function FixedShell({
 
 /**
  * One place: an icon alone, in a box of its `size`. Its label shows on its `side` while the pointer
- * rests on it or the keyboard is on it, fading in and out. On a phone each label sits under its
- * icon instead.
+ * rests on it or the keyboard is on it. In a single pane each label sits under its icon.
+ * The tooltip portal lives outside the frame, so it takes the same layout decision explicitly.
  */
 function Place({
   label,
@@ -100,15 +100,16 @@ function Place({
   label: string;
   /** What a screen reader is told, where it is more than the label. */
   name?: string;
-  side: "top" | "bottom";
+  side: "top" | "bottom" | false;
   /** Square and small in the strip; along the foot larger, a little less tall than wide. */
   size: "size-8" | "h-9 w-11";
   current: boolean;
   onClick(): void;
   children: React.ReactNode;
 } & Omit<React.ComponentProps<"button">, "name">) {
+  const [hint, setHint] = useState(false);
   return (
-    <Tooltip>
+    <Tooltip open={!!side && hint} onOpenChange={setHint}>
       <TooltipTrigger asChild>
         <button
           type="button"
@@ -123,9 +124,9 @@ function Place({
         </button>
       </TooltipTrigger>
       <TooltipContent
-        side={side}
+        side={side || "top"}
         sideOffset={6}
-        className="max-sm:hidden data-[state=instant-open]:animate-in data-[state=instant-open]:fade-in-0 data-[state=instant-open]:zoom-in-95"
+        className="data-[state=instant-open]:animate-in data-[state=instant-open]:fade-in-0 data-[state=instant-open]:zoom-in-95"
       >
         {label}
       </TooltipContent>
@@ -158,7 +159,7 @@ const onApple = () => {
  * A sideways scroll over the rows or the page's list goes to the next place in the row, or the one
  * before it: one place a gesture, however long it runs on. A scroll up or down is the list's own.
  */
-function Places() {
+function Places({ split }: { split: boolean }) {
   const route = useRoute();
   const screen = useRef(route.screen);
   screen.current = route.screen;
@@ -227,7 +228,7 @@ function Places() {
       <div className="flex h-[var(--strip)] shrink-0 items-center justify-end pr-2.5 phone:contents">
         <Place
           label="Search"
-          side="bottom"
+          side={split && "bottom"}
           size="size-8"
           current={false}
           aria-haspopup="dialog"
@@ -247,7 +248,7 @@ function Places() {
           <Place
             label="Chat"
             name={unread > 0 ? `Chat, ${unread} new` : "Chat"}
-            side="top"
+            side={split && "top"}
             size="h-9 w-11"
             current={route.screen === "chat"}
             onClick={() => go({ screen: "chat" })}
@@ -266,7 +267,7 @@ function Places() {
           </Place>
           <Place
             label="Team"
-            side="top"
+            side={split && "top"}
             size="h-9 w-11"
             current={route.screen === "team"}
             onClick={() => go({ screen: "team" })}
@@ -277,7 +278,7 @@ function Places() {
         {/* Settings is a window over the place, not a place: it is never the current one. */}
         <Place
           label="Settings"
-          side="top"
+          side={split && "top"}
           size="h-9 w-11"
           current={false}
           aria-haspopup="dialog"
@@ -324,7 +325,7 @@ function Collapse() {
   return (
     <div
       data-side
-      className={`absolute top-2.5 left-[calc(var(--corner)+10px)] z-10 hidden @min-[56rem]/app:block away:z-40 ${SIDE_PART}`}
+      className={`absolute top-2.5 left-[calc(var(--corner)+10px)] z-10 hidden wide:block away:z-40 ${SIDE_PART}`}
     >
       <Place
         label={collapsed ? "Show list" : "Hide list"}
@@ -340,45 +341,25 @@ function Collapse() {
   );
 }
 
-/**
- * The shell's one bar, where it lies over nothing. Beside what is chosen it is over the foot of the
- * page's list, above the row of places: a list ends well above it. It is no wider than the list, its
- * words cut, so its link and its close stay whole. Where the page holds one thing at a time it is
- * beside the row of places, short of the chat's tab; with the chat open there is no room there, and
- * it is above the places as beside a list, where a page with the chat over it ends well above it.
- * With the list put away it goes with it, and is over the list's foot again while that is looked
- * at. On a phone it has a row of its own along the top, above the page. It holds the plan's notice,
- * once, until it is dismissed (being offline is the notice at the top).
- */
+/** Above the desktop places, or in a row of its own above a single pane. */
 function ShellBar({ notice, dismiss }: Required<Notice>) {
-  const chats = useChats();
-  const route = useRoute();
-  // On the chat page there is no chat in the layer to leave room for.
-  const open = chats.open && route.screen !== "chat";
   if (!notice) return null;
-  const at = open
-    ? "bottom-[calc(var(--foot)+6px)] left-3 max-w-[calc(var(--side)-24px)]"
-    : "bottom-2.5 left-[calc(var(--side)+12px)] max-w-[calc(100%-var(--side)-12px-var(--inset)-var(--tab-open)-var(--gap))] @min-[56rem]/app:bottom-[calc(var(--foot)+6px)] @min-[56rem]/app:left-3 @min-[56rem]/app:max-w-[calc(var(--side)-24px)]";
   return (
     <div
       role="status"
       data-side
-      className={`window absolute z-20 flex h-10 ${at} items-center gap-3 rounded-full bg-[var(--raised)] pr-1.5 pl-4 text-[13px] shadow-lg away:z-40 ${SIDE_PART} phone:relative phone:inset-auto phone:mx-3 phone:my-2 phone:max-w-none phone:shrink-0`}
+      className={`window absolute z-20 flex h-10 bottom-[calc(var(--foot)+6px)] left-3 max-w-[calc(var(--side)-24px)] items-center gap-3 rounded-full bg-[var(--raised)] pr-1.5 pl-4 text-[13px] shadow-lg away:z-40 ${SIDE_PART} phone:relative phone:inset-auto phone:mx-3 phone:my-2 phone:max-w-none phone:shrink-0`}
     >
-      <>
-        <span className="min-w-0 flex-1 truncate">You're using your ChatGPT plan</span>
-        <a
-          href={USAGE}
-          target="_blank"
-          rel="noreferrer"
-          className="shrink-0 text-muted-foreground underline underline-offset-2 hover:text-foreground"
-        >
-          Manage usage
-        </a>
-        <Button variant="ghost" size="icon-xs" aria-label="Dismiss" onClick={dismiss}>
-          <XIcon />
-        </Button>
-      </>
+      <span className="min-w-0 flex-1 truncate">You're using your ChatGPT plan</span>
+      <a
+        {...USAGE.link}
+        className="shrink-0 text-muted-foreground underline underline-offset-2 hover:text-foreground"
+      >
+        {USAGE.label}
+      </a>
+      <Button variant="ghost" size="icon-xs" aria-label="Dismiss" onClick={dismiss}>
+        <XIcon />
+      </Button>
     </div>
   );
 }
@@ -406,7 +387,8 @@ const moving = () => !!document.querySelector('nav[aria-label="Main"]')?.getAnim
  * first thing Tab comes to. A touch looks at it by a swipe in from the left edge, until a touch
  * past it or another place is gone to.
  */
-function usePeek(collapsed: boolean, side: number) {
+function usePeek(list: "single" | "open" | "collapsed", side: number) {
+  const collapsed = list === "collapsed";
   const route = useRoute();
   const [peek, setPeek] = useState(false);
   const held = useRef({ pointer: false, keys: false, touch: false });
@@ -441,16 +423,18 @@ function usePeek(collapsed: boolean, side: number) {
   const near = (x: number) => x <= wide.current + PAST;
   // What has it as the list is put away or brought back is said in that same render: the list is
   // never drawn put away and not looked at when it is, so it does not start to go.
-  const [was, setWas] = useState(collapsed);
-  if (was !== collapsed) {
-    setWas(collapsed);
+  const [was, setWas] = useState(list);
+  if (was !== list) {
+    setWas(list);
     const by = held.current;
     by.touch = false;
     // Put away from the keyboard, it is still where the keyboard is.
     by.keys = collapsed && keyed(document.activeElement);
-    // Put away by a press on it, it is still under the pointer.
+    // A press that hides an open list keeps it under the pointer. Returning
+    // from one pane restores a preference, independent of the last press.
     by.pointer =
       collapsed &&
+      was === "open" &&
       !opened.current &&
       !keyboard.current &&
       pressed.current !== undefined &&
@@ -561,7 +545,8 @@ function usePeek(collapsed: boolean, side: number) {
 
 function Frame({ notice, dismiss }: Required<Notice>) {
   const route = useRoute();
-  const collapsed = useCollapsed();
+  const connection = useConnection();
+  const hidden = useCollapsed();
   // Where a page has its list beside what is chosen, the side is as wide as the person chose,
   // within what the frame, measured, has room for; narrower, the frame is laid out as it starts.
   useKeptSide();
@@ -569,7 +554,9 @@ function Frame({ notice, dismiss }: Required<Notice>) {
   useLayoutEffect(() => setRoom(width), [width]);
   const chosen = useSide();
   const side = split ? chosen : SIDE.start;
-  const peek = usePeek(collapsed, side);
+  const list = split ? (hidden ? "collapsed" : "open") : "single";
+  const collapsed = list === "collapsed";
+  const peek = usePeek(list, side);
   const openedAway = useOpenedAway();
   // Out of reach, all of it is under the notice: the keyboard doesn't reach it either.
   const offline = useOffline();
@@ -579,6 +566,7 @@ function Frame({ notice, dismiss }: Required<Notice>) {
     <>
       <div
         inert={offline || undefined}
+        data-layout={split ? "split" : "single"}
         className="@container/app flex h-full min-h-0 w-full flex-col bg-[var(--canvas)] text-[15px] leading-[1.5] text-foreground"
       >
         <SignInBanner />
@@ -586,6 +574,7 @@ function Frame({ notice, dismiss }: Required<Notice>) {
         <div
           ref={shell}
           data-shell
+          data-shell-ready={connection === "open" ? "true" : undefined}
           data-collapsed={collapsed || undefined}
           data-peek={peek || undefined}
           data-instant={openedAway || undefined}
@@ -593,11 +582,15 @@ function Frame({ notice, dismiss }: Required<Notice>) {
           className="@container/app relative flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-[var(--ground)]"
         >
           <Collapse />
-          <Places />
+          <Places split={split} />
           <ShellBar notice={notice} dismiss={dismiss} />
           <main className="@container/main relative min-h-0 flex-1">
-            {route.screen === "chat" && <ChatPage agent={route.agent} />}
-            {route.screen === "team" && <TeamPage agent={route.agent} tab={route.tab} />}
+            {route.screen === "chat" && (
+              <ChatPage agent={route.agent} split={split} room={width - (collapsed ? 0 : side)} />
+            )}
+            {route.screen === "team" && (
+              <TeamPage agent={route.agent} tab={route.tab} split={split} />
+            )}
           </main>
           {/* Over the page and the frame's rows: the one layer, with the chat. */}
           <Layer />

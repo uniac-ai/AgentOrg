@@ -3,10 +3,9 @@ import { api, useConnection, useLoad } from "./data.ts";
 import type { LoginStatus } from "./fixed/login.tsx";
 import { Offline, useOffline } from "./fixed/offline.tsx";
 import { CopyCommand } from "./fixed/parts.tsx";
+import { PlanNotice } from "./fixed/plan.tsx";
 import { FixedShell } from "./fixed/shell.tsx";
 
-/** Where ChatGPT shows the person's plan usage. */
-export const USAGE = "https://chatgpt.com/settings/usage";
 /** The person's store key that says the plan notice was shown. */
 const PLAN_NOTICE = "ui/plan-notice";
 
@@ -17,10 +16,7 @@ export function App() {
   return <SignedIn />;
 }
 
-/**
- * This tab's own sign-in ended. Rare, since a tab stays signed in across restarts: it says what
- * happened and hands over the one command that gives a new link.
- */
+/** A tab can lose its sign-in on desktop, a paired frontend or the command line. */
 function SignedOut() {
   return (
     <div
@@ -33,10 +29,15 @@ function SignedOut() {
         className="flex max-w-[420px] flex-col items-center gap-4 px-6 text-center"
       >
         <h1 className="text-[22px] font-semibold tracking-tight">AgentOrg</h1>
-        <p className="text-[15px] text-muted-foreground">
-          This tab is no longer signed in. Run this for a new sign-in link.
+        <p className="text-[15px] text-balance text-muted-foreground">
+          This tab is no longer signed in. Open the dashboard again from AgentOrg.
         </p>
-        <CopyCommand command="agentorg open" />
+        <fieldset aria-labelledby="cli-label" className="flex flex-col items-center gap-1.5">
+          <span id="cli-label" className="text-[13px] text-muted-foreground">
+            For command-line users
+          </span>
+          <CopyCommand command="agentorg open" />
+        </fieldset>
       </main>
     </div>
   );
@@ -53,7 +54,8 @@ function SignedIn() {
   const offline = useOffline();
   // Unbound (or unreachable): nothing to sign in to, and no account row.
   const status = login.error ? undefined : login.value;
-  const signedIn = status?.state === "signed_in";
+  const [planSignedIn, reportPlan] = useState(false);
+  const signedIn = status?.state === "signed_in" || planSignedIn;
   const [notice, setNotice] = useState(false);
   const told = useRef(false);
   useEffect(() => {
@@ -70,17 +72,9 @@ function SignedIn() {
       .catch(() => {});
   }, [signedIn]);
   if (!login.loaded) return offline ? <Offline /> : null;
-  return <FixedShell login={status} notice={notice} dismiss={() => setNotice(false)} />;
-}
-
-/** Whether `on` has held for a moment: a quick connection shows nothing in between. */
-export function useWaited(on: boolean, ms = 400): boolean {
-  const [waited, setWaited] = useState(false);
-  useEffect(() => {
-    setWaited(false);
-    if (!on) return;
-    const timer = setTimeout(() => setWaited(true), ms);
-    return () => clearTimeout(timer);
-  }, [on, ms]);
-  return waited;
+  return (
+    <PlanNotice.Provider value={reportPlan}>
+      <FixedShell login={status} notice={notice} dismiss={() => setNotice(false)} />
+    </PlanNotice.Provider>
+  );
 }

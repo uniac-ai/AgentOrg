@@ -33,8 +33,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { writeWebArchive } from "../../../scripts/release-archive.mjs";
 
-const root = new URL("../../..", import.meta.url).pathname;
+const root = fileURLToPath(new URL("../../..", import.meta.url));
 const BUNDLED = [
   "wire",
   "sdk",
@@ -174,7 +176,7 @@ try {
     copyFileSync(join(root, "packages/shell/NOTICE"), join(work, "frontend", "NOTICE"));
     mkdirSync(destination, { recursive: true });
     const file = join(destination, `agentorg-frontend-${release}.tgz`);
-    execFileSync("tar", ["-czf", file, "-C", work, "frontend"]);
+    await writeWebArchive(work, "frontend", file);
     console.log(file);
     rmSync(work, { recursive: true, force: true });
     process.exit(0);

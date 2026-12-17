@@ -35,18 +35,22 @@ const wiring = async (person: Person, actor: string) =>
 test("first run makes the programs once, connected to each other, with no installer", async (t) => {
   const s = await open(t);
   const { person, ran, app } = await s.start();
-  const { chatgpt, agents, mcp, computer, management } = ran as NonNullable<typeof ran>;
-  for (const id of [chatgpt, agents, mcp, computer, management])
+  const { chatgpt, placement, executor, mcp, computer, management } = ran as NonNullable<
+    typeof ran
+  >;
+  for (const id of [chatgpt, placement, executor, mcp, computer, management])
     assert.ok(id && app.hub.connected(id));
-  assert.deepEqual(await wiring(person, agents as string), [
-    "actors hub.actors",
-    `model ${chatgpt}.session`,
-  ]);
+  assert.deepEqual(await wiring(person, executor as string), [`model ${chatgpt}.session`]);
+  const routes = await wiring(person, placement);
+  assert.equal(routes.length, 2);
+  for (const name of ["execution", "capabilities"])
+    assert(routes.some((line) => line.endsWith(` ${executor}.${name}`)));
   assert.deepEqual(await wiring(person, mcp as string), ["actors hub.actors"]);
   const person_ = await wiring(person, "person");
   for (const expected of [
     `login ${chatgpt}.login`,
     `agents ${management}.agents`,
+    `placement ${placement}.placement`,
     `connections ${management}.connections`,
     `skills ${management}.skills`,
   ])
@@ -67,7 +71,7 @@ test("first run makes the programs once, connected to each other, with no instal
     1,
   );
   // Each credential is the person's to keep: readable only by this user.
-  for (const name of ["chatgpt", "agents", "mcp", "management"]) {
+  for (const name of ["chatgpt", "placement", "executor", "mcp", "management"]) {
     const { mode } = statSync(join(s.home, "programs", `${name}.identity`));
     assert.equal(mode & 0o777, 0o600);
   }
@@ -75,8 +79,14 @@ test("first run makes the programs once, connected to each other, with no instal
   await s.stop();
   const again = await s.start();
   assert.deepEqual(
-    [again.ran?.chatgpt, again.ran?.agents, again.ran?.mcp, again.ran?.management],
-    [chatgpt, agents, mcp, management],
+    [
+      again.ran?.chatgpt,
+      again.ran?.placement,
+      again.ran?.executor,
+      again.ran?.mcp,
+      again.ran?.management,
+    ],
+    [chatgpt, placement, executor, mcp, management],
   );
   assert.equal(
     (await again.person.call<{ providers: unknown[] }>("agents", "providers")).providers.length,

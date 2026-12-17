@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -171,12 +172,56 @@ test("install.sh records the channel named, else the one recorded, else next for
   }
 });
 
+test("install.sh leaves executor-owned homes and the installed release untouched, even during update recovery", async (t) => {
+  const registry = "programs/agents/agents.json";
+  for (const [mode, link] of [
+    ["update", undefined],
+    ["interrupted", undefined],
+    ["install", undefined],
+    ["update", registry],
+    ["interrupted", "programs"],
+  ] as const) {
+    let root = "";
+    let entry = "";
+    const account = (dir: string) => {
+      root = join(dir, ".agentorg");
+      const home =
+        mode === "interrupted" ? join(root, "update-backup", "home") : join(root, "home");
+      entry = join(home, link ?? registry);
+      mkdirSync(dirname(entry), { recursive: true });
+      if (link) symlinkSync("missing", entry);
+      else writeFileSync(entry, "preserve");
+      if (mode !== "install") {
+        mkdirSync(join(root, "app"));
+        symlinkSync("0.0.1", join(root, "app", "current"));
+        writeFileSync(join(root, "channel"), "latest\n");
+      }
+    };
+    const args = mode === "install" ? [] : ["--update"];
+    const result = await install(t, { account }, "--app", pinned, "--channel", "next", ...args);
+    assert.equal(result.code, 1, mode);
+    assert.equal(
+      result.stderr,
+      "This home contains executor-owned agents. Preserve it and start the coordinator in a new home.\n",
+      mode,
+    );
+    assert.equal(result.channel, mode === "install" ? undefined : "latest\n");
+    if (link) assert.equal(readlinkSync(entry), "missing");
+    else assert.equal(readFileSync(entry, "utf8"), "preserve");
+    assert.equal(existsSync(join(root, "home")), mode !== "interrupted");
+    if (mode !== "install") assert.equal(readlinkSync(join(root, "app", "current")), "0.0.1");
+  }
+});
+
 test("install.sh --back refuses where it didn't install AgentOrg, no update kept a step, the step's home isn't whole, or with --update", async (t) => {
   const installed =
     (step?: { version: string; whole: boolean; core?: false }) => (account: string) => {
       const root = join(account, ".agentorg");
       mkdirSync(join(root, "app", "0.0.41"), { recursive: true });
       symlinkSync("0.0.41", join(root, "app", "current"));
+      // Going back uses the saved home. The running home's registry must not block it.
+      mkdirSync(join(root, "home", "programs", "agents"), { recursive: true });
+      writeFileSync(join(root, "home", "programs", "agents", "agents.json"), "{}");
       if (!step) return;
       const cli = join(
         root,

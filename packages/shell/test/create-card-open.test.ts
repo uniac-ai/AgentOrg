@@ -3,7 +3,7 @@
 // real browser over the stand-in gateway.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { detail, edge, open, startFrom, withBrowser, withGateway } from "./build-kit.ts";
+import { badge, detail, edge, open, startFrom, withBrowser, withGateway } from "./build-kit.ts";
 import {
   arrow,
   card,
@@ -97,12 +97,35 @@ test(
     await still(page);
     assert.ok((await boxOf(tab(page))).x + hidden.width <= right + 0.5, "back under the card");
 
-    // With the keyboard on it, the same.
-    await window_.getByRole("button", { name: "Create", exact: true }).focus();
+    // The provider sits below Create, aligned with the template. Tab reaches it before the edge.
+    const submit = window_.getByRole("button", { name: "Create", exact: true });
+    const provider = window_.getByRole("combobox", { name: "Execution provider", exact: true });
+    assert.equal(await provider.getAttribute("title"), "Willow");
+    const action = await boxOf(submit);
+    const picker = await boxOf(provider);
+    assert.equal(picker.x, (await boxOf(badge(page))).x);
+    assert.ok(picker.y >= action.y + action.height);
+    assert.ok(Math.abs(action.x + action.width / 2 - (was.x + was.width / 2)) < 1);
+    await submit.focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await provider.evaluate((e) => e === document.activeElement), true);
     await page.keyboard.press("Tab");
     assert.equal(await edge(page).evaluate((e) => e === document.activeElement), true);
     await still(page);
     assert.ok(Math.abs((await boxOf(tab(page))).x + hidden.width - (right + 14)) < 0.5);
+    await page.keyboard.press("Enter");
+    await wide(page, 800);
+    assert.equal(await edge(page).getAttribute("aria-expanded"), "true");
+    assert.equal(await edge(page).evaluate((e) => e === document.activeElement), true);
+    await page.keyboard.press("Space");
+    await wide(page, 440);
+    assert.equal(await edge(page).getAttribute("aria-expanded"), "false");
+    assert.equal(await edge(page).evaluate((e) => e === document.activeElement), true);
+    assert.deepEqual(await boxOf(card(page)), was);
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await provider.evaluate((e) => e === document.activeElement), true);
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await submit.evaluate((e) => e === document.activeElement), true);
     await page.close();
   }),
 );
@@ -117,6 +140,8 @@ test(
       await boxOf(close(page)),
       await boxOf(edge(page)),
     ];
+    const base = window_.getByRole("combobox", { name: "Base", exact: true });
+    assert.equal(await base.count(), 0);
     const grew = await listen(page);
     await edge(page).click();
     assert.equal(await edge(page).getAttribute("aria-expanded"), "true");
@@ -245,12 +270,18 @@ test(
     await startFrom(page, "Empty");
     assert.equal(await detail(page).getByRole("listitem").count(), 0);
     await detail(page).getByText("Nothing yet.").waitFor();
+    // Empty offers a choice of bases. The 32px row and its 12px gap keep the card centred.
+    const row = await boxOf(base);
+    assert.equal(row.height, 32);
+    const added = row.height + 12;
+    const empty = await boxOf(card(page));
+    assert.deepEqual(empty, { ...now, y: now.y - added / 2, height: now.height + added });
 
     // Pressed again it closes: the name card alone, back in the page's middle, no shadow left.
     await edge(page).click();
     assert.equal(await edge(page).getAttribute("aria-expanded"), "false");
     await wide(page, 440);
-    assert.deepEqual(await boxOf(card(page)), was);
+    assert.deepEqual(await boxOf(card(page)), { ...empty, x: was.x });
     assert.equal(await detail(page).count(), 0);
     assert.equal(await window_.locator("#create-detail > span[aria-hidden]").count(), 0);
     // Once it has closed it is not drawn behind the card.
@@ -265,6 +296,9 @@ test(
     await window_.waitFor({ state: "detached" });
     await create(page);
     assert.equal(await edge(page).getAttribute("aria-expanded"), "false");
+    assert.equal(await badge(page).getAttribute("aria-label"), "Template: Assistant");
+    assert.equal(await base.count(), 0);
+    assert.deepEqual(await boxOf(card(page)), was);
     assert.deepEqual(await boxOf(window_), was);
     await page.close();
   }),

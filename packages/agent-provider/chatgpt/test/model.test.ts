@@ -655,8 +655,9 @@ test("a key set that fails, or a key OpenAI rotated, doesn't stop sign-in for go
     s.call("login", "complete", { callbackUrl: await s.fake.authorize(first) }),
     { code: "unavailable" },
   );
-  // The failed attempt registered a client id that was never kept, so this is a new one.
+  // Registration survives a failed exchange so retry does not register another client.
   await signIn(s);
+  assert.equal(s.fake.clients.size, 1);
   assert.equal((await s.call("login", "status")).state, "signed_in");
   await s.fake.rotateKey();
   await s.call("login", "logout");

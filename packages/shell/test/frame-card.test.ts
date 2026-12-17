@@ -1,12 +1,11 @@
 // The page on the ground, in a real browser over the stand-in gateway: wider than a phone, its list
 // at the left on the ground itself, between the frame's strip and its row of places, and what it
 // shows in a card beside it, 6 px from the window's top and side and 12 from its foot, with a 1 px
-// line, 14 px corners and a slight shadow. Narrower than both side by side, the card is alone
-// between the strip and the row. With the list put away the card has the window, and the frame's
-// left side comes back over it while it is looked at. On a phone there is no card.
+// line, 14 px corners and a slight shadow. With the list put away the card widens in place.
+// Below the split threshold the single pane ends at the bottom navigation.
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { browser, type Gateway, SESSION, withBrowser, withGateway } from "./build-kit.ts";
 
 withBrowser();
@@ -83,6 +82,101 @@ const light = (page: Page) =>
   page.evaluate(() => {
     document.documentElement.dataset.theme = "light";
   });
+const windowControls = (page: Page) =>
+  page.evaluate(() => {
+    document.documentElement.style.setProperty("--corner", "88px");
+    document.documentElement.setAttribute("data-window-controls", "");
+  });
+async function corners(card: Locator, topLeft: string, rest = "14px") {
+  const radii = await card.evaluate((node) => {
+    const style = getComputedStyle(node);
+    return [
+      style.borderTopLeftRadius,
+      style.borderTopRightRadius,
+      style.borderBottomRightRadius,
+      style.borderBottomLeftRadius,
+    ];
+  });
+  assert.deepEqual(radii, [topLeft, rest, rest, rest]);
+}
+
+for (const screen of ["team", "chat"]) {
+  test(
+    `${screen} with no agents keeps its card through collapse, pointer and keyboard peek and resize`,
+    withGateway(async (gateway) => {
+      gateway.agents.clear();
+      gateway.notes.set("ui/list-collapsed", true);
+      const page = await open(gateway, 1200, 900, `#/${screen}`);
+      const list = page.locator("main [data-list]");
+      const card = page.locator("main [data-list] + div");
+      const handle = page.getByRole("separator", { name: "List width" });
+      await list.getByText(screen === "team" ? "No agents" : "No chats", { exact: true }).waitFor();
+      await away(page);
+      await page.locator("[data-shell]:not([data-instant])").waitFor();
+      assert.equal(await card.count(), 1);
+      assert.equal(await card.locator(":scope > *").count(), 0);
+      const full = { x: 6, y: 6, width: 1188, height: 882 };
+      assert.deepEqual(await card.boundingBox(), full);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      assert.equal(await handle.count(), 0);
+      await corners(card, "14px");
+      await windowControls(page);
+      await corners(card, "8px");
+
+      await page.mouse.move(8, 300);
+      await looked(page);
+      assert.deepEqual((await side(page)).list, [0, 0, 300, 900]);
+      assert.deepEqual(await card.boundingBox(), full);
+      await corners(card, "8px");
+      await page.mouse.move(720, 300);
+      await away(page);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      await page.keyboard.press("Tab");
+      await looked(page);
+      assert.equal(await page.locator(":focus").getAttribute("aria-label"), "Show list");
+      assert.deepEqual((await side(page)).list, [0, 0, 300, 900]);
+      assert.deepEqual(await card.boundingBox(), full);
+      await page.keyboard.press("Enter");
+      await handle.waitFor();
+      assert.equal(await card.locator(":scope > *").count(), 0);
+      assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 894, height: 882 });
+      await corners(card, "14px");
+
+      await page.getByRole("button", { name: "Hide list" }).click();
+      await page.mouse.move(720, 300);
+      await away(page);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      for (const width of [895, 640, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await card.waitFor({ state: "detached" });
+        assert.equal((await list.boundingBox())?.width, width);
+        assert.equal(await handle.count(), 0);
+        assert.equal(await page.getByRole("button", { name: /^(Hide|Show) list$/ }).count(), 0);
+      }
+      await page.setViewportSize({ width: 896, height: 900 });
+      await card.waitFor();
+      await away(page);
+      assert.deepEqual((await side(page)).list, [-324, 0, 300, 900]);
+      assert.deepEqual(await card.boundingBox(), { x: 6, y: 6, width: 884, height: 882 });
+      await corners(card, "8px");
+
+      // The banner takes the corner while it is present. The card stays collapsed.
+      const banner = page.getByRole("region", { name: "Set up" });
+      gateway.setAccount("signed_out");
+      await banner.waitFor();
+      assert.deepEqual(await card.boundingBox(), { x: 6, y: 54, width: 884, height: 834 });
+      await corners(card, "14px");
+      gateway.setAccount("signed_in");
+      await banner.waitFor({ state: "detached" });
+      await corners(card, "8px");
+
+      // Reserving the same horizontal space alone does not change a browser's card.
+      await page.evaluate(() => document.documentElement.removeAttribute("data-window-controls"));
+      await corners(card, "14px");
+      await page.close();
+    }),
+  );
+}
 
 test(
   "wide, the list is on the ground at the left, 300 wide under the frame's rows, and the conversation is a card beside it, 6 from the window's top and side and 12 from its foot, with a thin line, 14 px corners and a slight shadow, in dark and in light",
@@ -124,26 +218,64 @@ test(
   }),
 );
 
-test(
-  "narrower than a list beside a conversation, each has the page: the list across it under the frame's rows, the card between the strip and the row of places",
-  withGateway(async (gateway) => {
-    let page = await open(gateway, 800, 900, "#/chat");
-    let seen = await frame(page);
-    assert.deepEqual([seen.list, seen.card, seen.bar], [[0, 0, 800, 900], null, [0, 0, 300, 900]]);
-    await page.close();
-    page = await open(gateway, 800, 900, "#/chat/a-reviewer");
-    await opened(page);
-    seen = await frame(page);
-    assert.deepEqual(
-      [seen.list, seen.card, seen.bar, seen.corners],
-      [null, [6, 52, 788, 792], [0, 0, 300, 900], "14px"],
-    );
-    await page.close();
-  }),
-);
+for (const screen of ["chat", "team"]) {
+  test(
+    `${screen} switches navigation and detail together and keeps the Mac card height on collapse`,
+    withGateway(async (gateway) => {
+      const page = await open(gateway, 1120, 760, `#/${screen}/a-reviewer`);
+      const list = page.locator("main [data-list]");
+      const nav = page.getByRole("navigation", { name: "Main" });
+      const toggle = page.getByRole("button", { name: /^(Hide|Show) list$/ });
+      const card = page.locator("main > div > div").first();
+      const detail =
+        screen === "chat"
+          ? page.getByRole("region", { name: "Conversation with Reviewer" })
+          : page.getByRole("heading", { name: "Reviewer", exact: true });
+      await detail.waitFor();
+      await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+      await windowControls(page);
+      assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 814, height: 742 });
+      await corners(card, "14px");
+      for (const width of [895, 800, 640, 639, 390, 895]) {
+        await page.setViewportSize({ width, height: 760 });
+        await list.waitFor({ state: "detached" });
+        assert.equal(await toggle.count(), 0);
+        assert.deepEqual(await nav.boundingBox(), { x: 0, y: 704, width, height: 56 });
+        assert.deepEqual(await card.boundingBox(), { x: 0, y: 0, width, height: 704 });
+        await corners(card, "0px", "0px");
+        assert.ok(await detail.isVisible());
+      }
+      // Even at the widest single pane, keyboard focus must not repeat an inline label.
+      const search = nav.getByRole("button", { name: "Search" });
+      await search.focus();
+      await search.getByText("Search").waitFor();
+      assert.equal(await page.getByRole("tooltip").count(), 0);
+      await page.setViewportSize({ width: 896, height: 760 });
+      await list.waitFor();
+      assert.deepEqual(await toggle.boundingBox(), { x: 98, y: 10, width: 32, height: 32 });
+      assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 590, height: 742 });
+      await toggle.click();
+      await page.mouse.move(600, 420);
+      await away(page);
+      const full = { x: 6, y: 6, width: 884, height: 742 };
+      assert.deepEqual(await card.boundingBox(), full);
+      await corners(card, "8px");
+      assert.ok(await detail.isVisible());
+      await page.mouse.move(6, 320);
+      await looked(page);
+      assert.deepEqual(await card.boundingBox(), full);
+      await corners(card, "8px");
+      await toggle.click();
+      await page.getByRole("separator", { name: "List width" }).waitFor();
+      assert.deepEqual(await card.boundingBox(), { x: 300, y: 6, width: 590, height: 742 });
+      await corners(card, "14px");
+      await page.close();
+    }),
+  );
+}
 
 test(
-  "the list is put away by the first button of the strip: it, Search, the row of places and the notice go off the window's left edge with the list, and what is chosen has the window as a card, 6 from each edge, on Chat and on Team; it is so when the page opens again, and the same button brings them all back; narrower than both side by side there is no such button",
+  "the list is put away by the first button of the strip: it, Search, the row of places and the notice go off the window's left edge with the list, and what is chosen widens in place on Chat and Team; it is so when the page opens again, and the same button brings them all back; narrower than both side by side there is no such button",
   withGateway(async (gateway) => {
     let page = await open(gateway, 1440, 900, "#/chat");
     await opened(page);
@@ -195,11 +327,11 @@ test(
     assert.deepEqual(Object.keys(gone), ["button", "rows", "list", "notice"]);
     for (const [part, box] of Object.entries(gone))
       assert.ok(box && (box[0] ?? 0) + (box[2] ?? 0) < 0, `${part} is off the window: ${box}`);
-    assert.deepEqual((await frame(page)).card, [6, 6, 1428, 888]);
+    assert.deepEqual((await frame(page)).card, [6, 6, 1428, 882]);
     // The conversation is as it is beside its list: it has no way back to one.
     assert.equal(await button("All chats").count(), 0);
     // Search still opens from its key.
-    await page.keyboard.press("Control+k");
+    await page.keyboard.press("ControlOrMeta+k");
     await page.getByRole("dialog", { name: "Search" }).waitFor();
     await page.keyboard.press("Escape");
     await page.getByRole("dialog", { name: "Search" }).waitFor({ state: "detached" });
@@ -236,7 +368,7 @@ test(
           4,
         ),
       ),
-      [6, 6, 1428, 888],
+      [6, 6, 1428, 882],
     );
     // The first thing Tab comes to is the button, which is back over the page with the rest for
     // as long as the keyboard is on it; pressed, it brings the list back for good.
@@ -256,7 +388,7 @@ test(
       .waitFor();
     await kept(false);
     // Where a window draws its own buttons over the page's top left, their room is left: the
-    // button is the first thing after it, and with the list away the card starts under them.
+    // toggle follows the controls, but the card keeps its full height.
     await page.evaluate(() => document.documentElement.style.setProperty("--corner", "80px"));
     assert.deepEqual(await boxOf("Hide list"), [90, 10, 32, 32]);
     await button("Hide list").click();
@@ -269,7 +401,7 @@ test(
           4,
         ),
       ),
-      [6, 52, 1428, 842],
+      [6, 6, 1428, 882],
     );
     await page.close();
     page = await open(gateway, 800, 900, "#/chat");
@@ -465,7 +597,7 @@ test(
     assert.deepEqual(await pressedStill(page), still);
     await looked(page);
     assert.deepEqual(await side(page), there);
-    assert.deepEqual((await frame(page)).card, [6, 6, 1428, 888]);
+    assert.deepEqual((await frame(page)).card, [6, 6, 1428, 882]);
     // Nor as the same button, pressed again, brings the list back for good: the card moves aside.
     assert.deepEqual(await pressedStill(page), still);
     await page.locator("[data-shell]:not([data-collapsed])").waitFor();

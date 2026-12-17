@@ -1,7 +1,7 @@
 // What an agent is made of, and the way to delete it: a sheet from the side of its page.
 import { ChevronRightIcon, MoreHorizontalIcon, PlusIcon, XIcon } from "lucide-react";
 import { useRef, useState } from "react";
-import { api, go, openSettings, type SettingsSection, useLoad } from "../data.ts";
+import { api, catalogVersion, go, openSettings, type SettingsSection, useLoad } from "../data.ts";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import {
@@ -34,12 +34,34 @@ import {
 } from "./data.ts";
 import { ConfirmDelete } from "./delete-dialog.tsx";
 import { Nothing, Section, TroubleDot, WhereIcon } from "./parts.tsx";
+import { usePlan } from "./plan.tsx";
 import { answersOf, type CatalogUnit, type Secrets, unitInput, type Values } from "./stack.ts";
 import { type Applied, replaceUnit, UnitWindow } from "./unit-window.tsx";
 import { useAgents } from "./watch.tsx";
 
 /** The picker's value for no model chosen: the provider's default. */
 const DEFAULT = "default";
+
+// An owner-only offer is scoped to one existing agent and one live Mac. Its provider
+// reference is used for Add only. It never enters the portable catalog or a draft.
+type Mac = { provider: string; name: string };
+type FolderSetup = {
+  folders: Mac[];
+  held?: { instance: string; name: string; available: boolean };
+};
+const permission = (agent: string, mac: string) =>
+  `Let ${agent} read and edit files in its own folder on ${mac}.`;
+const workFolder = (agent: string, mac: Mac): CatalogUnit => ({
+  provider: mac.provider,
+  providerName: mac.name,
+  id: "work-folder",
+  title: "Agent work folder",
+  description: permission(agent, mac.name),
+  once: true,
+  form: [],
+  needs: [],
+  gives: { slots: [{ name: "work_folder" }], skills: [], results: [] },
+});
 
 export function Setup({
   agent,
@@ -59,7 +81,7 @@ export function Setup({
             <DialogTitle className="text-[17px]">{agent.name}'s setup</DialogTitle>
             <DialogDescription className="sr-only">What {agent.name} is made of</DialogDescription>
           </DialogHeader>
-          <Made agent={agent} onLeave={onClose} />
+          <Made key={agent.agent} agent={agent} onLeave={onClose} />
           <div className="flex h-14 shrink-0 items-center border-t px-5">
             <Button
               variant="ghost"
@@ -101,12 +123,22 @@ function Made({ agent: entry, onLeave }: { agent: AgentEntry; onLeave(): void })
   const agent = last.current;
   const skills = useLoad(listSkills, [], [changed]).value;
   const connections = useLoad(listConnections, ["actors", "bindings"], [changed]).value;
+  const setup = useLoad(
+    async () => {
+      const stamp = catalogVersion();
+      const result = await api.call<FolderSetup>("$catalog", "units", { agent: id });
+      return { ...result, stamp, changed };
+    },
+    ["catalog"],
+    [id, changed],
+  ).value;
   const act = useAct();
   /** The unit being added, or changed with what it was built from. */
   const [editing, setEditing] = useState<{
     unit: CatalogUnit;
     values: Values;
     applied?: Applied;
+    folderFor?: Pick<AgentEntry, "agent" | "name">;
   }>();
   if (!agent) return <div className="flex-1" />;
 
@@ -140,6 +172,23 @@ function Made({ agent: entry, onLeave }: { agent: AgentEntry; onLeave(): void })
     (unit) =>
       !unit.once || !agent.units.some((a) => a.provider === unit.provider && a.unit === unit.id),
   );
+  // A change can arrive between the last render and the click. Only the exact offer
+  // still confirmed for the displayed agent and Mac can be sent to management.
+  const current = () =>
+    api.connection === "open" &&
+    setup?.stamp === catalogVersion() &&
+    setup.changed === changed &&
+    agent.agent === id &&
+    agent.name === entry.name &&
+    !act.busy;
+  const folders = current() && !setup?.held ? (setup?.folders ?? []) : [];
+  const target = editing?.folderFor !== undefined ? editing.unit : undefined;
+  const canSave = () =>
+    !target ||
+    (current() &&
+      editing?.folderFor?.agent === id &&
+      editing.folderFor.name === agent.name &&
+      folders.some((mac) => mac.provider === target.provider && mac.name === target.providerName));
   return (
     <div className="no-bar flex min-h-0 flex-1 flex-col gap-7 overflow-y-auto px-5 pb-5">
       {act.failed && (
@@ -152,16 +201,27 @@ function Made({ agent: entry, onLeave }: { agent: AgentEntry; onLeave(): void })
         action={
           <AddMenu
             label="Add a unit"
-            items={addable.map((unit) => ({ id: keyOf(unit), name: unit.title }))}
+            items={[
+              ...addable.map((unit) => ({ id: keyOf(unit), name: unit.title })),
+              ...folders.map((mac) => ({
+                id: mac.provider,
+                name: `Agent work folder${folders.length > 1 ? ` · ${mac.name}` : ""}`,
+              })),
+            ]}
             onPick={(key) => {
               const unit = addable.find((one) => keyOf(one) === key);
-              if (unit) setEditing({ unit, values: {} });
+              if (unit) return setEditing({ unit, values: {} });
+              const mac = folders.find((one) => one.provider === key);
+              if (mac && current())
+                setEditing({ unit: workFolder(agent.name, mac), values: {}, folderFor: entry });
             }}
           />
         }
       >
         <BuiltFrom
           units={agent.units}
+          agentName={agent.name}
+          folder={setup?.held}
           nameOf={(id) => connections?.find((c) => c.connection === id)?.name}
           onChange={(applied, unit) => setEditing({ unit, values: applied.values, applied })}
           onRemove={(applied) => change("removeUnit", { instance: applied.instance })}
@@ -173,8 +233,10 @@ function Made({ agent: entry, onLeave }: { agent: AgentEntry; onLeave(): void })
           agentName={agent.name}
           unit={editing.unit}
           values={editing.values}
+          target={target && { name: target.providerName, available: canSave() }}
           onClose={() => setEditing(undefined)}
           onSave={(values, secrets) => {
+            if (!canSave()) return;
             const { applied, unit } = editing;
             setEditing(undefined);
             if (applied) rebuild(applied, unit, values, secrets);
@@ -268,11 +330,15 @@ const keyOf = (unit: CatalogUnit) => `${unit.provider} ${unit.id}`;
  */
 function BuiltFrom({
   units,
+  agentName,
+  folder,
   nameOf,
   onChange,
   onRemove,
 }: {
   units: Applied[];
+  agentName: string;
+  folder: FolderSetup["held"];
   nameOf(connection: string): string | undefined;
   onChange(applied: Applied, unit: CatalogUnit): void;
   onRemove(applied: Applied): void;
@@ -285,7 +351,12 @@ function BuiltFrom({
         const unit = catalog.units.find(
           (u) => u.provider === applied.provider && u.id === applied.unit,
         );
-        const asksNothing = unit?.form.length === 0;
+        const mac = folder?.instance === applied.instance ? folder : undefined;
+        const line = mac
+          ? mac.available
+            ? permission(agentName, mac.name)
+            : `${mac.name} · Unavailable`
+          : unit?.form.length === 0 && unit.description;
         return (
           <li key={applied.instance} className="rounded-xl bg-card px-3 py-2.5 text-sm">
             <div className="flex items-center gap-2">
@@ -298,7 +369,7 @@ function BuiltFrom({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   {/* The dialog opens once the menu has closed, so the keyboard goes to it. */}
-                  {!asksNothing && (
+                  {!mac && unit?.form.length !== 0 && (
                     <DropdownMenuItem
                       disabled={!unit}
                       onSelect={() => unit && setTimeout(() => onChange(applied, unit), 0)}
@@ -310,9 +381,7 @@ function BuiltFrom({
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-            {asksNothing && unit.description && (
-              <div className="truncate text-[13px] text-muted-foreground">{unit.description}</div>
-            )}
+            {line && <div className="truncate text-[13px] text-muted-foreground">{line}</div>}
             {answersOf(applied.values, unit?.form ?? [], nameOf).map((line) => (
               <div key={line.id} className="flex min-w-0 gap-1.5 text-[13px]">
                 <span className="shrink-0 text-muted-foreground">{line.question}</span>
@@ -439,6 +508,7 @@ function McpRow({
 
 /** The agent's model, as its provider says it: there only while the agent runs. */
 function ModelPicker({ agent }: { agent?: string }) {
+  const plan = usePlan(agent ? { agent } : undefined);
   const [changed, setChanged] = useState(0);
   const act = useAct();
   const models = useLoad(
@@ -478,6 +548,9 @@ function ModelPicker({ agent }: { agent?: string }) {
           ))}
         </SelectContent>
       </Select>
+      {plan.state && plan.state !== "unsupported" && (
+        <div className="mt-1 text-xs text-muted-foreground">ChatGPT Plan</div>
+      )}
       {act.failed && (
         <p role="alert" className="mt-1 text-[13px] text-[var(--bad)]">
           {act.failed}

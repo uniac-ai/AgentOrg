@@ -2,11 +2,168 @@
 // and taking them off, and its model.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { withBrowser } from "./build-kit.ts";
+import { agentsRead, newTemplate, panel, plus, withBrowser } from "./build-kit.ts";
 import { openSetup } from "./design/samples.ts";
 import { box, open, state, withGateway } from "./pages-kit.ts";
 
 withBrowser();
+
+test(
+  "Create and Setup identify the same Macs when their folders appear in reverse order",
+  withGateway(async (gateway) => {
+    const first = "Mac · 7B42A1";
+    const second = "Mac · 7B42A1B";
+    gateway.setExecutors([
+      { executor: "one", revision: "r1", name: first },
+      { executor: "two", revision: "r2", name: second },
+    ]);
+    const team = await open(gateway, "#/team");
+    await agentsRead(team);
+    await plus(team).click();
+    const picker = panel(team).getByRole("combobox", { name: "Execution provider" });
+    assert.deepEqual(await picker.selectOption({ label: first }), ["one"]);
+    assert.deepEqual(await picker.selectOption({ label: second }), ["two"]);
+    await team.close();
+
+    gateway.setFolders("a-reviewer", [
+      { provider: "folder_two", name: second },
+      { provider: "folder_one", name: first },
+    ]);
+    const page = await open(gateway, "#/a/a-reviewer");
+    const sheet = await openSetup(page, "Reviewer");
+    await sheet.getByRole("button", { name: "Add a unit" }).click();
+    const folder = (label: string) =>
+      page.getByRole("menuitem", { name: `Agent work folder · ${label}`, exact: true });
+    await folder(first).waitFor();
+    await folder(second).click();
+    const review = page.getByRole("dialog", { name: "Reviewer's agent work folder" });
+    const permission = `Let Reviewer read and edit files in its own folder on ${second}.`;
+    await review.getByText(permission, { exact: true }).waitFor();
+    await review.getByRole("button", { name: "Cancel" }).click();
+    assert.ok(!gateway.calls.some((call) => call.method === "addUnit" || call.method === "create"));
+    await page.close();
+  }),
+);
+
+test(
+  "Setup confirms the selected Mac for one agent only, and a withdrawn folder needs Remove",
+  withGateway(async (gateway) => {
+    const agent = "a-reviewer";
+    const first = { provider: "folder_one", name: "Studio" };
+    const second = { provider: "folder_two", name: "Studio (2)" };
+    const page = await open(gateway, "#/a/a-reviewer");
+    const sheet = await openSetup(page, "Reviewer");
+    const add = sheet.getByRole("button", { name: "Add a unit" });
+    const folder = page.getByRole("menuitem", { name: /^Agent work folder/ });
+    const window = page.getByRole("dialog", { name: "Reviewer's agent work folder" });
+    const save = window.getByRole("button", { name: "Save" });
+    const grants = () => gateway.calls.filter((call) => call.method === "addUnit");
+    await add.click();
+    await page.getByRole("menu").waitFor();
+    assert.equal(await folder.count(), 0);
+    gateway.setFolders(agent, [first, second]);
+    await folder.nth(1).waitFor();
+    assert.deepEqual(await folder.allInnerTexts(), [
+      "Agent work folder · Studio",
+      "Agent work folder · Studio (2)",
+    ]);
+    await folder.first().click();
+    await window
+      .getByText("Let Reviewer read and edit files in its own folder on Studio.")
+      .waitFor();
+    await window.getByRole("button", { name: "Cancel" }).click();
+    await window.waitFor({ state: "detached" });
+    assert.equal(grants().length, 0);
+    await add.click();
+    await folder.nth(1).click();
+    const permission = "Let Reviewer read and edit files in its own folder on Studio (2).";
+    await window.getByText(permission, { exact: true }).waitFor();
+    assert.equal(await window.getByRole("textbox").count(), 0);
+    await window.getByRole("button", { name: "Fold Agent work folder" }).click();
+    await window.getByText(second.name, { exact: true }).waitFor();
+    await save.click();
+    await sheet.getByText(permission, { exact: true }).waitFor();
+    assert.equal(grants().length, 1);
+    assert.deepEqual(grants()[0]?.input, {
+      agent,
+      unit: { provider: second.provider, unit: "work-folder", values: {} },
+    });
+    const instance = gateway.agents.get(agent)?.units?.[0]?.instance;
+    assert.ok(instance);
+    gateway.setFolders(agent, [first]);
+    await sheet.getByText("Studio (2) · Unavailable", { exact: true }).waitFor();
+    await add.click();
+    await page.getByRole("menu").waitFor();
+    assert.equal(await folder.count(), 0);
+    await page.keyboard.press("Escape");
+    await page.getByRole("menu").waitFor({ state: "detached" });
+    await sheet.getByRole("button", { name: "Agent work folder options" }).click();
+    assert.deepEqual(await page.getByRole("menuitem").allInnerTexts(), ["Remove"]);
+    await page.getByRole("menuitem", { name: "Remove" }).click();
+    await sheet.getByText("Just the base").waitFor();
+    assert.deepEqual(gateway.calls.find((c) => c.method === "removeUnit")?.input, {
+      agent,
+      instance,
+    });
+    await add.click();
+    await page.getByRole("menuitem", { name: "Agent work folder", exact: true }).waitFor();
+    assert.equal(grants().length, 1);
+    await page.keyboard.press("Escape");
+    await page.getByRole("menu").waitFor({ state: "detached" });
+    await page.keyboard.press("Escape");
+    await sheet.waitFor({ state: "detached" });
+    await newTemplate(page);
+    await panel(page).getByRole("button", { name: "Add a unit" }).click();
+    await page.getByRole("menu").waitFor();
+    assert.equal(await folder.count(), 0);
+    await page.close();
+  }),
+);
+
+test(
+  "a replacement Mac with the same name and an old owner reply cannot confirm a stale Save",
+  withGateway(async (gateway) => {
+    const agent = "a-reviewer";
+    const original = { name: "Studio", provider: "folder_old" };
+    gateway.setFolders(agent, [original]);
+    const page = await open(gateway, "#/a/a-reviewer");
+    const sheet = await openSetup(page, "Reviewer");
+    const window = page.getByRole("dialog", { name: "Reviewer's agent work folder" });
+    const add = sheet.getByRole("button", { name: "Add a unit" });
+    const row = page.getByRole("menuitem", { name: "Agent work folder" });
+    const save = window.getByRole("button", { name: "Save" });
+    await add.click();
+    await row.click();
+    await save.and(page.locator(":enabled")).waitFor();
+    const old = gateway.holdReply("$catalog.units");
+    gateway.setFolders(agent, [original]);
+    await old.ready;
+    await save.and(page.locator(":disabled")).waitFor();
+    const fresh = gateway.holdReply("$catalog.units");
+    gateway.setFolders(agent, [{ name: "Studio", provider: "folder_new" }]);
+    await fresh.ready;
+    fresh.release();
+    old.release();
+    await window.getByText("Studio · Unavailable", { exact: true }).waitFor();
+    assert.ok(await save.isDisabled());
+    await window.getByRole("button", { name: "Cancel" }).click();
+    await window.waitFor({ state: "detached" });
+    assert.equal(gateway.calls.filter((c) => c.method === "addUnit").length, 0);
+    await add.click();
+    await row.click();
+    gateway.refuseNext("agents.addUnit", "forbidden", "No longer available.");
+    await save.click();
+    await sheet.getByRole("alert").getByText("No longer available.").waitFor();
+    await sheet.getByText("Just the base").waitFor();
+    const sent = gateway.calls.filter((c) => c.method === "addUnit");
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0]?.input, {
+      agent,
+      unit: { provider: "folder_new", unit: "work-folder", values: {} },
+    });
+    await page.close();
+  }),
+);
 
 test(
   "an agent's setup shows each MCP's slot and where it is, its tools, and its skills",

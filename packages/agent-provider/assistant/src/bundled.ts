@@ -2,7 +2,7 @@
  * The capabilities every agent is mounted with by its executor, each on the primitives:
  * - `agent`: the agent's id;
  * - `store`: each capability's own keys in the agent's durable store, made with the store the
- *   executor keeps for the agent;
+ *   coordinator owns for the agent;
  * - `tools`: functions a capability gives the model, offered as `<capability>__<name>`, through a
  *   pass on `context`, each called with the conversation whose turn calls it;
  * - `prompt`: sections a capability adds to what the model is told, each named and ordered,
@@ -20,7 +20,7 @@ import { type Capability, callerOf, type Host } from "./substrate.js";
 /** A JSON value. */
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 /**
- * The agent's durable store, as its executor keeps it: JSON values by key, in `kv@1`'s shape.
+ * The agent's durable store, owned by its coordinator: JSON values by key, in `kv@1`'s shape.
  * `get`'s `value` is absent when there is none; `list` pages through the keys.
  */
 export type KvStore = {

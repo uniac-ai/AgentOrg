@@ -9,7 +9,6 @@ import {
   type Conversed,
   createLooper,
   type FilesOf,
-  forget,
   type Item,
   type LooperOut,
   type Store as LooperStore,
@@ -83,9 +82,6 @@ function forChats<T extends object>(looper: T): T {
     },
   });
 }
-/** The looper's key of a thread's record, in the agent's store. */
-const recordKey = (thread: string) => `${CHATS}${encodeURIComponent(thread)}/`;
-
 /**
  * The file a call read or changed, by its `path`, for a summary of a work's earlier steps to list,
  * by the tool's name: any slot's `read` reads it, and its `edit` changes it, as the computer's
@@ -219,13 +215,6 @@ export function createChats(options: {
     send: looper.send,
     answer: looper.answer,
     page: looper.page,
-    /**
-     * Delete `threads`' records, with the pieces of work that followed only them: not held until
-     * the conversations are read, as the looper's own calls are, since an upgrade runs while they
-     * are being read.
-     */
-    forget: (threads: string[]) => forget(forLooper(store), threads),
-    recordKey,
     /**
      * The record of one of the agent's conversations, by its loop, from its start: its entries
      * after the entry `after`, oldest first, as many as `limit`, each by its id and its words;

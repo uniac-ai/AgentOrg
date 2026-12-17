@@ -333,20 +333,16 @@ const BOX = "chat-box w-full min-w-0 rounded-3xl bg-[var(--raised)]";
  * What went wrong, in the one line a chat says it in, the whole of it where a pointer rests on it;
  * and what helps, where something does.
  */
-const ProblemLine = ({
-  children,
-  fix,
-}: {
-  children: string;
-  fix?: { label: string; run(): void } | undefined;
-}) => (
+const ProblemLine = ({ children, fix }: { children: string; fix?: ReturnType<typeof fixOf> }) => (
   <div role="alert" className="flex h-8 items-center gap-3 text-[15px] text-[var(--bad)]">
     <span className="min-w-0 truncate" title={children}>
       {children}
     </span>
     {fix && (
-      <Button variant="secondary" size="sm" className="shrink-0" onClick={fix.run}>
-        {fix.label}
+      <Button variant="secondary" size="sm" className="shrink-0" asChild>
+        <a className="no-underline" {...fix.link}>
+          {fix.label}
+        </a>
       </Button>
     )}
   </div>

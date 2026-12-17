@@ -5,14 +5,11 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  type agentProvider,
   type CapabilityPlugin,
   type ConnectionOrigin,
-  type Creatable,
   type FactRow,
   type FieldValues,
   type Made,
-  type OwnCapability,
   type Problem,
   SkillName,
   SlotName,
@@ -22,7 +19,8 @@ import {
 } from "@agentorg/interfaces";
 import { type Log, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
-import type { AgentEnd } from "./agent.js";
+import type { AgentEnd, Choice } from "./agent.js";
+import type { ComputerRequest } from "./computers.js";
 import {
   agentsUnit,
   SKILL as CONTROL_SKILL,
@@ -54,6 +52,7 @@ import {
   type AgentCalls,
   type AgentRecord,
   CONNECTION_UNIT,
+  CONTROL_ROOT,
   type CreateInput,
   known,
   MAX_MESSAGE,
@@ -68,6 +67,7 @@ import {
   type StackInput,
   type UnitRecord,
 } from "./records.js";
+import { createSelfWork, type WorkAuthority } from "./self-work.js";
 import type { SkillFiles, Skills } from "./skills.js";
 
 type Rows = Record<string, z.infer<typeof FactRow>[]>;
@@ -100,12 +100,10 @@ type Origin = z.infer<typeof ConnectionOrigin>;
 type TheUnit = z.infer<typeof Unit>;
 type TheProblem = z.infer<typeof Problem>;
 type Values = z.infer<typeof FieldValues>;
-type Agents = Slot<typeof agentProvider>["call"];
 type Units = Slot<typeof unitProvider>["call"];
 type Applied = Awaited<ReturnType<Units["apply"]>>;
 type AddInput = Parameters<AgentCalls["addUnit"]>[0];
 type FilledUnit = StackInput["units"][number];
-type Provided<T> = { actor: string; call: T };
 
 const skillInstance = (name: string) => `skill:${name}`;
 const slotInstance = (slot: string) => `slot:${slot}`;
@@ -153,6 +151,7 @@ interface Taken {
 /** One application under way: what it made goes in `undo`, and origins are kept at the end. */
 interface Work {
   agent: string;
+  computer?: ComputerRequest;
   name: string;
   caller: string;
   record: TheAgent;
@@ -160,8 +159,31 @@ interface Work {
   origins: Record<string, Origin>;
 }
 
+/** Private to management and its colocated maker. Only the durable save admits an agent. */
+export interface PlacementAuthority extends WorkAuthority {
+  reachWork(agent: string, choice: Choice, holder: string, slot: string): void;
+  reconcile(
+    manager: string,
+    agents: ReadonlyMap<string, string>,
+  ): {
+    ready: Promise<void>;
+    check(phase: "links" | "hello" | "person"): void;
+    connect(placed: (agent: string) => void): void;
+    close(): void;
+  };
+  begin(
+    caller: string,
+    choice: Choice,
+  ): {
+    provision: string;
+    commit(agent: string, assignment: string, save: () => void): void;
+    cancel(): void;
+  };
+}
+
 export interface BuildParts {
   self: string;
+  authority?: PlacementAuthority | undefined;
   hub: HubEnd;
   /** The agent end: the agent providers, and each agent's provider given its list. */
   agentEnd: AgentEnd;
@@ -380,10 +402,10 @@ export function createBuild(parts: BuildParts) {
   ];
 
   /** Every unit on offer now; a provider that doesn't answer offers none. */
-  const catalog = async (): Promise<Offer[]> => {
+  const catalog = async (setup = false): Promise<Offer[]> => {
     const [providerName, others] = await Promise.all([
       hub.nameOf(self),
-      capabilityEnd.unitsOffered(),
+      capabilityEnd.unitsOffered(setup),
     ]);
     const offers = others.flat();
     const kinds = offers.map((offer) => offer.unit).filter((unit) => slotFieldOf(unit));
@@ -587,10 +609,12 @@ export function createBuild(parts: BuildParts) {
       access: String(computer?.values.access ?? "none"),
       browser: computer?.values.browser === true || computer?.values.ownBrowser === "yours",
     };
-    for (const [position, one] of placed.entries())
-      if (isAgentsUnit(one.offer))
-        problems.push(...reachProblems(one.values, own).map((p) => ({ ...p, unit: position })));
-    return { placed, problems };
+    for (const [position, one] of placed.entries()) {
+      if (!isAgentsUnit(one.offer)) continue;
+      taken.plugins.add(CONTROL_ROOT);
+      problems.push(...reachProblems(one.values, own).map((p) => ({ ...p, unit: position })));
+    }
+    return { placed, problems, plugins: [...taken.plugins] };
   };
 
   const placeOnAgent = async (input: AddInput) => {
@@ -614,7 +638,21 @@ export function createBuild(parts: BuildParts) {
         results: unit.results.map((result) => result.kind),
       })),
     };
-    const placing = await place(input.unit, input.needs ?? {}, taken, await catalog(), undefined);
+    const placing = await place(
+      input.unit,
+      input.needs ?? {},
+      taken,
+      await catalog(true),
+      undefined,
+    );
+    if (
+      hub.computers?.family(input.unit.provider) &&
+      (Object.keys(input.unit.values ?? {}).length ||
+        Object.keys(input.unit.secrets ?? {}).length ||
+        Object.keys(input.needs ?? {}).length ||
+        record.units.some((u) => hub.computers?.family(u.provider)))
+    )
+      placing.problems.push({ message: "An agent can have one work folder, with no settings." });
     if (placing.placed && isAgentsUnit(placing.placed.offer))
       placing.problems.push(...reachProblems(placing.placed.values, reachOf(record)));
     // Its place: never above a unit it needs.
@@ -635,36 +673,15 @@ export function createBuild(parts: BuildParts) {
         .catch((failed) => log.error(`Undoing a creation: ${messageOf(failed)}`));
   };
 
-  /**
-   * Have the agent hold what its creatable gives it of itself: the person is connected to the
-   * agent's own `capability` and `tools`, as to a unit's capability's Actor and connections.
-   */
-  const holdOwn = async (
-    record: TheAgent,
-    agent: string,
-    own: z.infer<typeof OwnCapability>,
-    undo?: Work["undo"],
-  ) => {
-    const reach = async (exported: string) => {
-      const slot = await hub.reachPerson(agent, exported);
-      undo?.push(() => hub.unreachPerson(slot, agent));
-      return slot;
-    };
-    const capability = await reach(CAPABILITY_EXPORT);
-    const operations: Record<string, string> = {};
-    for (const slot of new Set(own.views.flatMap((view) => (view.slot ? [view.slot] : []))))
-      operations[slot] = await reach(TOOLS_EXPORT);
-    record.capabilities.push({
-      id: own.id,
-      title: own.title,
-      from: agent,
-      actor: agent,
-      slots: [],
-      surfaces: [],
-      views: own.views,
-      person: { capability, operations },
-    });
-  };
+  const { holdOwn, holdOwns, givesWork, assignmentReady } = createSelfWork({
+    placement: parts.authority,
+    agents: records.agents,
+    agentProviders: agentEnd.agentProviders,
+    hub,
+    serial,
+    save,
+    log,
+  });
   /**
    * Have each agent that manages its own reach the agents it may talk to: those it made, and with
    * "all", every other. It talks to each from itself, through that agent's `chat` exposed to it
@@ -675,7 +692,10 @@ export function createBuild(parts: BuildParts) {
    * its agents unit, whose removal takes them off; holders go side by side, so a slow queue
    * holds up only its own.
    */
-  const reachAgents = async (which: (reached: string, holder: string) => boolean = () => true) => {
+  const reachAgents = async (
+    which: (reached: string, holder: string) => boolean = () => true,
+    workOnly = false,
+  ) => {
     const warned = (error: unknown) => {
       // Closed, with its record still here, or already taken off: nothing to do.
       if (!alreadyGone(error) && !(error instanceof Refused && error.code === "state"))
@@ -697,16 +717,19 @@ export function createBuild(parts: BuildParts) {
           // Each apart, so one that fails leaves the other as it should be.
           const work = async () => {
             if (reached.parent?.agent !== holder || !givesWork(id)) return;
-            if ((await hub.actorOf({ actorId: id })).connected)
-              await hub.expose({
-                provider: id,
-                export: TOOLS_EXPORT,
-                to: holder,
-                as: workSlot(id),
-              });
-            else await hub.unreach(holder, id, (binding) => hub.madeWork(holder, binding));
+            if (!(await hub.actorOf({ actorId: id })).connected)
+              return hub.unreach(holder, id, (binding) => hub.madeWork(holder, binding));
+            const placement = parts.authority;
+            if (placement?.provider === reached.provider) {
+              const offer = placement.offer(id);
+              if (records.agents[id] !== reached || !offer || !givesWork(id, offer)) return;
+              placement.reachWork(id, offer.choice, holder, workSlot(id));
+              return;
+            }
+            await hub.expose({ provider: id, export: TOOLS_EXPORT, to: holder, as: workSlot(id) });
           };
           await work().catch(warned);
+          if (workOnly) continue;
           await hub
             .expose({ provider: id, export: reached.chat, to: holder, as: chatSlot(id) })
             .catch(warned);
@@ -819,47 +842,6 @@ export function createBuild(parts: BuildParts) {
       }
     }
   };
-  /** Whether an agent holds Work of its own with an operation to call. */
-  const givesWork = (agent: string) =>
-    records.agents[agent]?.capabilities.some(
-      (one) => one.from === agent && Object.keys(one.person?.operations ?? {}).length > 0,
-    ) === true;
-  /**
-   * Have each agent hold what its creatable gives it of itself where it doesn't yet, as an agent
-   * made before its creatable gave one: once the agent is there to be reached. `agent` limits it
-   * to that one. Each provider is asked once.
-   */
-  const holdOwns = async (agent?: string) => {
-    const asked = new Map<string, Promise<z.infer<typeof Creatable>[]>>();
-    const creatablesOf = (provider: Provided<Agents>) => {
-      let creatables = asked.get(provider.actor);
-      if (!creatables) {
-        creatables = provider.call.creatable({}).then((one) => one.creatables);
-        asked.set(provider.actor, creatables);
-      }
-      return creatables;
-    };
-    for (const id of Object.keys(records.agents)) {
-      if (agent !== undefined && id !== agent) continue;
-      await serial(id, async () => {
-        const record = records.agents[id];
-        if (!record || record.capabilities.some((one) => one.from === id)) return;
-        const provider = agentEnd.agentProviders().find((one) => one.actor === record.provider);
-        if (!provider) return;
-        try {
-          const own = (await creatablesOf(provider)).find(
-            (one) => one.id === record.creatable,
-          )?.capability;
-          if (!own || record.capabilities.some((one) => one.id === own.id)) return;
-          await holdOwn(record, id, own);
-          save();
-        } catch (error) {
-          // Not there to be reached now: it is held when it comes back.
-          log.warn(`Holding what an agent gives itself: ${messageOf(error)}`);
-        }
-      });
-    }
-  };
 
   /**
    * Have the agent hold the capability an applied unit built. What `apply` gave is checked
@@ -964,6 +946,7 @@ export function createBuild(parts: BuildParts) {
         needs[kind] = giver.instance;
         handles[kind] = handle;
       }
+      work.computer = hub.computers?.begin(offer.provider, agent);
       const applied = await call.apply({
         unit: offer.unit.id,
         values,
@@ -974,17 +957,22 @@ export function createBuild(parts: BuildParts) {
         // Not for a child: a folder by a name it chose could be another agent's.
         ...(record.parent ? {} : { agentName: work.name }),
       });
-      undo.push(async () => {
-        try {
-          await call.remove({ instance: applied.instance });
-        } catch (error) {
-          log.warn(`Removing a unit: ${messageOf(error)}`);
-          await hub.closeAll([
-            ...applied.connections,
-            ...(applied.capability?.actor ? [{ connection: applied.capability.actor }] : []),
-          ]);
-        }
-      });
+      work.computer?.accept(applied);
+      if (!work.computer)
+        undo.push(async () => {
+          try {
+            await call.remove({ instance: applied.instance });
+          } catch (error) {
+            log.warn(`Removing a unit: ${messageOf(error)}`);
+            await hub.closeAll(
+              [
+                ...applied.connections,
+                ...(applied.capability?.actor ? [{ connection: applied.capability.actor }] : []),
+              ],
+              offer.provider,
+            );
+          }
+        });
       const slots = applied.connections.map((one) => one.slot).sort();
       if (slots.join() !== [...worked.slots].sort().join())
         throw new Refused(
@@ -998,6 +986,7 @@ export function createBuild(parts: BuildParts) {
           `${offer.unit.title} didn't give the results it said it would.`,
         );
       for (const { slot, connection, target } of applied.connections) {
+        if (work.computer) continue;
         await hub.exposeConnection(agent, connection, slot);
         work.origins[connection] = {
           provider: offer.provider,
@@ -1090,7 +1079,7 @@ export function createBuild(parts: BuildParts) {
       });
     }
 
-    if (made) {
+    if (made && !work.computer) {
       const instance = made.instance;
       record.units.push(made);
       undo.push(() => {
@@ -1117,9 +1106,11 @@ export function createBuild(parts: BuildParts) {
 
   const keepOrigins = (work: Work) => {
     Object.assign(records.connections, work.origins);
-    work.undo.push(() => {
+    const forget = () => {
       for (const connection of Object.keys(work.origins)) delete records.connections[connection];
-    });
+    };
+    work.undo.push(forget);
+    return forget;
   };
 
   /** What a stack is, whichever way the caller said it. */
@@ -1159,6 +1150,19 @@ export function createBuild(parts: BuildParts) {
       ...records.templates,
     });
 
+  // The folder has only its private tools child. Keep the row out of shared
+  // records across awaits, and restore the old list on a failed durable save.
+  function saveFolders(record: TheAgent, units: TheUnitRecord[]) {
+    const previous = record.units;
+    record.units = units;
+    try {
+      save();
+    } catch (error) {
+      record.units = previous;
+      throw error;
+    }
+  }
+
   /** Remove a unit and what it made; a provider that has lost it leaves only the connections. */
   const dropUnit = async (agent: string, record: TheAgent, unit: TheUnitRecord) => {
     weighed.delete(unit.instance);
@@ -1176,24 +1180,38 @@ export function createBuild(parts: BuildParts) {
       save();
       return;
     }
-    const built = record.capabilities.filter((one) => one.from === unit.instance);
     const provider = capabilityEnd.unitProviders().find((one) => one.actor === unit.provider);
+    if (hub.computers?.family(unit.provider)) {
+      const [link] = unit.connections;
+      if (!link) throw new Refused("state", "Missing work folder connection.");
+      // A live activation must acknowledge its exact retirement. A missing
+      // provider or an unknown instance is not that acknowledgement.
+      await hub.computers.remove(unit.provider, agent, link.connection, async () => {
+        if (!provider) throw new Refused("state", "The computer is unavailable.");
+        await provider.call.remove({ instance: unit.providerInstance });
+      });
+      return saveFolders(
+        record,
+        record.units.filter((one) => one !== unit),
+      );
+    }
+    const built = record.capabilities.filter((one) => one.from === unit.instance);
+    const children = [
+      ...unit.connections,
+      ...built.flatMap(({ actor }) => (actor ? [{ connection: actor }] : [])),
+    ];
     let removed = false;
-    try {
-      if (provider) {
+    if (provider) {
+      try {
         await provider.call.remove({ instance: unit.providerInstance });
         removed = true;
+      } catch (error) {
+        // A unit that can't go stays whole, the person's slots to it with it.
+        if (!alreadyGone(error)) throw error;
       }
-    } catch (error) {
-      // A unit that can't go stays whole, the person's slots to it with it.
-      if (!alreadyGone(error)) throw error;
     }
     // A provider that has lost it leaves the Actors: its connections, and what it built.
-    if (!removed)
-      await hub.closeAll([
-        ...unit.connections,
-        ...built.flatMap(({ actor }) => (actor ? [{ connection: actor }] : [])),
-      ]);
+    if (!removed) await hub.closeAll(children, unit.provider);
     // The person's slots to what it built went with the Actors. One that is left is taken off,
     // and only while it is still bound to what the unit made: a name the Hub has freed can be
     // another export's by now.
@@ -1511,6 +1529,8 @@ export function createBuild(parts: BuildParts) {
     /** Control's arguments: the JSON Schema of its AgentOrg control unit's form. */
     controlSchema: async () => schemaOf(await controlForm()),
     holdOwns,
+    assignmentReady: (agent: string) =>
+      assignmentReady(agent, () => reachAgents((id) => id === agent, true)),
     reachAgents,
     refreshSkills,
     catalog,
@@ -1524,7 +1544,7 @@ export function createBuild(parts: BuildParts) {
      * All or none: what this made is undone, last first, if a step fails. While it is under way,
      * `created` waits for it.
      */
-    async create(input: CreateInput, caller: string, child?: Child) {
+    async create(input: CreateInput, caller: string, child?: Child, choice?: Choice) {
       let ended = () => {};
       const ending = new Promise<void>((resolve) => {
         ended = resolve;
@@ -1532,23 +1552,34 @@ export function createBuild(parts: BuildParts) {
       underWay.add(ending);
       try {
         const stack = await stackOf(input);
-        const { provider, creatable } = await baseOf(stack.base);
-        const { placed, problems } = await plan(
+        const { provider, creatable } = await baseOf(stack.base, choice);
+        const { placed, problems, plugins } = await plan(
           stack.units,
           child?.reach,
           creatable.capability?.id,
         );
         if (problems.length) throw refusal(problems);
+        if (placed.some(({ offer }) => hub.computers?.family(offer.provider)))
+          throw new Refused("forbidden", "Add a computer after creating the agent.");
 
         const undo: Work["undo"] = [];
+        const pending =
+          parts.authority?.provider === provider.actor
+            ? parts.authority.begin(caller, creatable.choice)
+            : undefined;
+        let committed = false;
         try {
-          const made = await provider.call.create({
+          const made = await provider.call.allocate({
+            ...(pending && { provision: pending.provision }),
             creatable: creatable.id,
+            choice: creatable.choice,
+            plugins,
             name: input.name,
             answers: stack.base.answers ?? {},
           });
           const { agent } = made;
-          undo.push(() => hub.closing(agent, () => agentEnd.removeAgent(agent, provider.actor)));
+          if (!pending)
+            undo.push(() => hub.closing(agent, () => agentEnd.removeAgent(agent, provider.actor)));
           const record: TheAgent = {
             provider: provider.actor,
             creatable: creatable.id,
@@ -1567,8 +1598,8 @@ export function createBuild(parts: BuildParts) {
           creating.set(agent, record);
           undo.push(() => creating.delete(agent));
           await hub.reachSkillsOf(agent, true);
-          // Its provider holds what is mounted on it from its first word: the record being made.
-          await provider.call.mounted({ agent, mounted: agentEnd.listOf(agent) });
+          // A managed assignment cannot take its first tree until its record is durable.
+          if (!pending) await provider.call.mounted({ agent, mounted: agentEnd.listOf(agent) });
 
           const work: Work = { agent, name: input.name, caller, record, undo, origins: {} };
           const applied = new Map<number | string, TheUnitRecord>();
@@ -1583,13 +1614,37 @@ export function createBuild(parts: BuildParts) {
             for (const name of child.skills)
               if (library.has(name) && !record.skills.includes(name)) record.skills.push(name);
           }
-          await hub.expose({ provider: agent, export: made.chat, to: "person" });
-          if (creatable.capability) await holdOwn(record, agent, creatable.capability, undo);
+          if (!pending) await hub.expose({ provider: agent, export: made.chat, to: "person" });
+          if (!pending && creatable.capability)
+            record.capabilities.push(await holdOwn(agent, creatable.capability, undo));
+          await provider.call.confirm({
+            agent,
+            choice: creatable.choice,
+            assignment: made.assignment,
+          });
           records.agents[agent] = record;
           undo.push(() => delete records.agents[agent]);
-          keepOrigins(work);
-          save();
+          const forget = keepOrigins(work);
+          if (pending) {
+            let persisted = false;
+            try {
+              pending.commit(agent, made.assignment, () => {
+                save();
+                persisted = true;
+              });
+              committed = true;
+            } catch (error) {
+              // Remove our changes before another create can save the shared records.
+              delete records.agents[agent];
+              forget();
+              if (persisted) save();
+              throw error;
+            }
+          } else save();
           creating.delete(agent);
+          // Work exposes the agent's own capability and tools to the person.
+          // Use the same serialized, retryable pass as on reconnect, after commit.
+          if (pending && creatable.capability) await holdOwns(agent);
           // And what its units gave it, before this returns.
           await agentEnd.give(agent);
           // Its maker reaches it before this returns, as does it every other agent if it is at
@@ -1601,6 +1656,8 @@ export function createBuild(parts: BuildParts) {
           void reachAgents((reached, holder) => reached === agent && !now(reached, holder));
           return { agent };
         } catch (error) {
+          if (committed) throw error;
+          pending?.cancel();
           await unwind(undo);
           throw error;
         }
@@ -1628,9 +1685,16 @@ export function createBuild(parts: BuildParts) {
         const unit = await run(work, placed, (ref) =>
           record.units.find((one) => one.instance === ref),
         );
-        if (unit && at !== undefined) placeAt(record, unit.instance, at);
-        keepOrigins(work);
-        save();
+        if (work.computer) {
+          if (!unit) throw new Refused("state", "Missing work folder.");
+          const units = record.units.slice();
+          units.splice(at ?? units.length, 0, unit);
+          work.computer.commit(() => saveFolders(record, units));
+        } else {
+          if (unit && at !== undefined) placeAt(record, unit.instance, at);
+          keepOrigins(work);
+          save();
+        }
         await changed(agent);
         if (unit) return { instance: unit.instance };
         return {

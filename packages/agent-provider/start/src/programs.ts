@@ -6,7 +6,7 @@ import type { Log } from "@agentorg/sdk";
 import { summary } from "@agentorg/summary";
 import { ASSISTANT, ASSISTANT_PLUGINS, startEngine } from "assistant/engine";
 import type { AgentPlugin } from "assistant/plugins";
-import { type AgentProviderOptions, startAgentProvider } from "assistant/provider";
+import { type ExecutorOptions, startExecutor } from "assistant/provider";
 import { type ChatGPTOptions, startChatGPT } from "chatgpt";
 
 /**
@@ -31,6 +31,8 @@ export interface AgentsKit {
 }
 
 export interface AgentsOptions {
+  /** In distribution modes the provider owns sign-in and the Gateway grants plan separately. */
+  localLogin?: ChatGPTOptions["localLogin"];
   /** How ChatGPT's requests leave, instead of the network. For tests. */
   fetch?: ChatGPTOptions["fetch"];
   /**
@@ -39,14 +41,16 @@ export interface AgentsOptions {
    */
   carried?: {
     plugin: AgentPlugin;
-    offer: NonNullable<AgentProviderOptions["offers"]>[number];
+    offer: NonNullable<ExecutorOptions["offers"]>[number];
   }[];
 }
 
 /** The Actors running now: ChatGPT's and the agent provider's, each none if it didn't start. */
 export interface Agents {
   chatgpt: string | undefined;
-  agents: string | undefined;
+  executor: string | undefined;
+  /** First channel to disconnect. The host still runs the closers to drain both. */
+  readonly closed?: Promise<void>;
 }
 
 /**
@@ -77,6 +81,7 @@ export const CONTROL = {
 export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): Promise<Agents> {
   const { hubUrl, programLog, dirOf, identity, personSlot, closers, attempt } = kit;
 
+  const channels: Promise<void>[] = [];
   const chatgpt = await attempt("ChatGPT", async () => {
     const { actorId, credential } = await identity("chatgpt", "ChatGPT", []);
     const running = await startChatGPT({
@@ -84,28 +89,27 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
       actorId,
       credential,
       dir: dirOf("chatgpt"),
+      localLogin: options.localLogin,
       log: programLog,
       ...(options.fetch ? { fetch: options.fetch } : {}),
     });
     closers.unshift(() => running.close());
-    await personSlot("login", actorId, "login");
+    channels.push(running.closed);
+    if (options.localLogin === undefined) await personSlot("login", actorId, "login");
     return actorId;
   });
 
   // Each agent's binding to the model comes from the provider's own, so ChatGPT goes first.
-  const agents =
+  const executor =
     chatgpt &&
     (await attempt("the agent provider", async () => {
-      const { actorId, credential } = await identity("agents", "AgentOrg", [
-        { slot: "actors", provider: "hub", export: "actors" },
+      const { actorId, credential } = await identity("executor", "Executor", [
         { slot: "model", provider: chatgpt, export: "session" },
       ]);
-      const running = await startAgentProvider({
+      const running = await startExecutor({
         hubUrl,
         actorId,
         credential,
-        model: { actor: chatgpt, export: "session" },
-        dir: dirOf("agents"),
         // The plugins an agent's capabilities may name: the assistant's own, then memory and those
         // carried. Each is loaded only in an agent that holds it.
         plugins: [
@@ -124,8 +128,9 @@ export async function startAgents(kit: AgentsKit, options: AgentsOptions = {}): 
         log: programLog,
       });
       closers.unshift(() => running.close());
+      channels.push(running.closed);
       return actorId;
     }));
 
-  return { chatgpt, agents };
+  return { chatgpt, executor, ...(channels.length ? { closed: Promise.race(channels) } : {}) };
 }

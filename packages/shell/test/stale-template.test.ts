@@ -158,7 +158,9 @@ test(
     for (const template of [MADE, WHOLE]) {
       const from = await use(gateway, page, template.title);
       await created(gateway, page, from);
-      const stack = made(gateway, from)[0]?.input.stack as Template;
+      const call = made(gateway, from)[0];
+      assert.ok(call);
+      const stack = (call.input.request as { stack: Template }).stack;
       assert.deepEqual(stack.units[0]?.values, template.units[0]?.values, template.title);
     }
     await page.close();

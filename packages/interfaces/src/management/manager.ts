@@ -13,6 +13,13 @@ import {
   UnitId,
   View,
 } from "../exposure/views.js";
+import { CapabilityDefinition, Mounting } from "../provider/capability-provider.js";
+import {
+  ConnectionSecrets,
+  ConnectionState,
+  ConnectionStatus,
+  ConnectionTarget,
+} from "../provider/connection.js";
 import {
   AgentModels,
   AgentStatus,
@@ -21,14 +28,7 @@ import {
   CreatableId,
   HELD_MAX,
   HeldCapability,
-} from "../provider/agent-provider.js";
-import { CapabilityDefinition, Mounting } from "../provider/capability-provider.js";
-import {
-  ConnectionSecrets,
-  ConnectionState,
-  ConnectionStatus,
-  ConnectionTarget,
-} from "../provider/connection.js";
+} from "../provider/execution.js";
 import { Arguments } from "../provider/mounted.js";
 import { CapabilityPlugin } from "../provider/plugins.js";
 import { SKILL_FILE_MAX, SkillEntry, SkillName, SkillPath } from "../provider/skills.js";

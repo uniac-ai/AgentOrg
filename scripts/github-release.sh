@@ -6,8 +6,8 @@
 #   scripts/github-release.sh create VERSION OUT [NOTES]      the release, with those files
 #
 # A release's notes are release-notes/v<version>.md; NOTES is the folder they are in, by default
-# the repository's release-notes. FROM holds the files as the release run makes them: the core and
-# the frontend, each alone, install.sh, and with --mac, when the release carries one, the Mac app.
+# the repository's release-notes. FROM holds the files as the release run makes them: the coordinator with
+# its frontend, the separate core and frontend, install.sh, and with --mac, when the release carries one, the Mac app.
 # OUT is made new. `create` runs `gh`, which needs GH_TOKEN, and GH_REPO outside a checkout.
 set -euo pipefail
 
@@ -38,12 +38,12 @@ notes() {
 }
 
 # The release's files in OUT under the fixed names they are fetched by, and SHA256SUMS over them
-# in sha256sum's own format, sorted by name. The core, the frontend and install.sh must be there.
+# in sha256sum's own format, sorted by name. The coordinator, core, frontend and install.sh must be there.
 # The Mac app is taken only with --mac, when the release carries one, and then it must be there.
 # Nothing is made when one is missing.
 gather() {
   local from="$1" out="$2" mac="$3" name
-  local names=("agentorg-core-$version.tgz" "agentorg-frontend-$version.tgz" install.sh)
+  local names=("agentorg-coordinator-$version.tgz" "agentorg-core-$version.tgz" "agentorg-frontend-$version.tgz" install.sh)
   if [ "$mac" = --mac ]; then names+=("AgentOrg-$version-mac-arm64.zip"); fi
   for name in "${names[@]}"; do
     [ -f "$from/$name" ] || die "$from has no $name, which this release carries."

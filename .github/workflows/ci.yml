@@ -43,9 +43,17 @@ jobs:
         run: npm test
       # The published @agentorg/sdk, packed from that build and installed alone in empty folders,
       # once unpacked and once by npm: nothing of the person's command line, its four entry points,
-      # the 18 committed hashes, its exact zod, and a strict TypeScript consumer of it.
+      # the 20 committed hashes, its exact zod, and a strict TypeScript consumer of it.
       - name: The contracts pack as @agentorg/sdk
         run: node --test scripts/sdk/pack.test.mjs
+      - name: Check standalone archive metadata and repeatability
+        run: node --test scripts/release-archive.test.mjs
+      - name: Start the standalone download with its frontend and no execution provider
+        run: |
+          version="$(node -p 'require("./packages/app/package.json").version')"
+          node packages/app/scripts/pack.js "$RUNNER_TEMP" --frontend
+          node scripts/coordinator/pack.mjs "$RUNNER_TEMP"
+          node scripts/coordinator/smoke.mjs --browser --archive "$RUNNER_TEMP/agentorg-coordinator-$version.tgz" --home "$RUNNER_TEMP"
       - name: The packed package installs and runs
         run: scripts/smoke-packed.sh
       # The page the packed cli carries, served by the real core, in the headless shell installed

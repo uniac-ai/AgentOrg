@@ -5,8 +5,8 @@
 #   scripts/mac-release-check.sh apple VERSION FROM   Apple's checks on the Mac app's zip
 #   scripts/mac-release-check.sh fresh VERSION FROM   a fresh install from FROM's files
 #   scripts/mac-release-check.sh uninstall            agentorg uninstall, the Mac app with it
-#   scripts/mac-release-check.sh update VERSION FROM  the release before installed, then updated,
-#                                                     back, and updated again
+#   scripts/mac-release-check.sh update VERSION FROM  update, back and forward, or verify that an
+#                                                     executor-owned home is refused unchanged
 #
 # FROM holds the run's files: the Mac app, AgentOrg-<version>-mac-arm64.zip, and the core,
 # agentorg-core-<version>.tgz. install.sh is the checkout's own. `update` runs `gh`, which needs
@@ -292,6 +292,29 @@ update() {
   answers "$prev"
   app_answers
   before="$(app_pid || true)"
+  # The previous release can answer before its first Assistant has been created.
+  local registry="$AGENTORG_HUB_HOME/programs/agents/agents.json"
+  for _ in $(seq 1 60); do
+    if [ -e "$registry" ] || [ -e "$AGENTORG_HUB_HOME/programs/agent-state.db" ]; then break; fi
+    sleep 0.5
+  done
+  if [ -e "$registry" ]; then
+    local kept said status=0
+    local files=("$registry" "$AGENTORG_HUB_HOME/app.json" "$ROOT/channel" "$LAUNCHER")
+    kept="$(shasum -a 256 "${files[@]}")"
+    said="$(bash "$root/install.sh" --update --app "$zip" --core "$core" --no-open 2>&1)" || status=$?
+    [ "$status" = 1 ] && [ "$said" = "This home contains executor-owned agents. Preserve it and start the coordinator in a new home." ] ||
+      die "Expected the executor-owned home refusal for $prev. The installer exited $status without it."
+    [ "$(shasum -a 256 "${files[@]}")" = "$kept" ] && [ "$(readlink "$ROOT/app/current")" = "$prev" ] &&
+      [ -n "$before" ] && [ "$(app_pid)" = "$before" ] && [ ! -e "$ROOT/update-backup" ] && [ ! -e "$ROOT/previous" ] ||
+      die "Refusing the update changed the home, service or install of $prev."
+    answers "$prev"
+    say "The update refused the executor-owned home unchanged. AgentOrg $prev still answers."
+    output updated=false
+    # The workflow only uninstalls a successful update. Clean up this runner's previous install.
+    uninstall
+    return 0
+  fi
   install_sh "$root/install.sh" --update --app "$zip" --core "$core" --no-open
   answers "$version"
   [ "$(readlink "$ROOT/app/current")" = "$version" ] || die "The update left the core at $(readlink "$ROOT/app/current"), not $version."

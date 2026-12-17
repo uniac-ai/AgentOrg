@@ -112,6 +112,7 @@ export function UnitWindow({
   unit,
   values: given,
   note,
+  target,
   onClose,
   onSave,
 }: {
@@ -120,6 +121,8 @@ export function UnitWindow({
   values: Values;
   /** What taking it does, when it is offered as a way forward. */
   note?: string | undefined;
+  /** Keep an owner-selected destination visible even while the form is folded. */
+  target?: { name: string; available: boolean } | undefined;
   onClose(): void;
   onSave(values: Values, secrets: Secrets): void;
 }) {
@@ -163,7 +166,7 @@ export function UnitWindow({
             {/* Folded, it is its head alone. What was typed in it is kept above, for when it opens. */}
             {open && (
               <div className="flex flex-col gap-3 px-3 pb-3">
-                <UnitLine unit={unit} />
+                {target?.available !== false && <UnitLine unit={unit} />}
                 <UnitForm
                   unit={unit}
                   id="setup-unit"
@@ -178,12 +181,17 @@ export function UnitWindow({
           </li>
         </ul>
         {note && <p className="text-[13px] text-muted-foreground">{note}</p>}
+        {target && (!open || !target.available) && (
+          <p className="text-[13px] text-muted-foreground">
+            {target.available ? target.name : `${target.name} · Unavailable`}
+          </p>
+        )}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
           <Button
-            disabled={!isComplete(unit, values, secrets)}
+            disabled={target?.available === false || !isComplete(unit, values, secrets)}
             onClick={() => onSave(values, secrets)}
           >
             Save

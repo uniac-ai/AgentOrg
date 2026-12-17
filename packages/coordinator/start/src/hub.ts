@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { Hub, HubState, listen } from "@agentorg/hub";
 import { llmSession, PERSON } from "@agentorg/interfaces";
 import { describeInterface } from "@agentorg/sdk";
+import { homeRefusal } from "./home.js";
 
 /** A model's reply can take minutes; every other interface keeps the Hub's own limit. */
 export const HUB_OPTIONS = {
@@ -49,7 +50,18 @@ export interface OpenHub {
  * `url`.
  */
 export async function openHub(options: { home: string }): Promise<OpenHub> {
-  const home = resolve(options.home);
+  return openCheckedHub(options.home);
+}
+
+// Private to startup. Check the resolved, suitable home before the first write.
+export async function openCheckedHub(
+  directory: string,
+  check?: (home: string) => undefined,
+): Promise<OpenHub> {
+  const home = resolve(directory);
+  const refusal = homeRefusal(home);
+  if (refusal) throw new Error(refusal);
+  check?.(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
   closePackageActors(home);
   const hub = Hub.open(home, HUB_OPTIONS);

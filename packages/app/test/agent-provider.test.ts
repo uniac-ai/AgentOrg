@@ -1,26 +1,20 @@
-// The bundled agent provider against a real Hub, with a stand-in model. The provider holds only
-// `hub.actors` and its own binding to the model, as a real one does.
+// Coordinator and independently connected executors against a real Hub and a stand-in model.
 import assert from "node:assert/strict";
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { programKit, startPlacement } from "@agentorg/coordinator";
 import { Hub, listen, PERSON } from "@agentorg/hub";
 import {
-  agentProvider,
+  agentControl,
   type CapabilityDefinition,
   capabilityProvider,
   chat,
   hubActors,
   hubExports,
   hubGrants,
+  kv,
   llmSession,
   type SettingsRoot,
   tools,
@@ -31,7 +25,7 @@ import { summary } from "@agentorg/summary";
 import { asAsked, followsSend, named, sendOf } from "assistant/as-asked";
 import { ASSISTANT, ASSISTANT_PLUGINS, startEngine } from "assistant/engine";
 import type { AgentPlugin } from "assistant/plugins";
-import { startAgentProvider } from "assistant/provider";
+import { startExecutor } from "assistant/provider";
 import { saying } from "assistant/saying";
 import type { Context } from "cordis";
 import type { z } from "zod";
@@ -78,7 +72,8 @@ async function setup(
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentorg-agents-")));
   const home = join(root, "home");
-  const dir = join(root, "provider");
+  const dir = join(root, "coordinator");
+  mkdirSync(dir);
   const hub = Hub.open(home);
   const server = await listen(hub);
   const hubUrl = server.url;
@@ -141,32 +136,61 @@ async function setup(
     },
   });
 
-  // The provider: not a manager, holding only hub.actors and its binding to the model.
-  const made = hub.state.createActor(PERSON, {
-    name: "Agents",
-    bindings: [
-      { slot: "actors", provider: "hub", export: "actors" },
-      { slot: "model", provider: modelActor.actorId, export: "session" },
-    ],
-  });
-  assert.equal(hub.state.isManager(made.actorId), false);
-  const start = () =>
-    startAgentProvider({
-      hubUrl,
-      actorId: made.actorId,
-      credential: made.credential as string,
-      model: { actor: modelActor.actorId, export: "session" },
-      dir,
-      plugins: [...ASSISTANT_PLUGINS, ...plugins],
-      offers,
-      // What the agent provider module's start gives every agent to mount.
-      mounted: [summary()],
-      engine: startEngine,
-      creatable: ASSISTANT,
+  const kit = programKit(
+    {
+      call: async (slot, method, input) => {
+        assert.equal(slot, "actors");
+        assert.equal(method, "create");
+        return person.slots.actors.call.create(input as never);
+      },
+    },
+    { root: dir, hubUrl, log: () => {} },
+  );
+  const control = await startPlacement(kit, hub);
+  const made = { actorId: control.id };
+  const makeWorker = () =>
+    hub.state.createActor(PERSON, {
+      name: "Executor",
+      bindings: [{ slot: "model", provider: modelActor.actorId, export: "session" }],
     });
+  const worker = makeWorker();
+  const start = async (
+    machine = worker,
+    register = true,
+    available = offers,
+    engine = startEngine,
+  ) => {
+    const handle = await startExecutor({
+      hubUrl,
+      ...machine,
+      plugins: [...ASSISTANT_PLUGINS, ...plugins],
+      offers: available,
+      mounted: [summary()],
+      engine,
+      creatable:
+        machine === worker
+          ? ASSISTANT
+          : { ...ASSISTANT, instructions: "Different machine defaults" },
+    });
+    try {
+      if (register) await control.register(machine.actorId);
+      return handle;
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  };
   const running = { current: await start() };
   leaving.push(() => running.current.close());
-
+  leaving.push(async () => {
+    for (const close of kit.closers) await close();
+  });
+  async function second(engine = startEngine) {
+    const machine = makeWorker();
+    const next = await start(machine, true, offers, engine);
+    leaving.push(() => next.close());
+    return machine.actorId;
+  }
   const asks = hub.state.createActor(PERSON, {
     name: "Asks",
     bindings: [
@@ -179,7 +203,7 @@ async function setup(
       hubUrl,
       actorId: asks.actorId,
       credential: asks.credential as string,
-      slots: { agents: agentProvider, capabilities: capabilityProvider, chat },
+      slots: { agents: agentControl, capabilities: capabilityProvider, chat },
     }),
   );
   await until(
@@ -199,9 +223,9 @@ async function setup(
     );
 
   /** Make an Assistant, give it its list as management does, and connect the caller to its chat. */
-  const create = async (name = "Scout") => {
-    const answer = await agents.create({ creatable: "assistant", name, answers: {} });
-    await give(answer.agent);
+  const create = async (name = "Scout", configure = true) => {
+    const answer = await agents.allocate({ creatable: "assistant", name, answers: {} });
+    if (configure) await give(answer.agent);
     hub.state.bind(PERSON, {
       consumer: asks.actorId,
       slot: "chat",
@@ -235,6 +259,9 @@ async function setup(
   };
   return {
     standing,
+    control,
+    second,
+    worker,
     capabilities: caller.slots.capabilities.call,
     hub,
     hubUrl,
@@ -249,6 +276,10 @@ async function setup(
     turn,
     texts,
     restart,
+    async reconnect(available = offers) {
+      await running.current.close();
+      running.current = await start(worker, false, available);
+    },
     requests,
     replies,
     gates,
@@ -268,10 +299,10 @@ test("it offers Assistant, and refuses what it doesn't have", async (t) => {
     [["assistant", "Assistant", []]],
   );
   await assert.rejects(
-    s.agents.create({ creatable: "other", name: "X", answers: {} }),
+    s.agents.allocate({ creatable: "other", name: "X", answers: {} }),
     refused("unknown"),
   );
-  for (const call of [s.agents.status, s.agents.start, s.agents.stop, s.agents.remove])
+  for (const call of [s.agents.status, s.agents.start, s.agents.stop, s.agents.retire])
     await assert.rejects(call({ agent: "act_nobody" }), refused("unknown"));
 });
 
@@ -280,7 +311,7 @@ test("an Assistant is made running, bound to the model, with no store and nothin
   const { agent, chat: chatName } = await s.create();
   assert.equal(chatName, "chat");
   assert.deepEqual(await s.standing({ agent }), { state: "running" });
-  // A provider that isn't a manager gave the agent its own binding to the model.
+  // Only the coordinator binds the agent to its model.
   assert.deepEqual(
     s.hub.state
       .bindings(agent)
@@ -370,7 +401,11 @@ test("stopping cuts a turn in progress, and what was said stays", async (t) => {
 
 test("a provider restart brings running agents back, and leaves stopped ones stopped", async (t) => {
   const s = await setup(t);
-  const { agent: up } = await s.agents.create({ creatable: "assistant", name: "Up", answers: {} });
+  const { agent: up } = await s.agents.allocate({
+    creatable: "assistant",
+    name: "Up",
+    answers: {},
+  });
   const { agent: down } = await s.create("Down");
   await s.turn("remember this");
   const chat = (await s.one()) as string;
@@ -396,7 +431,7 @@ test("a provider restart brings running agents back, and leaves stopped ones sto
   assert.deepEqual(await s.texts(), ["user: remember this", "assistant: ok"]);
 });
 
-test("a turn the provider's restart cut off goes on once the agent is given what is mounted on it again", async (t) => {
+test("the coordinator restores the mounted tree for an interrupted turn", async (t) => {
   const s = await setup(t);
   const { agent } = await s.create();
   let release = () => {};
@@ -409,11 +444,8 @@ test("a turn the provider's restart cut off goes on once the agent is given what
   await until(() => s.requests.length === 1, "the request");
   await s.restart();
   release();
-  // Back, it holds nothing of what is mounted on it: the turn waits for management to give it.
+  // The coordinator restores the last mount tree before allowing work to resume.
   await until(() => s.caller.slots.agents.bound && s.hub.connected(agent), "the agent to be back");
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(s.requests.length, 1);
-  await s.give(agent);
   await until(() => s.requests.length === 2, "the turn to go on");
   assert.match(String(s.requests[1]?.input.at(-1)?.content), /cut off by a restart/);
   await until(async () => (await s.texts()).at(-1) === "assistant: ok", "its reply");
@@ -423,8 +455,8 @@ test("a turn the provider's restart cut off goes on once the agent is given what
 
 test("a message sent before the agent is given what is mounted on it waits for that, working, and goes on once it is; a stop ends the wait", async (t) => {
   const s = await setup(t);
-  const { agent } = await s.create();
-  // Back from a restart, it answers its conversation before management can reach the provider.
+  const { agent } = await s.create("Scout", false);
+  // No mount tree has been supplied to the coordinator yet.
   await s.restart();
   await until(() => s.caller.slots.chat.bound && s.hub.connected(agent), "the agent to be back");
   await s.talk.send({ text: "hello" });
@@ -453,32 +485,13 @@ test("a stopped agent whose connection ended is down until it is stopped or star
   const { agent } = await s.create();
   await s.turn("hello");
   await s.agents.stop({ agent });
-  // Another channel for the same Actor takes its place, then goes.
-  const { credential } = JSON.parse(readFileSync(join(s.dir, "agents.json"), "utf8"))[agent];
-  const other = await connect({
-    hubUrl: s.hubUrl,
-    actorId: agent,
-    credential,
-    slots: { model: llmSession },
-    exports: { chat },
-    start() {},
-  });
-  other.close();
+  s.hub.revoke(agent);
   await until(
     async () => (await s.agents.status({ agent })).state === "down",
     "the agent to be down",
   );
-  // Its connector says it can't do its part, and why.
-  const connector = (await s.agents.status({ agent })).mounted?.find(
-    ({ name }) => name === "connector",
-  );
-  assert.deepEqual(connector && { state: connector.state, detail: connector.detail }, {
-    state: "down",
-    detail: "Its connection to the Hub ended.",
-  });
-  // Off its channel, it can't say its models.
-  await assert.rejects(s.agents.models({ agent }), { code: "unavailable" });
-  // Stopped again, it joins as it was left: read, and taking nothing.
+  // Revocation immediately denies access to the old channel.
+  await assert.rejects(s.agents.models({ agent }), { code: "not_connected" });
   await s.agents.stop({ agent });
   assert.deepEqual(await s.standing({ agent }), { state: "stopped" });
   await until(() => s.caller.slots.chat.bound && s.hub.connected(agent), "the agent to be back");
@@ -575,6 +588,13 @@ async function mountedOf(
   await changed();
   return { changed };
 }
+const offer = (id: string) => ({
+  id,
+  title: id === "notes" ? "Notes" : "Roomy",
+  description: `The ${id} capability.`,
+  arguments: { type: "object" as const, properties: {} },
+});
+
 const offered = (request: Request) => request.tools?.map((tool) => tool.name) ?? [];
 
 test("an agent holds the plugins its list names, of those its provider carries: once it is given, and given again, with no restart", async (t) => {
@@ -609,7 +629,7 @@ test("a plugin its list names that it can't hold, not carried or not loading, it
       saying("roomy", said).apply(ctx, undefined);
     },
   };
-  const s = await setup(t, [saying("notes", said), roomy]);
+  const s = await setup(t, [saying("notes", said), roomy], [offer("notes"), offer("roomy")]);
   const { agent } = await s.create();
   let names = ["notes"];
   const management = await mountedOf(s, agent, () => names);
@@ -650,55 +670,76 @@ test("a plugin its list names that it can't hold, not carried or not loading, it
 
 test("an agent that joins the Hub again unloads the plugins it held before, and holds what its last list names afresh", async (t) => {
   const said: string[] = [];
-  const s = await setup(t, [saying("notes", said)]);
+  const s = await setup(t, [saying("notes", said)], [offer("notes")]);
   const { agent } = await s.create();
   await mountedOf(s, agent, () => ["notes"]);
   await until(() => said.includes("notes loaded"), "the plugin its list names");
-  // Another channel for the same Actor takes its place, then goes: its connection has ended.
-  const { credential } = JSON.parse(readFileSync(join(s.dir, "agents.json"), "utf8"))[agent];
-  const other = await connect({
-    hubUrl: s.hubUrl,
-    actorId: agent,
-    credential,
-    slots: { model: llmSession },
-    exports: { chat },
-    start() {},
-  });
-  other.close();
+  s.hub.revoke(agent);
   await until(
     async () => (await s.agents.status({ agent })).state === "down",
     "the agent to be down",
   );
-  // What it held is still loaded, with no channel to work on, until it joins again.
-  assert.deepEqual(said, ["notes loaded"]);
+  // Loss of the agent channel ends the entire assignment, including its Cordis context.
+  await until(() => said.length === 2, "the disconnected agent's plugin to unload");
+  assert.deepEqual(said, ["notes loaded", "notes unloaded"]);
   await s.agents.start({ agent });
   await until(() => said.length === 3, "its plugins to be held afresh");
   assert.deepEqual(said, ["notes loaded", "notes unloaded", "notes loaded"]);
 });
 
-test("remove closes the Actor and deletes its record, and an agent closed elsewhere is down", async (t) => {
+test("a lost agent channel drains its engine once before its Cordis plugins unload", async (t) => {
+  const events: string[] = [];
+  const s = await setup(t, [saying("notes", events)], [offer("notes")]);
+  const { agent } = await s.create();
+  let disconnect: (() => void) | undefined;
+  const executor = await s.second((ctx, options) => {
+    const engine = startEngine(ctx, options);
+    // The SDK adds close to this context when it opens the channel.
+    disconnect = () => {
+      assert("close" in ctx && typeof ctx.close === "function");
+      ctx.close();
+    };
+    return {
+      ...engine,
+      close: () => engine.close().then(() => void events.push("closed")),
+      settled: () => engine.settled().then(() => void events.push("settled")),
+    };
+  });
+  const placement = s.person.exposed().find((x) => x.slot === "placement");
+  assert(placement?.call.move);
+  await placement.call.move({ agent, executor });
+  await mountedOf(s, agent, () => ["notes"]);
+  await until(() => events.includes("notes loaded"), "the destination's plugin to load");
+  s.gates.push(new Promise<void>((release) => t.after(() => release())));
+  await s.talk.send({ text: "Wait for the model" });
+  await until(() => s.requests.length === 1, "a pending turn");
+  assert(disconnect);
+  disconnect();
+  await until(() => events.includes("notes unloaded"), "the plugin to unload");
+  assert.deepEqual(events, ["notes loaded", "closed", "settled", "notes unloaded"]);
+});
+
+test("retirement and external closure immediately remove the agent record", async (t) => {
   const s = await setup(t);
   const { agent } = await s.create();
   await s.turn("hello");
   const folder = join(s.dir, "agents", agent);
-  assert.ok(existsSync(folder));
-  await s.agents.remove({ agent });
+  assert(!existsSync(folder));
+  assert(s.control.data.agents().some((row) => row.agent === agent));
+  await s.agents.retire({ agent });
   assert.equal(s.hub.state.actor(agent).state, "closed");
   assert.equal(existsSync(folder), false);
+  assert(!s.control.data.agents().some((row) => row.agent === agent));
   await assert.rejects(s.agents.status({ agent }), refused("unknown"));
 
-  const { agent: other } = await s.agents.create({
+  const { agent: other } = await s.agents.allocate({
     creatable: "assistant",
     name: "Other",
     answers: {},
   });
   await s.person.slots.actors.call.close({ actorId: other });
-  await until(
-    async () => (await s.agents.status({ agent: other })).state === "down",
-    "the agent to be down",
-  );
+  await assert.rejects(s.agents.status({ agent: other }), refused("unknown"));
   await assert.rejects(s.agents.start({ agent: other }));
-  // A later provider forgets it: the Hub no longer knows it.
   await s.restart();
   await until(() => s.caller.slots.agents.bound, "the provider to be back");
   await until(
@@ -721,12 +762,6 @@ test("it offers the capabilities it carries, mounts one its agent's list names, 
       if (!room) throw new Error("No room.");
     },
   };
-  const offer = (id: string) => ({
-    id,
-    title: id === "notes" ? "Notes" : "Roomy",
-    description: `The ${id} capability.`,
-    arguments: { type: "object" as const, properties: {} },
-  });
   const s = await setup(t, [saying("notes", said), roomy], [offer("notes"), offer("roomy")]);
   // Offered, by the names of the plugins it carries; one it doesn't carry can't be offered.
   assert.deepEqual(
@@ -792,7 +827,7 @@ test("it offers the capabilities it carries, mounts one its agent's list names, 
 test("every agent it opens holds its summary, mounted, though no list names it: each agent it makes, and again as one joins after a restart", async (t) => {
   const s = await setup(t);
   const { agent } = await s.create();
-  const { agent: other } = await s.agents.create({
+  const { agent: other } = await s.agents.allocate({
     creatable: "assistant",
     name: "Other",
     answers: {},
@@ -816,27 +851,10 @@ test("every agent it opens holds its summary, mounted, though no list names it: 
   assert.deepEqual(await summaryOf(agent), held);
 });
 
-test("an agent made by an earlier release, whose stored state has nothing of a summary, holds one at its first start and summarizes with it", async (t) => {
+test("a coordinator-owned agent retains its summary across executor restarts", async (t) => {
   const s = await setup(t);
-  // Made as an earlier release made it, with nothing of a summary: its Actor, which the provider
-  // creates bound to the model, and its entry in the provider's file. This build opens it first
-  // as the provider starts.
-  const { actorId: agent, credential } = s.hub.state.createActor(s.made.actorId, {
-    name: "Earlier",
-    bindings: [{ slot: "model", provider: s.modelActor.actorId, export: "session" }],
-  });
-  const file = join(s.dir, "agents.json");
-  const stored = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  writeFileSync(file, JSON.stringify({ ...stored, [agent]: { credential, stopped: false } }));
+  const { agent } = await s.create();
   await s.restart();
-  await s.give(agent);
-  s.hub.state.bind(PERSON, {
-    consumer: s.callerId,
-    slot: "chat",
-    provider: agent,
-    export: "chat",
-  });
-  await until(() => s.caller.slots.chat.bound, "the chat binding");
   const held = (await s.agents.status({ agent })).mounted?.find(({ name }) => name === "summary");
   assert.equal(held?.state, "mounted");
   // Three long messages, then a request the model refuses for its length: a summary is due, and
@@ -960,4 +978,318 @@ test("a capability's pass is told whose conversation a request is for, and what 
   const second = await s.turn("and again");
   assert.equal(notes(second).length, 1);
   assert.equal((second.input[0] as { content?: unknown }).content, "(a note)");
+});
+
+test("move a single stopped agent, its dialog, model and plugin state without copying files", async (t) => {
+  const counts: number[] = [];
+  const counter: AgentPlugin = {
+    name: "counter",
+    inject: ["store"],
+    async apply(context: Context) {
+      const next = Number((await context.store.get({ key: "count" })).value ?? 0);
+      await context.store.set({ key: "count", value: next + 1 });
+      counts.push(next);
+    },
+  };
+  const s = await setup(t, [counter], [offer("counter")]);
+  const { agent } = await s.create();
+  await mountedOf(s, agent, () => ["counter"]);
+  await s.agents.setModel({ agent, model: "gpt-b" });
+  await s.turn("remember me");
+  await s.agents.stop({ agent });
+  const { agent: other } = await s.agents.allocate({
+    creatable: "assistant",
+    name: "Second",
+    answers: {},
+  });
+  const prior = s.control.data.agents().find((a) => a.agent === agent)?.scope;
+  assert(prior);
+  const second = await s.second();
+  const placement = s.person.exposed().find((x) => x.slot === "placement");
+  assert(placement?.call.move && placement.call.register && placement.call.detach);
+  await placement.call.move({ agent, executor: second });
+  await until(() => counts.length === 2, "the second counter to load");
+  assert.deepEqual(counts, [0, 1]);
+  assert.equal(
+    s.control.data.agents().find((a) => a.agent === agent)?.instructions,
+    ASSISTANT.instructions,
+  );
+  assert.equal(s.hub.state.actor(prior).state, "closed");
+  assert(!s.hub.connected(prior));
+  assert.equal(s.control.data.agents().find((a) => a.agent === other)?.executor, s.worker.actorId);
+  assert.equal(s.control.data.agents().find((a) => a.agent === agent)?.executor, second);
+  assert.equal((await s.agents.models({ agent })).current, "gpt-b");
+  assert.equal((await s.agents.status({ agent })).state, "stopped");
+  assert.deepEqual(await s.texts(), ["user: remember me", "assistant: ok"]);
+  assert.deepEqual(s.control.data.read(agent, "plugin/counter/count"), { value: 2 });
+  assert.deepEqual(s.control.data.read(other, "plugin/counter/count"), {});
+  await placement.call.move({ agent, executor: second });
+  assert.deepEqual(counts, [0, 1]);
+  await s.agents.start({ agent });
+  await s.turn("keep going");
+  assert.equal((await s.texts()).length, 4);
+  await s.agents.retire({ agent });
+  assert.deepEqual(s.control.data.read(agent, "plugin/counter/count"), {});
+  assert.equal((await s.agents.status({ agent: other })).state, "running");
+});
+
+test("a failed assignment after drain leaves the agent recoverable and its sibling running", async (t) => {
+  const s = await setup(t);
+  const { data } = s.control;
+  const saved = (id: string) => data.agents().find((r) => r.agent === id);
+  const { agent: other } = await s.agents.allocate({
+    name: "Other",
+    creatable: "assistant",
+    answers: {},
+  });
+  const sibling = saved(other);
+  assert(sibling?.scope);
+  const assigned = t.mock.method(data, "assign");
+  const { agent } = await s.create();
+  await s.turn("keep this");
+  await s.agents.stop({ agent });
+  const source = saved(agent)?.scope;
+  assert(source);
+  let failed: string | undefined;
+  const destination = await s.second(() => {
+    // Discovery succeeded and the destination opened its store before the engine failed.
+    failed = saved(agent)?.scope;
+    throw new Refused("unavailable", "The destination failed to start.");
+  });
+  const placement = s.person.exposed().find((x) => x.slot === "placement");
+  assert(placement?.call.move);
+  await assert.rejects(
+    placement.call.move({ agent, executor: destination }),
+    refused("unavailable"),
+  );
+  assert(failed && failed !== source);
+  for (const scope of [source, failed]) {
+    assert.equal(s.hub.state.actor(scope).state, "closed");
+    assert(!s.hub.connected(scope));
+  }
+  assert(!s.hub.connected(agent));
+  assert.equal(saved(agent)?.scope, undefined);
+  assert.equal((await s.standing({ agent })).state, "down");
+  assert.deepEqual(saved(other), sibling);
+  assert(s.hub.connected(sibling.scope));
+
+  const stale = assigned.mock.calls.map((call) => call.result);
+  assert.equal(stale.length, 2);
+  const rejectLateWrites = async () => {
+    for (const handle of stale) {
+      assert(handle);
+      await assert.rejects(handle.set({ key: "late", value: true }), /expired/);
+    }
+    assert.deepEqual(data.read(agent, "late"), {});
+  };
+  await rejectLateWrites();
+  const replacement = await s.second();
+  await placement.call.move({ agent, executor: replacement });
+  const fresh = saved(agent)?.scope;
+  assert(fresh && fresh !== source && fresh !== failed);
+  await rejectLateWrites();
+  assert.equal((await s.standing({ agent })).state, "stopped");
+  assert.deepEqual(await s.texts(), ["user: keep this", "assistant: ok"]);
+  await s.agents.start({ agent });
+  await s.turn("continue");
+  assert.deepEqual(saved(other), sibling);
+  assert.equal((await s.standing({ agent: other })).state, "running");
+});
+
+test("a storage grant without an assignment cannot read or write, and a retired session cannot rejoin", async (t) => {
+  const s = await setup(t);
+  const { agent } = await s.create();
+  const actor = s.hub.state.createActor(PERSON, {
+    name: "Unassigned",
+    bindings: [{ slot: "state", provider: s.control.id, export: "state" }],
+  });
+  const address = {
+    actorId: actor.actorId,
+    credential: s.hub.lease(actor.actorId),
+    hubUrl: s.hubUrl,
+    slots: { state: kv },
+  };
+  const channel = await s.join_(connect(address));
+  await assert.rejects(
+    channel.slots.state.call.get({ key: "plugin/counter/count" }),
+    refused("forbidden"),
+  );
+  await assert.rejects(
+    channel.slots.state.call.set({ key: agent, value: "bad" }),
+    refused("forbidden"),
+  );
+  s.hub.revoke(actor.actorId);
+  await channel.closed;
+  await assert.rejects(connect(address), refused("forbidden"));
+});
+
+test("detaching an executor removes its routes and leases while retaining the coordinator's data", async (t) => {
+  const s = await setup(t);
+  const { agent } = await s.create();
+  await s.turn("saved here");
+  const executor = s.worker.actorId;
+  const placement = s.person.exposed().find((x) => x.slot === "placement");
+  assert(placement?.call.move && placement.call.register && placement.call.detach);
+  const scope = s.control.data.agents()[0]?.scope;
+  assert(scope);
+  await placement.call.detach({ executor });
+  assert.equal(s.hub.state.actor(scope).state, "closed");
+  assert.equal(s.hub.connected(agent), false);
+  assert.equal(
+    s.hub.state.bindings(s.control.id).some((b) => b.provider === executor),
+    false,
+  );
+  assert.deepEqual(s.control.data.executors(), []);
+  assert.equal((await s.agents.status({ agent })).state, "down");
+  const other = await s.second();
+  await placement.call.move({ agent, executor: other });
+  assert.deepEqual(await s.texts(), ["user: saved here", "assistant: ok"]);
+  await placement.call.register({ executor });
+  assert.equal(s.control.data.agents()[0]?.executor, other);
+  assert.equal((await s.agents.status({ agent })).state, "running");
+});
+
+test("losing an executor closes its still-connected agent and storage channels", async (t) => {
+  const s = await setup(t);
+  const { agent } = await s.create();
+  await s.turn("kept in the coordinator");
+  const scope = s.control.data.agents()[0]?.scope;
+  assert(scope);
+  assert(s.hub.connected(scope));
+  assert(s.hub.connected(agent));
+  s.hub.state.closeActor(PERSON, s.worker.actorId);
+  await until(() => !s.hub.connected(s.worker.actorId), "the worker to disconnect");
+  assert(!s.hub.connected(agent));
+  assert.equal(s.hub.state.actor(scope).state, "closed");
+  const target = await s.second();
+  const placement = s.person.exposed().find((x) => x.slot === "placement");
+  assert(placement?.call.move);
+  await placement.call.move({ agent, executor: target });
+  assert.deepEqual(await s.texts(), ["user: kept in the coordinator", "assistant: ok"]);
+});
+
+test("a returning executor restores compatible agents independently and keeps the rest recoverable", async (t) => {
+  const said: string[] = [];
+  const s = await setup(t, [saying("notes", said)], [offer("notes")]);
+  const { agent } = await s.create();
+  let names = ["notes"];
+  const management = await mountedOf(s, agent, () => names);
+  await s.turn("remember this conversation");
+  const { agent: other } = await s.agents.allocate({
+    name: "Plain",
+    creatable: "assistant",
+    answers: {},
+  });
+  await s.give(other);
+  await s.agents.stop({ agent: other });
+  const previous = s.control.data.agents().find((r) => r.agent === other)?.scope;
+  assert(previous);
+  // The Hub already knows this executor. It joins with its own identity, without an owner call.
+  await s.reconnect([]);
+  await until(
+    async () => (await s.standing({ agent: other })).state === "stopped",
+    "the other agent to rejoin",
+  );
+  assert.equal(s.hub.state.actor(previous).state, "closed");
+  const down = await s.standing({ agent });
+  assert.equal(down.state, "down");
+  assert.match(down.detail ?? "", /notes/);
+  assert(!s.hub.connected(agent));
+  names = [];
+  await management.changed();
+  await s.capabilities.unmount({ agent, mounted: "notes" });
+  await s.agents.start({ agent });
+  assert.deepEqual(await s.texts(), ["user: remember this conversation", "assistant: ok"]);
+  assert.equal((await s.standing({ agent: other })).state, "stopped");
+});
+
+test("a refused start cannot arm a stopped agent and a detached executor needs explicit registration", async (t) => {
+  const s = await setup(t);
+  const { agent } = await s.create();
+  const executor = s.worker.actorId;
+  const placement = s.person.exposed().find((x) => x.slot === "placement");
+  assert(placement?.call.detach && placement.call.register);
+  await placement.call.detach({ executor });
+  await s.agents.stop({ agent });
+  await assert.rejects(s.agents.start({ agent }), refused("not_connected"));
+  assert.equal(s.control.data.agents()[0]?.stopped, true);
+  await s.reconnect();
+  assert.deepEqual(s.control.data.executors(), []);
+  assert.deepEqual((await s.agents.creatable({})).creatables, []);
+  assert(!s.hub.connected(agent));
+  await placement.call.register({ executor });
+  assert.equal((await s.standing({ agent })).state, "stopped");
+  await assert.rejects(s.talk.send({ text: "too soon" }), refused("busy"));
+});
+
+test("losing either one of an agent's channels closes the pair and leaves sibling sessions alone", async (t) => {
+  const s = await setup(t);
+  const { agent } = await s.create();
+  await s.turn("keep across both drops");
+  const { agent: other } = await s.agents.allocate({
+    name: "Other",
+    creatable: "assistant",
+    answers: {},
+  });
+  const scopeOf = (agent: string) => s.control.data.agents().find((r) => r.agent === agent)?.scope;
+  const otherScope = scopeOf(other);
+  assert(otherScope);
+  for (const channel of ["agent", "store"]) {
+    const scope = scopeOf(agent);
+    assert(scope);
+    s.hub.revoke(channel === "agent" ? agent : scope);
+    assert(!s.hub.connected(scope));
+    assert(!s.hub.connected(agent));
+    assert.equal(scopeOf(agent), undefined);
+    assert.equal(s.hub.state.actor(scope).state, "closed");
+    assert.equal(scopeOf(other), otherScope);
+    assert.equal((await s.standing({ agent: other })).state, "running");
+    await s.agents.start({ agent });
+    assert(scopeOf(agent));
+    assert.notEqual(scopeOf(agent), scope);
+    assert.deepEqual(await s.texts(), ["user: keep across both drops", "assistant: ok"]);
+  }
+});
+
+test("a reconnect cannot restore an executor grant the owner withdrew", async (t) => {
+  const s = await setup(t);
+  const { agent } = await s.create();
+  const executor = s.worker.actorId;
+  const routes = () =>
+    s.hub.state
+      .bindings(s.control.id)
+      .filter((b) => b.consumer === s.control.id && b.provider === executor && b.exposed);
+  const grant = routes().find((b) => b.export === "capabilities");
+  assert(grant);
+  s.hub.state.unexpose(PERSON, s.control.id, grant.slot);
+  await until(() => !s.hub.connected(agent), "revocation of the assignment");
+  await s.reconnect();
+  assert.deepEqual(
+    routes().map((b) => b.export),
+    ["execution"],
+  );
+  assert.equal((await s.standing({ agent })).state, "down");
+  await s.control.register(executor);
+  assert.equal((await s.standing({ agent })).state, "running");
+  assert.equal(routes().length, 2);
+});
+
+test("loss of placement ends the assignments even if their executor is still up", async (t) => {
+  const s = await setup(t);
+  const { agent } = await s.create();
+  await s.turn("saved before the connection ended");
+  const { scope } = s.control.data.agents()[0] ?? {};
+  assert(scope);
+  // Close just the coordinator's channel while preserving its identity and database.
+  s.hub.lease(s.control.id);
+  s.hub.revoke(s.control.id);
+  assert(s.hub.connected(s.worker.actorId));
+  assert(!s.hub.connected(agent));
+  assert(!s.hub.connected(scope));
+  assert.equal(s.hub.state.actor(scope).state, "closed");
+  const saved = s.control.data.agents()[0];
+  assert.equal(saved?.agent, agent);
+  assert.equal(saved?.scope, undefined);
+  assert.deepEqual(s.control.data.executors(), [s.worker.actorId]);
+  await assert.rejects(s.control.register(s.worker.actorId), refused("not_connected"));
 });

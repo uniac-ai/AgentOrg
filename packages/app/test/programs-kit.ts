@@ -21,7 +21,7 @@ type Reply = {
   payload?: unknown;
 };
 
-export function personOf(app: App, home: string) {
+export function personOf(app: Pick<App, "url">, home: string) {
   const socket = new WebSocket(`${app.url.replace("http", "ws")}/api`, {
     headers: { Authorization: `Bearer ${readFileSync(join(home, "cli-token"), "utf8").trim()}` },
   });

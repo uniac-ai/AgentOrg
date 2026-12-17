@@ -80,7 +80,9 @@ test(
     await panel(page).getByLabel("What it's for").fill("Keeps dependencies current");
     await panel(page).getByRole("button", { name: "Create", exact: true }).click();
     await page.waitForURL(/#\/team\/a-6$/);
-    const { avatar, ...rest } = gateway.calls.find((c) => c.method === "create")?.input ?? {};
+    const call = gateway.calls.find((c) => c.slot === "creation" && c.method === "create");
+    assert.deepEqual(call?.input.choice, { executor: "willow", revision: "r1" });
+    const { avatar, ...rest } = (call?.input.request ?? {}) as Record<string, unknown>;
     assert.match(String(avatar), /^v1[a-z0-9.-]*$/, "the avatar chosen, as its string");
     assert.deepEqual(rest, {
       stack: {
@@ -99,7 +101,40 @@ test(
 );
 
 test(
-  "in Create only the name, what it's for, the avatar and the template can change: what it can do is shown beside the card, each unit by its logo and its name, and no field of a unit is a control",
+  "a lost provider keeps its label distinct from a live name until the same executor returns",
+  withGateway(async (gateway) => {
+    const first = { executor: "east12a7c", revision: "r1", name: "Pine" };
+    const second = { executor: "west32a7c", revision: "r2", name: "Pine" };
+    const literal = { executor: "other4321", revision: "r3", name: "Pine · 12a7c" };
+    gateway.emptyLists();
+    gateway.setAccount("none");
+    gateway.setExecutors([first, second]);
+    const page = await open(gateway);
+    await create(page);
+    const picker = panel(page).getByRole("combobox", { name: "Execution provider" });
+    const labels = () => picker.locator("option").allTextContents();
+    const submit = panel(page).getByRole("button", { name: "Create", exact: true });
+    await panel(page).getByLabel("Name").fill("Skylark");
+    await picker.and(page.locator(":enabled")).waitFor();
+    await picker.press("Home");
+    assert.equal(await picker.getAttribute("title"), "Pine · 12a7c");
+    gateway.setExecutors([second, literal]);
+    await panel(page).getByText("Selected provider unavailable.").waitFor();
+    assert.equal(await picker.inputValue(), "");
+    assert.ok(await submit.isDisabled());
+    assert.deepEqual(await labels(), ["Pine · 12a7c", "Pine · 32a7c", "Pine · 12a7c · 4321"]);
+    gateway.setExecutors([literal, second, { ...first, revision: "r4" }]);
+    await submit.and(page.locator(":enabled")).waitFor();
+    assert.deepEqual(await labels(), ["Pine · 12a7c", "Pine · 32a7c", "Pine · t12a7c"]);
+    assert.equal(await picker.getAttribute("title"), "Pine · t12a7c");
+    assert.equal(await picker.inputValue(), first.executor);
+    assert.equal(made(gateway), 0);
+    await page.close();
+  }),
+);
+
+test(
+  "in Create only the name, what it's for, the avatar, the template and the executor can change: what it can do is shown beside the card, each unit by its logo and its name, and no field of a unit is a control",
   withGateway(async (gateway) => {
     const page = await open(gateway);
     await create(page);
@@ -114,7 +149,7 @@ test(
         .filter((e) => e.getBoundingClientRect().width > 0)
         .map((e) => e.getAttribute("aria-label")),
     );
-    assert.deepEqual(controls, ["Name", "What it's for"]);
+    assert.deepEqual(controls, ["Name", "What it's for", "Execution provider"]);
     const can = detail(page);
     assert.deepEqual(
       (await can.getByRole("listitem").allInnerTexts()).map((text) => text.split("\n")[0]),

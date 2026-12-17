@@ -5,7 +5,7 @@
  * stay in memory.
  */
 import { type ChatMessage, Conversation, type chat, LATEST_TEXT_MAX } from "@agentorg/interfaces";
-import { Entry, type Looper, type LooperOut, textOf } from "@agentorg/looper";
+import type { Looper, LooperOut } from "@agentorg/looper";
 import { type Export, type Log, Refused } from "@agentorg/sdk";
 import { z } from "zod";
 import type { KvStore as Store } from "./bundled.js";
@@ -20,26 +20,14 @@ type Emitted<E extends keyof (typeof chat)["events"]> = z.input<
   (typeof chat)["events"][E]["payload"]
 >;
 
-/** Where the one conversation an agent had before it had chats was kept. */
-const LEGACY = "msg/";
-/** Stored values read at once when the entries, or that conversation, are first loaded. */
+/** Maximum number of conversation entries to load at once. */
 const READS = 16;
-/** The chat that the one conversation an agent had before it had chats becomes. */
-const FIRST = "first";
 const PAGE = 50;
 /** The person, as the Hub names them when they call. */
 const PERSON = "person";
 /** A conversation's entry is kept under `conversations/<with>`. */
 const CONVERSATIONS = "conversations/";
 const entryKey = (party: string) => CONVERSATIONS + encodeURIComponent(party);
-/** Where a chat's entry was kept before an agent had one conversation with each party. */
-const CHATS_BEFORE = "chats/";
-/**
- * The first line management wrote into a message an agent sent another through it, as control's
- * `agent_send` wrote it before an agent sent its own: a chat that began so was that agent's.
- */
-const FROM_AGENT = /^An agent, ".*", says:\n/;
-
 /** What is kept of a conversation beside its record. */
 const Stored = z.object({
   /** The looper's thread it is. */
@@ -52,13 +40,6 @@ const Stored = z.object({
   problem: z.object({ code: z.string(), message: z.string() }).optional(),
 });
 type Stored = z.output<typeof Stored>;
-/** What was kept of a chat, before. */
-const ChatBefore = z.object({
-  at: z.string(),
-  order: z.number(),
-  problem: z.object({ code: z.string(), message: z.string() }).optional(),
-});
-
 interface Held {
   /** Who it is with. */
   with: string;
@@ -86,22 +67,11 @@ export function serveChat(
   exports: { chat: Export<typeof chat> },
   options: {
     store: Store;
-    /**
-     * The looper's calls by thread, as the agent's loop gives them: what it refuses is refused as
-     * the conversation's. `forget` is not held until the conversations are read, as the looper's
-     * own calls are: an upgrade runs while they are being read.
-     */
-    looper: Pick<Looper, "send" | "answer" | "page"> & {
-      /** Delete `threads`' records, with the pieces of work that followed only them. */
-      forget(threads: string[]): Promise<{ works: number }>;
-      /** The looper's key of a thread's record, in the agent's store. */
-      recordKey(thread: string): string;
-    };
+    looper: Pick<Looper, "send" | "answer" | "page">;
     log: Log;
   },
 ) {
   const { store, looper, log } = options;
-  const { recordKey } = looper;
   /** Each event of a conversation goes to its party, `to`, and to the person; a status to all. */
   const emit: {
     message(message: Emitted<"message">, to: string): void;
@@ -223,124 +193,9 @@ export function serveChat(
     return held;
   };
 
-  /**
-   * The conversation an agent had before it had chats becomes its first chat. Its entry is written
-   * before any message moves, from all of them, so a move cut short goes on from where it stopped
-   * with the entry it began with.
-   */
-  const adopt = async () => {
-    const keys = await keysUnder(store, LEGACY);
-    if (keys.length === 0) return;
-    const values: unknown[] = [];
-    for (let at = 0; at < keys.length; at += READS)
-      values.push(
-        ...(await Promise.all(keys.slice(at, at + READS).map((key) => store.get({ key })))).map(
-          (read) => read.value,
-        ),
-      );
-    if (!ChatBefore.safeParse((await store.get({ key: CHATS_BEFORE + FIRST })).value).success) {
-      const read = values.flatMap((value) => {
-        const entry = Entry.safeParse(value);
-        return entry.success ? [entry.data] : [];
-      });
-      await store.set({
-        key: CHATS_BEFORE + FIRST,
-        value: { at: read[0]?.at ?? new Date().toISOString(), order: 0 },
-      });
-    }
-    for (const [i, key] of keys.entries()) {
-      if (values[i] !== undefined)
-        await store.set({
-          key: `${recordKey(FIRST)}${key}`,
-          value: values[i] as z.core.util.JSONType,
-        });
-      await store.delete({ key });
-    }
-    log.info("The conversation it had is now its first chat.", { messages: keys.length });
-  };
-  /** What a thread keeps: its first user message, and the newest of all, as stored. */
-  const endsOf = async (thread: string) => {
-    const keys = await keysUnder(store, recordKey(thread));
-    const read = async (key: string) => {
-      const entry = Entry.safeParse((await store.get({ key })).value);
-      return entry.success ? entry.data : undefined;
-    };
-    let opening: Entry | undefined;
-    for (const key of keys) {
-      opening = await read(key);
-      if (opening?.role === "user") break;
-      opening = undefined;
-    }
-    let newest: Entry | undefined;
-    for (const key of [...keys].reverse()) {
-      newest = await read(key);
-      if (newest) break;
-    }
-    return { opening, newest };
-  };
-  /**
-   * The chats an agent had before it had one conversation with each party: of the person's, and of
-   * any conversation with the person kept already, the one whose newest message is the newest
-   * becomes their conversation. Every other chat is deleted, those another agent started too, with
-   * the pieces of work that followed only those. The conversation is written before anything is
-   * deleted, so an upgrade cut short goes on from it; one run again after a rollback weighs the
-   * chats made since against it.
-   */
-  const upgrade = async () => {
-    const keys = await keysUnder(store, CHATS_BEFORE);
-    if (keys.length === 0) return;
-    const ids = keys.map((key) => key.slice(CHATS_BEFORE.length));
-    const already = Stored.safeParse((await store.get({ key: entryKey(PERSON) })).value);
-    const candidates: { stored: Stored; newest: string }[] = [];
-    if (already.success) {
-      const { newest } = await endsOf(already.data.thread);
-      candidates.push({ stored: already.data, newest: newest?.at ?? already.data.at });
-    }
-    for (const [i, id] of ids.entries()) {
-      const before = ChatBefore.safeParse((await store.get({ key: keys[i] as string })).value);
-      if (!before.success) continue;
-      const { opening, newest } = await endsOf(id);
-      // A chat with no message of the person's, or one an agent began, is not theirs: but the
-      // conversation the agent had before it had chats was theirs.
-      if (id !== FIRST && (!opening || FROM_AGENT.test(textOf(opening)))) continue;
-      const shown = newest && newest.role !== "tool" && !newest.unsent ? newest : undefined;
-      candidates.push({
-        stored: {
-          thread: id,
-          at: before.data.at,
-          order: before.data.order,
-          ...(shown
-            ? {
-                latest: {
-                  id: shown.id,
-                  at: shown.at,
-                  role: shown.role as "user" | "assistant",
-                  text: head(textOf(shown), LATEST_TEXT_MAX),
-                },
-              }
-            : {}),
-          ...(before.data.problem ? { problem: before.data.problem } : {}),
-        },
-        newest: newest?.at ?? before.data.at,
-      });
-    }
-    const kept = candidates.sort((a, b) => b.newest.localeCompare(a.newest))[0]?.stored;
-    if (kept) await store.set({ key: entryKey(PERSON), value: kept });
-    const gone = [
-      ...ids,
-      ...(already.success && already.data.thread !== kept?.thread ? [already.data.thread] : []),
-    ].filter((thread) => thread !== kept?.thread);
-    const { works } = await looper.forget(gone);
-    for (const id of ids) await store.delete({ key: CHATS_BEFORE + id });
-    log.info(
-      `One conversation per party: kept ${kept ? 1 : 0}, deleted ${gone.length} chats and ${works} pieces of work.`,
-    );
-  };
   const load = () => {
     if (loaded) return loaded;
     const attempt = (async () => {
-      await adopt();
-      await upgrade();
       const keys = await keysUnder(store, CONVERSATIONS);
       for (let at = 0; at < keys.length; at += READS) {
         const some = keys.slice(at, at + READS);

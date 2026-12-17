@@ -572,14 +572,21 @@ test("a capability naming a plugin the agent already holds, or taking it past 64
         name: `part-${n}-${i}`,
       })),
     }));
-  await holding(() => full(64));
   const channel = s.agentChannel(agent);
+  // The unit catalog can be ready before management has sent the new settings.
+  // Observe the mount notification for this restart before reading the simulated executor.
+  const restore = async (count: number) => {
+    const sent = s.listed(agent);
+    await holding(() => full(count));
+    await until(() => s.listed(agent) > sent);
+  };
+  await restore(64);
   assert.equal((await settingsRead(channel)).held.length, 64);
   assert.deepEqual(await problems({ agent, unit: memory }), [
     { message: "An agent holds at most 64 plugins." },
   ]);
   await assert.rejects(adding(), refused("invalid"));
-  await holding(() => full(63));
+  await restore(63);
   await adding();
   const now = (await settingsRead(channel)).held;
   assert.equal(now.length, 64);

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
-  agentProvider,
+  agentControl,
   hubActors,
   hubAudit,
   hubBindings,
@@ -429,15 +429,15 @@ test("an update on either end keeps a binding: it differs until both ends declar
   assert.deepEqual(wired(), ["agent pad other@1"]);
 });
 
-test("management's slot to an agent provider keeps its binding when either end declares agent.provider@2 in place of @1, whichever is first", (t) => {
+test("management's slot to an agent provider keeps its binding when either end declares agent.control@1 in place of another contract, whichever is first", (t) => {
   const { state } = open(t);
   // The first major, as both ends declared it before the upgrade: no `mounted`.
-  const { mounted: _, ...methods } = agentProvider.methods;
+  const { mounted: _, ...methods } = agentControl.methods;
   const before = describeInterface(
-    defineInterface({ name: "agent.provider", major: 1, kind: "rpc", methods }),
+    defineInterface({ name: "example.control", major: 1, kind: "rpc", methods }),
   );
-  const after = describeInterface(agentProvider);
-  assert.deepEqual([before.id, after.id], ["agent.provider@1", "agent.provider@2"]);
+  const after = describeInterface(agentControl);
+  assert.deepEqual([before.id, after.id], ["example.control@1", "agent.control@1"]);
   for (const first of ["provider", "management"] as const) {
     const provider = state.createActor(PERSON, { name: "Agents" }).actorId;
     const management = state.createActor(PERSON, { name: "Management" }).actorId;
@@ -460,15 +460,15 @@ test("management's slot to an agent provider keeps its binding when either end d
     assert.equal(bound(), `${provider} provider ${slot} differs`, first);
     // Then the other: it works again as it was, made by no one anew.
     declare(other, after);
-    assert.equal(bound(), `${provider} provider agent.provider@2`, first);
+    assert.equal(bound(), `${provider} provider agent.control@1`, first);
   }
 });
 
-test("management's slot to an agent provider made by exposing its export, as the app makes it, goes when the provider declares agent.provider@2, and exposing it again, as each start does, makes it at @2", (t) => {
+test("management's slot to an agent provider made by exposing its export, as the app makes it, goes when the provider declares agent.control@1, and exposing it again, as each start does, uses the current interface", (t) => {
   const { state } = open(t);
-  const { mounted: _, ...methods } = agentProvider.methods;
+  const { mounted: _, ...methods } = agentControl.methods;
   const before = describeInterface(
-    defineInterface({ name: "agent.provider", major: 1, kind: "rpc", methods }),
+    defineInterface({ name: "example.control", major: 1, kind: "rpc", methods }),
   );
   const provider = state.createActor(PERSON, { name: "Agents" }).actorId;
   const management = state.createActor(PERSON, { name: "Management" }).actorId;
@@ -476,12 +476,12 @@ test("management's slot to an agent provider made by exposing its export, as the
   state.declareExternal(management, { slots: {}, exports: {} });
   const expose = () => state.expose(PERSON, { provider, export: "provider", to: management }).slot;
   const slot = expose();
-  assert.equal(state.binding(management, slot)?.interface, "agent.provider@1");
-  const after = describeInterface(agentProvider);
+  assert.equal(state.binding(management, slot)?.interface, "example.control@1");
+  const after = describeInterface(agentControl);
   state.declareExternal(provider, { slots: {}, exports: { provider: after } });
   assert.equal(state.binding(management, slot), undefined);
   assert.equal(expose(), slot);
-  assert.equal(state.binding(management, slot)?.interface, "agent.provider@2");
+  assert.equal(state.binding(management, slot)?.interface, "agent.control@1");
 });
 
 test("one optional member added to tools@1 keeps an agent's exposed tools as they were, and its model kept until both ends declare the same", (t) => {

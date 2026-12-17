@@ -18,6 +18,7 @@ export {
 } from "./exposure/chat.js";
 export { Item, llmSession, OutputItem, Tool } from "./exposure/llm-session.js";
 export { PICTURE_MAX, PICTURES_MAX, Picture, Pictures } from "./exposure/picture.js";
+export { ProviderLoginState, providerLogin } from "./exposure/provider-login.js";
 export { ToolEntry, tools } from "./exposure/tools.js";
 export {
   Activity,
@@ -54,6 +55,7 @@ export {
 } from "./joining/hub.js";
 export { agents2, ListedTemplate2, MountedCapability2, Template2 } from "./management/agents-2.js";
 export { ConnectionKind, ConnectionParams } from "./management/connection.js";
+export { creation } from "./management/creation.js";
 export {
   AgentCapability,
   Avatar,
@@ -71,18 +73,6 @@ export {
 } from "./management/manager.js";
 export { kv } from "./page/kv.js";
 export {
-  Added,
-  AgentStatus,
-  Answers,
-  agentProvider,
-  Creatable,
-  CreatableId,
-  HELD_MAX,
-  HeldCapability,
-  OwnCapability,
-  ProvidedStatus,
-} from "./provider/agent-provider.js";
-export {
   ArgumentProblem,
   ArgumentsSchema,
   CapabilityDefinition,
@@ -98,6 +88,21 @@ export {
   ConnectionTarget,
   ConnectionTool,
 } from "./provider/connection.js";
+export {
+  Added,
+  AgentStatus,
+  Answers,
+  agentControl,
+  agentExecution,
+  Creatable,
+  CreatableId,
+  ExecutionChoice,
+  HELD_MAX,
+  HeldCapability,
+  OwnCapability,
+  ProvidedStatus,
+  placement,
+} from "./provider/execution.js";
 export { Arguments, ROOTS_MAX, SettingsRoot } from "./provider/mounted.js";
 export { CapabilityPlugin, PluginName } from "./provider/plugins.js";
 export { SKILL_FILE_MAX, SkillEntry, SkillName, SkillPath } from "./provider/skills.js";

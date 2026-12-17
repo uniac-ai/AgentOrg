@@ -153,6 +153,10 @@ test(
       (await chatgpt.innerText()).split("\n").filter((word) => word.trim()),
       ["ChatGPT", "sam@example.com", "Plus", "Manage usage", "Sign out"],
     );
+    const usage = chatgpt.getByRole("link", { name: "Manage usage" });
+    assert.equal(await usage.getAttribute("href"), "https://chatgpt.com/settings/usage");
+    assert.equal(await usage.getAttribute("target"), "_blank");
+    assert.equal(await usage.getAttribute("rel"), "noopener noreferrer");
     for (const state of ["ineligible", "signed_in", "signed_out"] as const) {
       gateway.setAccount(state);
       if (state === "signed_in") {
@@ -173,7 +177,7 @@ test(
               "ChatGPT",
               "Signed out",
               "This ChatGPT account isn't eligible to use its plan in this app.",
-              "Use another account",
+              "Continue with ChatGPT",
             ],
       );
       // The same way in as the banner's, under the words, as wide as they have room for: the

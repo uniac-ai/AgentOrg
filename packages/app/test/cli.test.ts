@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
@@ -69,17 +78,29 @@ test("agentorg runs the app; while it runs, the person's commands go through it"
   assert.match(started, /^AgentOrg at http:\/\/127\.0\.0\.1:\d+, home /);
   assert.doesNotMatch(started, /signin#/);
   // The person's channel is the app's: a command through it works where its own channel couldn't.
-  // The built-ins, and the two the first run makes beside serving, once it has.
-  const names = async () => {
+  // The Assistant and its storage and tools can join while the programs are starting.
+  const want = [
+    "AgentOrg",
+    "ChatGPT",
+    "Computers",
+    "Executor",
+    "Local",
+    "Management",
+    "hub",
+    "person",
+  ];
+  const ready = async () => {
     const actors = await run("actors", "--home", home);
     assert.equal(actors.code, 0, actors.stderr);
-    const listed = JSON.parse(actors.stdout) as { actors: { name: string }[] };
-    return listed.actors.map((a) => a.name).sort();
+    const listed = JSON.parse(actors.stdout) as { actors: { name: string; connected: boolean }[] };
+    return listed.actors
+      .filter((a) => want.includes(a.name) && (a.name === "hub" || a.connected))
+      .map((a) => a.name)
+      .sort();
   };
-  const want = ["AgentOrg", "ChatGPT", "Computers", "Local", "Management", "hub", "person"];
-  let listed = await names();
+  let listed = await ready();
   for (const end = Date.now() + 30_000; listed.join() !== want.join() && Date.now() < end; )
-    listed = await names();
+    listed = await ready();
   assert.deepEqual(listed, want);
   // The person's notes are the gateway's own.
   const notes = await run("call", "store", "get", '{"key":"none"}', "--home", home);
@@ -122,6 +143,32 @@ test("agentorg runs the app; while it runs, the person's commands go through it"
   app.kill("SIGTERM");
   await exited;
   assert.throws(() => readFileSync(join(home, "app.json")));
+});
+
+test("hub and start refuse an executor-owned home before writing or setting up a service", async (t) => {
+  const own = account(t);
+  const home = join(own.HOME, "home");
+  const registry = join(home, "programs", "agents", "agents.json");
+  mkdirSync(dirname(registry), { recursive: true });
+  writeFileSync(registry, "{}\n");
+  const snapshot = () =>
+    ["", ...readdirSync(own.HOME, { recursive: true, encoding: "utf8" }).sort()].map((path) => {
+      const { ino, mode, size, ctimeNs, mtimeNs } = statSync(join(own.HOME, path), {
+        bigint: true,
+      });
+      return [path, ino, mode, size, ctimeNs, mtimeNs];
+    });
+  const before = snapshot();
+  for (const args of [["hub", "--port", "0"], ["start"]]) {
+    assert.deepEqual(await runIn(own, ...args, "--home", home), {
+      code: 1,
+      stdout: "",
+      stderr:
+        "This home contains executor-owned agents. Preserve it and start the coordinator in a new home.\n",
+    });
+    assert.deepEqual(snapshot(), before);
+    assert.equal(readFileSync(registry, "utf8"), "{}\n");
+  }
 });
 
 test("status says when the app isn't running; the service commands take no arguments", async (t) => {

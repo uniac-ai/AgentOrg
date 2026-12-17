@@ -1,0 +1,107 @@
+// node scripts/coordinator/pack.mjs DIR
+// Assemble just the coordinator, the browser opener and this release's frontend archive.
+// The release workflow has built the workspaces and populated npm's cache from the lockfile.
+import { execFileSync } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { writeWebArchive } from "../release-archive.mjs";
+import { putCoordinator } from "./assets.mjs";
+
+const source = fileURLToPath(new URL("../../", import.meta.url));
+const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+const dir = resolve(process.argv[2] ?? ".");
+const { version } = read(join(source, "packages/app/package.json"));
+const page = join(dir, `agentorg-frontend-${version}.tgz`);
+const folders = [
+  "wire",
+  "sdk",
+  "interfaces",
+  "coordinator/hub",
+  "coordinator/mcp",
+  "coordinator/manager",
+  "coordinator/gateway",
+  "coordinator/start",
+  "person/cli",
+].map((name) => `packages/${name}`);
+const work = mkdtempSync(join(tmpdir(), "coordinator-pack-"));
+const output = join(work, "agentorg");
+const put = (file, value) =>
+  writeFileSync(join(output, file), `${JSON.stringify(value, null, 2)}\n`);
+try {
+  mkdirSync(output);
+  const lock = read(join(source, "package-lock.json"));
+  const { license, engines } = lock.packages[""];
+  const manifest = {
+    name: "agentorg",
+    private: true,
+    type: "module",
+    version,
+    license,
+    engines,
+    workspaces: folders,
+  };
+  put("package.json", manifest);
+  lock.packages[""] = { ...manifest };
+  lock.version = version;
+  for (const folder of folders) {
+    const dest = join(output, folder);
+    const spec = read(join(source, folder, "package.json"));
+    mkdirSync(dest, { recursive: true });
+    delete spec.devDependencies;
+    delete spec.scripts;
+    put(`${folder}/package.json`, spec);
+    for (const file of spec.files)
+      cpSync(join(source, folder, file), join(dest, file), { recursive: true });
+    for (const entry of Object.values(spec.exports))
+      if (!existsSync(join(dest, entry.default))) throw new Error(`Missing build of ${spec.name}`);
+  }
+  // Exclude the other workspaces entirely. A missing production dependency must fail the pack.
+  for (const [key, entry] of Object.entries(lock.packages)) {
+    if (
+      (key.startsWith("packages/") &&
+        !folders.some((dir) => key === dir || key.startsWith(`${dir}/`))) ||
+      (entry.link && !folders.includes(entry.resolved))
+    )
+      delete lock.packages[key];
+  }
+  put("package-lock.json", lock);
+  execFileSync(
+    "npm",
+    ["ci", "--offline", "--ignore-scripts", "--omit=dev", "--no-fund", "--no-audit"],
+    { cwd: output },
+  );
+  rmSync(join(output, "package-lock.json"));
+  const installed = read(join(output, "node_modules/.package-lock.json"));
+  const forbidden = [
+    "@agentorg/agent-provider",
+    "@agentorg/computer-sdk",
+    "@agentorg/computer",
+    "@agentorg/looper",
+    "@agentorg/mac-install",
+    "@agentorg/memory",
+    "@agentorg/summary",
+    "@agentorg/shell",
+    "assistant",
+    "chatgpt",
+  ];
+  for (const key of Object.keys(installed.packages)) {
+    if (forbidden.some((name) => key.endsWith(`node_modules/${name}`)))
+      throw new Error(`Unexpected package ${key}`);
+  }
+  putCoordinator(output, page);
+  const archive = join(dir, `agentorg-coordinator-${version}.tgz`);
+  await writeWebArchive(work, "agentorg", archive);
+  console.log(archive);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

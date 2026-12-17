@@ -57,6 +57,9 @@ export const Creatable = z.object({
   capability: OwnCapability.optional(),
 });
 
+/** One live offer. A new revision requires a fresh choice even on the same executor. */
+export const ExecutionChoice = z.strictObject({ executor: Id, revision: Id });
+
 const OnAgent = z.object({ agent: Id });
 
 /**
@@ -121,33 +124,38 @@ export const AgentModels = z.object({
   current: ModelId.optional(),
 });
 
-/**
- * `agent.provider@2`: a program that makes agents: an execution system and its way of running one.
- * It says what it can create, and makes, starts, stops and removes the agents it made, and keeps
- * the model chosen for each; each is an Actor. It is given what is mounted on each, with
- * `mounted`. A call naming an agent it didn't make is refused `unknown`.
- */
-export const agentProvider = defineInterface({
-  name: "agent.provider",
-  major: 2,
+/** Only the coordinator allocates agent identities and records desired state. Management
+ * speaks to this stable endpoint even as execution moves to a different computer. */
+export const agentControl = defineInterface({
+  name: "agent.control",
+  major: 1,
   kind: "rpc",
   methods: {
     creatable: method({
       input: z.object({}),
-      output: z.object({ creatables: z.array(Creatable) }),
+      output: z.object({ creatables: z.array(Creatable.extend({ choice: ExecutionChoice })) }),
     }),
     /**
      * Make and start an agent of a creatable, named `name`. `chat` is its export typed `chat@1`.
      * It holds what is mounted on it once it is given that with `mounted`. Refused `unknown` for a
      * creatable it doesn't offer, and `invalid` when an ask with no `optional` has no answer.
      */
-    create: method({
-      input: z.object({
+    allocate: method({
+      input: z.strictObject({
         creatable: CreatableId,
         name: Title,
         answers: Answers,
+        choice: ExecutionChoice.optional(),
+        plugins: z.array(CapabilityId).max(64).optional(),
+        /** Identifies provisional creation before dispatch, even if the reply is lost. */
+        provision: Id.optional(),
       }),
-      output: z.object({ agent: Id, chat: Name }),
+      output: z.object({ agent: Id, chat: Name, assignment: Id }),
+    }),
+    /** Before saving, check that the chosen offer still runs this exact assignment. */
+    confirm: method({
+      input: z.strictObject({ agent: Id, choice: ExecutionChoice, assignment: Id }),
+      output: z.object({}),
     }),
     /**
      * What is mounted on an agent now: every root, in order, as the agent is to hold it. Each is
@@ -176,6 +184,57 @@ export const agentProvider = defineInterface({
       output: z.object({}),
     }),
     /** Final: the agent's Actor is closed. */
-    remove: method({ input: OnAgent, output: z.object({}) }),
+    retire: method({ input: OnAgent, output: z.object({}) }),
+  },
+});
+
+/** One live assignment. The worker has no permission to allocate, retire or enumerate agents.
+ * The two short-lived sessions are solely for this agent and its kv@1 slot. */
+export const agentExecution = defineInterface({
+  name: "agent.execution",
+  major: 1,
+  kind: "rpc",
+  methods: {
+    describe: method({ input: z.object({}), output: z.object({ creatable: Creatable }) }),
+    assign: method({
+      input: OnAgent.extend({
+        instructions: Creatable.shape.instructions,
+        answers: Answers,
+        credential: z.string().min(1),
+        store: Id,
+        access: z.string().min(1),
+        stopped: z.boolean(),
+        mounted: z.array(SettingsRoot).max(ROOTS_MAX).optional(),
+      }),
+      output: z.object({}),
+    }),
+    revoke: method({ input: OnAgent.extend({ store: Id }), output: z.object({}) }),
+    mounted: agentControl.methods.mounted,
+    status: agentControl.methods.status,
+    start: agentControl.methods.start,
+    stop: agentControl.methods.stop,
+    models: agentControl.methods.models,
+    setModel: agentControl.methods.setModel,
+  },
+});
+
+/** The person's choice of executor for an agent, independent of any computer capabilities. */
+export const placement = defineInterface({
+  name: "agent.placement",
+  major: 1,
+  kind: "rpc",
+  methods: {
+    register: method({ input: z.object({ executor: Id }), output: z.object({}) }),
+    list: method({
+      input: z.object({}),
+      output: z.object({
+        executors: z.array(z.object({ executor: Id, connected: z.boolean() })),
+        assignments: z.array(
+          z.object({ agent: Id, executor: Id, stopped: z.boolean(), active: z.boolean() }),
+        ),
+      }),
+    }),
+    move: method({ input: OnAgent.extend({ executor: Id }), output: z.object({}) }),
+    detach: method({ input: z.object({ executor: Id }), output: z.object({}) }),
   },
 });

@@ -69,6 +69,10 @@ jobs:
         run: |
           node packages/app/scripts/pack.js . --core
           node packages/app/scripts/pack.js . --frontend
+      - name: Pack and restart the standalone coordinator with the same frontend
+        run: |
+          node scripts/coordinator/pack.mjs .
+          node scripts/coordinator/smoke.mjs --browser --archive "agentorg-coordinator-${GITHUB_REF_NAME#v}.tgz" --home "$RUNNER_TEMP"
       # The last job gathers the release's files by name, after npm has the version. Gathered here
       # too, from the files just packed and install.sh, a name that doesn't match, such as pack.js
       # naming the core otherwise, stops the release before anything is published. The Mac app
@@ -79,6 +83,7 @@ jobs:
         with:
           name: core-and-frontend
           path: |
+            agentorg-coordinator-*.tgz
             agentorg-core-*.tgz
             agentorg-frontend-*.tgz
 

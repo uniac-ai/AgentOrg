@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   type DescribedInterface,
   hashInterface,
@@ -65,9 +66,15 @@ export interface ChannelHandle {
   close(): void;
 }
 
+/** An optional channel restriction, applied only after the Hub authenticates the actor. */
+export type Admission = (actor: string, leased: boolean) => boolean;
+type ChildGuard = (child: string, caller?: string, slot?: string) => boolean;
+
 interface Connection {
   actorId: string;
   session: Session;
+  root?: string;
+  admission?: { policy: Admission };
   /** Slot notices sent that the Actor hasn't closed yet. */
   notices: number;
 }
@@ -151,9 +158,11 @@ async function answer(writer: Writer, frame: Uint8Array | Body) {
   try {
     await writer.write(frame instanceof Uint8Array ? frame : frameOf(frame).frame);
     await writer.close();
+    return true;
   } catch {
     // The other side is gone; make sure the stream is too.
     await writer.abort().catch(() => {});
+    return false;
   }
 }
 
@@ -169,6 +178,8 @@ export class Hub {
   readonly #actor: HubActor;
   readonly #validators: Validators;
   readonly #connections = new Map<string, Connection>();
+  readonly #local = new Map<string, Admission>();
+  readonly #children = new Map<string, { parent: Connection; allow: ChildGuard }>();
   /** Open subscriptions by the binding they run through, ended when it goes. */
   readonly #live = new Map<string, Set<(error?: WireError) => void>>();
   readonly #helloTimeoutMs: number;
@@ -192,7 +203,10 @@ export class Hub {
           this.#notify(binding.consumer, binding.slot, false);
         }
       },
-      closed: (actorId) => this.#connections.get(actorId)?.session.close(),
+      closed: (actorId) => {
+        this.#leases.delete(actorId);
+        this.#connections.get(actorId)?.session.close();
+      },
       exportsChanged: (changed) => actor?.exportsChanged(changed),
       actorChanged: (changed) => actor?.actorChanged(changed),
       audited: (entry) => actor?.audited(entry),
@@ -205,9 +219,91 @@ export class Hub {
     return new Hub(home, options);
   }
 
+  // A managed agent never receives its permanent credential. Only the coordinator can issue
+  // a lease, which expires on reassignment, process exit, or permanent actor closure.
+  readonly #leases = new Map<string, string>();
+
+  lease(actorId: string) {
+    this.revoke(actorId);
+    const ticket = randomBytes(32).toString("base64url");
+    this.#leases.set(actorId, ticket);
+    return ticket;
+  }
+
+  revoke(actorId: string) {
+    if (!this.#leases.delete(actorId)) return;
+    const old = this.#connections.get(actorId);
+    if (old) {
+      this.#dropped(old);
+      old.session.close();
+    }
+  }
+
+  #authorized(actorId: string, credential: string, admit?: Admission) {
+    const ticket = this.#leases.get(actorId);
+    const authenticated =
+      ticket === undefined ? this.state.authenticate(actorId, credential) : ticket === credential;
+    if (!authenticated || admit === undefined) return authenticated;
+    try {
+      return admit(actorId, ticket !== undefined) === true && this.#leases.get(actorId) === ticket;
+    } catch {
+      return false;
+    }
+  }
+
   /** Whether an Actor has a channel now. */
   connected(actorId: string): boolean {
     return this.#connections.has(actorId);
+  }
+
+  /** An opaque identity for one completed, permanent hello through this exact policy. */
+  admitted(actorId: string, policy: Admission): object | undefined {
+    const admission = this.#connections.get(actorId)?.admission;
+    if (admission?.policy === policy && !this.#leases.has(actorId)) return admission;
+  }
+
+  /** A raw channel has no implicit authority to host a reserved family. */
+  allowLocalFamily(root: string) {
+    if (this.state.actorRoot(root) !== root || this.connected(root) || this.#local.has(root))
+      throw new Refused("forbidden", "The local root is unavailable.");
+    const policy: Admission = (actor) => this.state.actorRoot(actor) === root;
+    this.#local.set(root, policy);
+    return () => {
+      if (this.#local.get(root) !== policy) return;
+      this.#local.delete(root);
+      const current = this.#connections.get(root);
+      if (current) {
+        this.#dropped(current);
+        current.session.close();
+      }
+    };
+  }
+
+  /** The owner of this root decides child admission and the exact calls it may receive. */
+  guardChildren(root: string, allow: ChildGuard) {
+    const parent = this.#connections.get(root);
+    if (this.state.actorRoot(root) !== root || !parent?.admission || this.#children.has(root))
+      throw new Refused("forbidden", "The root is unavailable.");
+    const guard = { parent, allow };
+    this.#children.set(root, guard);
+    return () => {
+      if (this.#children.get(root) === guard) this.#children.delete(root);
+    };
+  }
+
+  #permitted(root: string, actor: string, policy?: Admission, caller?: string, slot?: string) {
+    const guard = this.#children.get(root);
+    if (
+      !policy ||
+      !guard ||
+      this.#leases.has(actor) ||
+      this.#leases.has(root) ||
+      guard.parent !== this.#connections.get(root) ||
+      guard.parent.admission?.policy !== policy
+    )
+      return false;
+    if (root === actor) return true;
+    return this.state.isChildActor(root, actor) && guard.allow(actor, caller, slot) === true;
   }
 
   /**
@@ -215,7 +311,7 @@ export class Hub {
    * admitted. A hello carries the Actor's credential, within the hello deadline. The handle settles
    * when the channel ends, and closes it.
    */
-  accept(channel: Duplex): ChannelHandle {
+  accept(channel: Duplex, admit?: Admission): ChannelHandle {
     let conn: Connection | undefined;
     let helloSeen = false;
     let ended = false;
@@ -227,20 +323,13 @@ export class Hub {
         else if (helloSeen) stream.reset();
         else {
           helloSeen = true;
-          void this.#hello(stream, session, (actorId, replace) => {
+          void this.#hello(stream, session, admit, (actorId) => {
             if (ended) throw new NotConnected("The channel");
             // Closed while its hello was on the way: a closed Actor is never admitted.
             if (this.state.actor(actorId).state === "closed")
               throw new Refused(
                 "state",
                 `${this.state.named(actorId)} is closed for good; make another.`,
-              );
-            // Checked again as the channel is admitted: one may have connected while declares
-            // were checked.
-            if (replace === false && this.#connections.has(actorId))
-              throw new Refused(
-                "connected",
-                `${this.state.named(actorId)} already has a channel to this Hub; close that one first.`,
               );
             conn = this.#admit(actorId, session);
             options.maxStreams = MAX_STREAMS;
@@ -277,7 +366,7 @@ export class Hub {
       this.#dropped(old);
       old.session.close();
     }
-    const conn = { actorId, session, notices: 0 };
+    const conn = { actorId, session, root: this.state.actorRoot(actorId), notices: 0 };
     this.#connections.set(actorId, conn);
     this.#actor.actorChanged(actorId);
     // Its consumers' subscriptions ended when it went; a notice tells each slot it is usable again.
@@ -287,16 +376,36 @@ export class Hub {
     return conn;
   }
 
+  readonly #connected = new Set<(actorId: string) => void>();
+
+  /** A new authenticated channel is ready, including a replacement for a lost one. */
+  onConnected(listener: (actorId: string) => void) {
+    this.#connected.add(listener);
+    return () => this.#connected.delete(listener);
+  }
+
+  readonly #disconnected = new Set<(actorId: string) => void>();
+
+  /** Includes a live channel being superseded by a new channel for the same Actor. */
+  onDisconnected(listener: (actorId: string) => void) {
+    this.#disconnected.add(listener);
+    return () => this.#disconnected.delete(listener);
+  }
+
   #dropped(conn: Connection) {
     if (this.#connections.get(conn.actorId) !== conn) return;
     this.#connections.delete(conn.actorId);
+    this.#children.delete(conn.actorId);
+    this.#local.delete(conn.actorId);
+    for (const listener of this.#disconnected) listener(conn.actorId);
     this.#actor.actorChanged(conn.actorId);
   }
 
   async #hello(
     stream: YamuxStream,
     session: Session,
-    admit: (actorId: string, replace?: false) => void,
+    admit: Admission | undefined,
+    connect: (actorId: string) => void,
   ) {
     const reader = new FrameReader(stream.readable);
     const writer = stream.writable.getWriter();
@@ -304,29 +413,49 @@ export class Hub {
       const header = parseHeader(await reader.next());
       if (header.op !== "hello")
         throw new Refused("invalid", "A channel's first stream must be hello.");
-      if (
-        header.credential === undefined ||
-        !this.state.authenticate(header.actorId, header.credential)
-      )
-        throw new Refused("forbidden", "No such Actor, or the credential is wrong.");
-      if (header.replace === false && this.#connections.has(header.actorId))
-        throw new Refused(
-          "connected",
-          `${this.state.named(header.actorId)} already has a channel to this Hub; close that one first.`,
-        );
-      if (header.declares !== undefined)
-        this.state.declareExternal(
-          header.actorId,
-          await this.#declares(header.actorId, header.declares),
-        );
-      admit(header.actorId, header.replace);
+      const { actorId, credential, replace } = header;
+      const root = this.state.actorRoot(actorId);
+      const policy = admit ?? (root ? this.#local.get(root) : undefined);
+      // A lease is for one open channel. Replacing it would revoke the very
+      // assignment that authorized the new connection.
+      const check = () => {
+        if (credential === undefined || !this.#authorized(actorId, credential, policy))
+          throw new Refused("forbidden", "No such Actor, or the credential is wrong.");
+        if (
+          root &&
+          (!policy ||
+            this.#leases.has(actorId) ||
+            this.connected(actorId) ||
+            (!admit && this.#local.get(root) !== policy) ||
+            (root !== actorId && !this.#permitted(root, actorId, policy)))
+        )
+          throw new Refused("forbidden", "The scoped channel is unavailable.");
+        if ((replace === false || this.#leases.has(actorId)) && this.#connections.has(actorId))
+          throw new Refused(
+            "connected",
+            `${this.state.named(actorId)} already has a channel to this Hub; close that one first.`,
+          );
+      };
+      check();
+      if (header.declares !== undefined) {
+        const declarations = await this.#declares(actorId, header.declares);
+        // Validation yields. Recheck before touching any declarations.
+        check();
+        this.state.declareExternal(actorId, declarations);
+      }
+      connect(actorId);
       // Taken as the channel is admitted: every change after it reaches the channel as a notice.
       const mine = this.state.bindings(header.actorId).filter((b) => b.consumer === header.actorId);
       const bound = mine.map((b) => b.slot);
-      await answer(writer, result({ actorId: header.actorId, bound }));
+      if (!(await answer(writer, result({ actorId, bound })))) return session.close();
+      const current = this.#connections.get(actorId);
+      if (current?.session !== session) return;
+      if (policy && !this.#leases.has(actorId)) current.admission = { policy };
       // Each slot made at run time follows as its own notice, with its interface: one frame
       // each, however many there are.
       for (const b of mine) if (b.exposed) this.#notify(header.actorId, b.slot, true);
+      if (this.#connections.get(header.actorId)?.session === session)
+        for (const listener of this.#connected) listener(header.actorId);
     } catch (error) {
       await answer(writer, errorBody(error));
       session.close(GO_AWAY.protocolError);
@@ -434,6 +563,8 @@ export class Hub {
     const writer = stream.writable.getWriter();
     try {
       const header = parseHeader(await reader.next());
+      if (this.#connections.get(conn.actorId) !== conn)
+        throw new Refused("forbidden", "The channel has ended.");
       switch (header.op) {
         case "call":
           return await this.#call(conn, header, reader, writer);
@@ -478,6 +609,17 @@ export class Hub {
     const builtin = binding.provider === HUB;
     const provider = builtin ? undefined : this.#connections.get(binding.provider);
     if (!builtin && !provider) throw new NotConnected(slot);
+    if (
+      provider?.root &&
+      !this.#permitted(provider.root, provider.actorId, provider.admission?.policy, caller, slot)
+    )
+      throw new NotConnected(slot);
+    const source = this.#connections.get(caller);
+    if (
+      source?.root &&
+      !this.#permitted(source.root, caller, source.admission?.policy, caller, slot)
+    )
+      throw new NotConnected(slot);
     return { binding, iface: target.iface, provider };
   }
 
@@ -503,7 +645,7 @@ export class Hub {
   ) {
     // Once the input is read, this watches the rest of the caller's stream (and so drains it).
     let cancelled: Promise<void> | undefined;
-    const { frame } = await this.#invoke(conn.actorId, header.slot, header.method, async () => {
+    const { frame } = await this.#invoke(conn, header.slot, header.method, async () => {
       const body = parseBody(await reader.next());
       cancelled = whenReset(reader);
       if (!("input" in body)) throw new Refused("invalid", "A call's body is {input}.");
@@ -519,11 +661,12 @@ export class Hub {
    * the slot is known to have the method.
    */
   async #invoke(
-    caller: string,
+    conn: Connection,
     slot: string,
     method: string,
     input: () => Promise<{ value: unknown; cancelled: Promise<void> }>,
   ): Promise<{ body: Body; frame: Uint8Array }> {
+    const caller = conn.actorId;
     let binding: BindingRecord | undefined;
     let reply: Body;
     let outcome: CallOutcome = "ok";
@@ -536,8 +679,20 @@ export class Hub {
         throw new Refused("invalid", `${iface.id} has no method ${method}.`);
       const { value, cancelled } = await input();
       await this.#validators.check(caller, iface, part, value, "invalid");
+      // Validation yields. A new assignment may now use the same agent id. Only the
+      // original, still-authorized channel can dispatch this call to a tool or the Hub.
+      if (this.#connections.get(caller) !== conn)
+        throw new Refused("forbidden", "The channel has ended.");
+      const current = this.#resolve(caller, slot);
+      if (
+        current.provider !== provider ||
+        current.binding.provider !== binding.provider ||
+        current.binding.export !== binding.export ||
+        current.iface.hash !== iface.hash
+      )
+        throw new NotConnected(slot);
       reply = provider
-        ? await this.#forward(provider, binding, caller, method, value, cancelled)
+        ? await this.#forward(provider, binding, conn, method, value, cancelled)
         : await this.#builtinCall(binding, method, caller, value);
       if ("error" in reply) outcome = "refused";
       else if ("result" in reply)
@@ -578,11 +733,12 @@ export class Hub {
   async #forward(
     provider: Connection,
     binding: BindingRecord,
-    caller: string,
+    source: Connection,
     method: string,
     value: unknown,
     cancelled: Promise<void>,
   ): Promise<Body> {
+    const caller = source.actorId;
     const out = this.#openTo(provider, binding);
     try {
       const writer = out.writable.getWriter();
@@ -596,6 +752,17 @@ export class Hub {
           method,
         }),
       );
+      // Sending the header can yield. A scoped call must still belong to this assignment
+      // and this live grant before the recipient gets any input.
+      if (provider.root || source.root) {
+        const current = this.#resolve(caller, binding.slot);
+        if (
+          this.#connections.get(caller) !== source ||
+          current.provider !== provider ||
+          current.binding.export !== binding.export
+        )
+          throw new NotConnected(binding.slot);
+      }
       await writer.write(encodeFrame(input(value)));
       await writer.close();
     } catch {

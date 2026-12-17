@@ -362,7 +362,7 @@ test(
       // The list has the page there, and the frame's rows are where they start, whatever was chosen.
       const seen = await sides(page);
       if (hash === "#/chat") assert.deepEqual(seen.list, [0, width], `${width}: the list`);
-      assert.deepEqual(seen.rows, [0, width < 640 ? width : 300], `${width} ${hash}: the rows`);
+      assert.deepEqual(seen.rows, [0, width], `${width} ${hash}: the rows`);
       await page.close();
     }
     const page = await open(gateway, 1440);

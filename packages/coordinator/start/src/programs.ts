@@ -4,7 +4,8 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PersonCalls } from "@agentorg/gateway";
-import { type ManagerOptions, startManager } from "@agentorg/manager";
+import type { BindingRecord } from "@agentorg/hub";
+import { type ManagerOptions, prepareManager } from "@agentorg/manager";
 import { startMcpProvider } from "@agentorg/mcp";
 import type { Log } from "@agentorg/sdk";
 
@@ -15,7 +16,6 @@ interface Identity {
   credential: string;
 }
 type Actor = { actorId: string; state: string };
-type Binding = { consumer: string; slot: string };
 
 /** What every program's start uses, on the person's side, for one start of the programs. */
 export type ProgramKit = ReturnType<typeof programKit>;
@@ -27,7 +27,13 @@ export type ProgramKit = ReturnType<typeof programKit>;
  */
 export function programKit(
   person: PersonCalls,
-  given: { hubUrl: string; root: string; log: (message: string) => void },
+  given: {
+    hubUrl: string;
+    root: string;
+    log: (message: string) => void;
+    catalogChanged?: () => void;
+    provideManagement?: (actorId: string) => void;
+  },
 ) {
   const { hubUrl, root, log } = given;
   const call = <T>(slot: string, method: string, input: unknown = {}) =>
@@ -38,7 +44,7 @@ export function programKit(
     error: (message) => log(message),
   };
   const dirOf = (name: string) => join(root, name);
-  const identityFile = (name: string) => join(root, `${name}.identity`);
+  const first = new Set<string>();
 
   /** The program's Actor: the one kept for it unless that is closed, or a new one. */
   const identity = async (
@@ -46,11 +52,14 @@ export function programKit(
     title: string,
     bindings: { slot: string; provider: string; export: string }[],
   ): Promise<Identity> => {
+    const file = dirOf(`${name}.identity`);
+    let missing = false;
     let kept: Identity | undefined;
     try {
-      kept = JSON.parse(readFileSync(identityFile(name), "utf8")) as Identity;
+      kept = JSON.parse(readFileSync(file, "utf8")) as Identity;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      missing = true;
     }
     if (kept) {
       const { actors } = await call<{ actors: Actor[] }>("actors", "list");
@@ -59,17 +68,27 @@ export function programKit(
         return kept;
     }
     const made = await call<Identity>("actors", "create", { name: title, bindings });
-    const file = identityFile(name);
     writeFileSync(`${file}.tmp`, JSON.stringify(made), { mode: 0o600, flush: true });
     renameSync(`${file}.tmp`, file);
+    // A replacement for a closed actor also gets a new ID, but had a saved identity.
+    if (missing) first.add(made.actorId);
     return made;
   };
-  /** Bind the person's `slot` to `export` of `provider`, unless it is bound already. */
-  const personSlot = async (slot: string, provider: string, exported: string) => {
-    const { bindings } = await call<{ bindings: Binding[] }>("bindings", "list", {
+  const personBindings = async () => {
+    const { bindings } = await call<{ bindings: BindingRecord[] }>("bindings", "list", {
       actor: "person",
     });
-    if (bindings.some((binding) => binding.consumer === "person" && binding.slot === slot)) return;
+    return bindings.filter((binding) => binding.consumer === "person");
+  };
+  /** Bind the person's `slot` to `export` of `provider`, unless it is bound already. */
+  const personSlot = async (
+    slot: string,
+    provider: string,
+    exported: string,
+    check?: () => void,
+  ) => {
+    if ((await personBindings()).some((binding) => binding.slot === slot)) return;
+    check?.();
     await call("grants", "bind", { consumer: "person", slot, provider, export: exported });
   };
   const closers: (() => Promise<void>)[] = [];
@@ -83,7 +102,21 @@ export function programKit(
       return undefined;
     }
   };
-  return { hubUrl, call, programLog, dirOf, identityFile, identity, personSlot, closers, attempt };
+  return {
+    offersChanged: () => {},
+    catalogChanged: given.catalogChanged,
+    provideManagement: given.provideManagement,
+    personBindings,
+    hubUrl,
+    call,
+    programLog,
+    dirOf,
+    identity,
+    firstIdentity: (actorId: string) => first.has(actorId),
+    personSlot,
+    closers,
+    attempt,
+  };
 }
 
 /** Start the MCP provider: its Actor, or none if it didn't start. */
@@ -110,38 +143,29 @@ export function startMcp(kit: ProgramKit): Promise<string | undefined> {
 export function startManagement(
   kit: ProgramKit,
   options: {
-    providers: { agents?: string; mcp?: string; computer?: string };
+    providers: { agents?: string; mcp?: string };
+    managerFor: (actor: string, credential: string) => NonNullable<ManagerOptions["authority"]>;
+    registerComputer?: (management: string) => void;
+    computers?: (management: string) => ManagerOptions["computers"];
     templates: NonNullable<ManagerOptions["templates"]>;
     capabilityTemplates: NonNullable<ManagerOptions["capabilityTemplates"]>;
     listWaitMs?: number;
   },
 ): Promise<string | undefined> {
   const { hubUrl, call, programLog, dirOf, identity, personSlot, closers, attempt } = kit;
-  const { agents, mcp, computer } = options.providers;
-  const { templates, capabilityTemplates } = options;
+  const { agents, mcp } = options.providers;
+  const { registerComputer, templates, capabilityTemplates } = options;
   return attempt("management", async () => {
     const { actorId, credential } = await identity("management", "Management", [
       hubBinding("actors"),
       hubBinding("grants"),
       hubBinding("bindings"),
     ]);
-    // Each provider is connected to management before management starts, so it has them from its
-    // first moment: on the first start after a provider's export changed its contract, the Hub
-    // has dropped what was exposed of it. One still there is given back as it is.
-    for (const provider of [agents, mcp, computer])
-      if (provider)
-        await attempt("connecting a provider to management", () =>
-          call("grants", "expose", { provider, export: "provider", to: actorId }),
-        );
-    // The agents' executor, the computer connector and the MCP provider make capabilities too:
-    // management mounts them through each.
-    for (const provider of [agents, computer, mcp])
-      if (provider)
-        await attempt("connecting a provider's capabilities to management", () =>
-          call("grants", "expose", { provider, export: "capabilities", to: actorId }),
-        );
-    // Management outlasts the providers at the end.
-    const running = await startManager({
+    const authority = options.managerFor(actorId, credential);
+    if (authority.provider !== agents) throw new Error("The agent provider does not match.");
+    const prepared = await prepareManager({
+      authority,
+      computers: options.computers?.(actorId),
       hubUrl,
       actorId,
       credential,
@@ -149,22 +173,56 @@ export function startManagement(
       log: programLog,
       templates,
       capabilityTemplates,
+      catalogChanged: kit.catalogChanged,
       ...(options.listWaitMs === undefined ? {} : { listWaitMs: options.listWaitMs }),
     });
-    closers.push(() => running.close());
-    for (const [slot, exported] of [
-      ["agents", "agents"],
-      ["connections", "connections"],
-      ["skills", "skills"],
-    ] as const)
-      await personSlot(slot, actorId, exported);
-    // Its agents@2, exposed to the person beside agents@1 until the page moves to it.
-    await call("grants", "expose", {
-      provider: actorId,
-      export: "agents2",
-      to: "person",
-      as: "agents2",
-    });
+    try {
+      // Recreate only the existing internal links. The computer retains its own
+      // registration lifecycle. Both placement exports are required at hello.
+      const expose = async (provider: string, name: string) => {
+        prepared.check();
+        const link = () => call("grants", "expose", { provider, export: name, to: actorId });
+        if (provider === agents) await link();
+        else await attempt("connecting a provider to management", link);
+      };
+      await expose(agents, "provider");
+      if (mcp) await expose(mcp, "provider");
+      await expose(agents, "capabilities");
+      if (registerComputer) {
+        prepared.check();
+        await attempt("connecting the computer to management", async () =>
+          registerComputer(actorId),
+        );
+      }
+      if (mcp) await expose(mcp, "capabilities");
+      await prepared.connect();
+      for (const [slot, exported] of [
+        ["agents", "agents"],
+        ["creation", "creation"],
+        ["connections", "connections"],
+        ["skills", "skills"],
+      ] as const) {
+        prepared.check();
+        await personSlot(slot, actorId, exported, prepared.check);
+      }
+      prepared.check();
+      // Its agents@2, exposed to the person beside agents@1 until the page moves to it.
+      await call("grants", "expose", {
+        provider: actorId,
+        export: "agents2",
+        to: "person",
+        as: "agents2",
+      });
+      // Activation checks the live person routes together with the placement links.
+      const running = prepared.start();
+      kit.offersChanged = running.refreshOffers;
+      // Management outlasts the providers at the end.
+      closers.push(() => running.close());
+    } finally {
+      await prepared.close();
+    }
+    kit.provideManagement?.(actorId);
+    kit.catalogChanged?.();
     return actorId;
   });
 }

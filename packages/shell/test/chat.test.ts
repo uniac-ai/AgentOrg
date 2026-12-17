@@ -221,6 +221,13 @@ test(
       message: "You've reached your plan's limit.",
     });
     await line.getByText("You've reached your plan's limit.").waitFor();
+    const usage = line.getByRole("link", { name: "Manage usage" });
+    assert.equal(await usage.count(), 1);
+    assert.equal(await usage.getAttribute("href"), "https://chatgpt.com/settings/usage");
+    assert.equal(await usage.getAttribute("target"), "_blank");
+    assert.equal(await usage.getAttribute("rel"), "noopener noreferrer");
+    assert.equal(await usage.getAttribute("data-variant"), "secondary");
+    assert.equal(await usage.getAttribute("data-size"), "sm");
     // The plan's page is ChatGPT's own: it is answered here, so the test goes nowhere else.
     await page
       .context()
@@ -228,23 +235,28 @@ test(
         route.fulfill({ status: 200, contentType: "text/html", body: "<title>Usage</title>" }),
       );
     const opened = page.context().waitForEvent("page");
-    await line.getByRole("button", { name: "Manage usage" }).click();
-    await (await opened).waitForURL(/chatgpt\.com\/settings\/usage/);
+    await usage.click();
+    const tab = await opened;
+    await tab.waitForURL("https://chatgpt.com/settings/usage");
+    assert.equal(await tab.evaluate(() => window.opener === null && !document.referrer), true);
+    await tab.close();
     // Signing in isn't offered from the line.
     gateway.failChat("a-reviewer", { code: "not_signed_in", message: "Sign in to go on." });
     await line.getByText("Sign in to go on.").waitFor();
     assert.equal(await line.getByRole("button").count(), 0);
+    assert.equal(await line.getByRole("link").count(), 0);
     // A send that was refused has no fix either, whatever the chat's problem is.
     gateway.failChat("a-reviewer", {
       code: "usage_limit",
       message: "You've reached your plan's limit.",
     });
-    await line.getByRole("button", { name: "Manage usage" }).waitFor();
+    await usage.waitFor();
     gateway.refuseNext("chat.send", "unavailable", "It can't take that now.");
     await input(page).fill("Try again");
     await input(page).press("Enter");
     await line.getByText("It can't take that now.").waitFor();
     assert.equal(await line.getByRole("button").count(), 0);
+    assert.equal(await line.getByRole("link").count(), 0);
     await page.close();
   }),
 );

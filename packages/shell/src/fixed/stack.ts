@@ -1,6 +1,6 @@
 // A stack being built, worked out from the form descriptions alone: which fields show, what a unit
 // will give, what's still to fill in, and what goes to management. Nothing here calls a unit.
-import type { agents } from "@agentorg/interfaces";
+import type { agents, creation } from "@agentorg/interfaces";
 import type { z } from "zod";
 
 type Out<M extends { output: z.ZodType }> = z.output<M["output"]>;
@@ -8,6 +8,7 @@ type Units = Out<typeof agents.methods.units>;
 
 export type CatalogUnit = Units["units"][number];
 export type CatalogBase = Units["bases"][number];
+export type Offer = Out<typeof creation.methods.catalog>["bases"][number];
 export type Template = Out<typeof agents.methods.templates>["templates"][number];
 export type StackProblem = Out<typeof agents.methods.check>["problems"][number];
 export type Field = CatalogUnit["form"][number];
@@ -18,6 +19,7 @@ export type Secrets = Record<string, string>;
 
 export interface Catalog {
   bases: CatalogBase[];
+  offers: Offer[];
   units: CatalogUnit[];
   templates: Template[];
 }
@@ -33,7 +35,10 @@ export interface DraftUnit {
 
 export interface Draft {
   mode: "agent" | "template";
-  from?: Pick<Template, "id" | "title">;
+  from?: Template;
+  /** Execution stays in the open agent draft. Neither a stack nor a template carries it. */
+  execution?: { offer: Offer; label: string; pinned: boolean };
+  savedAnswers?: ReadonlyMap<string, Draft["answers"]>;
   name: string;
   purpose: string;
   base?: CatalogBase;
@@ -203,15 +208,18 @@ export function draftFrom(
   catalog: Catalog,
   mode: Draft["mode"],
   nextKey: () => number,
+  previous?: Draft,
 ): Draft {
   const base = template
     ? catalog.bases.find(
         (b) => b.providerName === template.base.provider && b.id === template.base.creatable,
       )
-    : catalog.bases[0];
-  return {
+    : mode === "template"
+      ? catalog.bases[0]
+      : undefined;
+  const draft: Draft = {
     mode,
-    ...(template ? { from: { id: template.id, title: template.title } } : {}),
+    ...(template ? { from: template } : {}),
     name: mode === "template" && template ? `${template.title} copy` : "",
     purpose: mode === "template" ? (template?.description ?? "") : "",
     ...(base ? { base } : {}),
@@ -227,6 +235,129 @@ export function draftFrom(
       };
     }),
     problems: [],
+  };
+  if (mode === "template") return draft;
+  if (previous?.mode === "agent") {
+    draft.name = previous.name;
+    draft.purpose = previous.purpose;
+    draft.execution = previous.execution;
+    draft.savedAnswers = previous.savedAnswers;
+  }
+  return refreshAgent(draft, catalog);
+}
+
+const sameBase = (a: CatalogBase, b: CatalogBase) => a.provider === b.provider && a.id === b.id;
+
+/** Distinct runtimes, including the one offered without a saved template. */
+export function basesFor(draft: Draft, catalog: Catalog) {
+  if (draft.mode === "template") return catalog.bases;
+  const unique: CatalogBase[] = [];
+  for (const offer of catalog.offers) {
+    if (!unique.some((base) => sameBase(offer, base))) unique.push(offer);
+  }
+  return unique;
+}
+
+export function canPickBase(draft: Draft, catalog: Catalog) {
+  if (draft.from) return false;
+  const bases = basesFor(draft, catalog);
+  return (
+    bases.length > 1 ||
+    (bases.length === 1 && (!draft.base || !sameBase(bases[0] as CatalogBase, draft.base)))
+  );
+}
+
+/** Pick by identity. A name, a publication revision or the coordinator alone isn't an executor. */
+export function offersFor(draft: Draft, catalog: Catalog): Offer[] {
+  const base = draft.base;
+  return base ? catalog.offers.filter((offer) => sameBase(offer, base)) : [];
+}
+
+export function currentOffer(draft: Draft, catalog: Catalog) {
+  const selected = draft.execution?.offer;
+  return (
+    selected &&
+    offersFor(draft, catalog).find(
+      (offer) =>
+        offer.choice.executor === selected.choice.executor &&
+        offer.choice.revision === selected.choice.revision,
+    )
+  );
+}
+
+/** Keep literal names and the unavailable selection clear of generated labels. */
+export function providerLabel(offer: Offer, options: Offer[], unavailable?: Draft["execution"]) {
+  const peers = unavailable ? [...options, unavailable.offer] : options;
+  const name = offer.executorName;
+  const { executor } = offer.choice;
+  const same = peers.filter((p) => p.executorName === name && p.choice.executor !== executor);
+  if (!same.length && name !== unavailable?.label) return name;
+
+  const taken = new Set(peers.map((p) => p.executorName));
+  if (unavailable) taken.add(unavailable.label);
+  for (let n = 4; n < executor.length; n++) {
+    const suffix = executor.slice(-n);
+    const label = `${name} · ${suffix}`;
+    if (!taken.has(label) && !same.some((p) => p.choice.executor.endsWith(suffix))) return label;
+  }
+  // Even the full public id can be part of a supplied name.
+  const full = `${name} · ${executor}`;
+  let label = full;
+  for (let n = 2; taken.has(label); n++) label = `${full} (${n})`;
+  return label;
+}
+
+// Reattachment can change the revision. Only restore answers to the same questions.
+const answerKey = (draft: Draft, offer: Offer) =>
+  JSON.stringify([draft.from?.id, offer.provider, offer.id, offer.choice.executor, offer.asks]);
+
+export function answerBase(draft: Draft, id: string, value: string): Draft {
+  const answers = { ...draft.answers, [id]: value };
+  const { execution } = draft;
+  if (!execution) return { ...draft, answers };
+  const savedAnswers = new Map(draft.savedAnswers);
+  savedAnswers.set(answerKey(draft, execution.offer), answers);
+  return { ...draft, answers, savedAnswers, execution: { ...execution, pinned: true } };
+}
+
+/** Apply one complete catalog to an open agent. Keep a lost explicit choice for display only. */
+export function refreshAgent(draft: Draft, catalog: Catalog, pick?: Offer): Draft {
+  if (draft.mode !== "agent") return draft;
+  const template = draft.from;
+  const base =
+    draft.base ??
+    (template
+      ? catalog.offers.find(
+          (o) => o.providerName === template.base.provider && o.id === template.base.creatable,
+        )
+      : (catalog.offers.find((o) => o.id === "assistant") ?? catalog.offers[0]));
+  const options = base ? offersFor({ ...draft, base }, catalog) : [];
+  const held = draft.execution;
+  const pinned = !!pick || !!held?.pinned;
+  const matched = options.find((o) => o.choice.executor === (pick ?? held?.offer)?.choice.executor);
+  const offer = matched ?? (pinned ? undefined : options[0]);
+  const execution = offer
+    ? { offer, pinned, label: providerLabel(offer, options) }
+    : pinned
+      ? held
+      : undefined;
+  const units = draft.units.map((entry, i) => {
+    const original = template?.units[i];
+    const unit = catalog.units.find(
+      (u) =>
+        u.id === entry.id &&
+        (original ? u.providerName === original.provider : u.provider === entry.unit?.provider),
+    );
+    return { ...entry, unit };
+  });
+  return {
+    ...draft,
+    units,
+    execution,
+    base: offer ?? base,
+    answers: offer
+      ? (draft.savedAnswers?.get(answerKey(draft, offer)) ?? { ...template?.base.answers })
+      : draft.answers,
   };
 }
 

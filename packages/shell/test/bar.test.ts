@@ -46,9 +46,9 @@ const FOOT = 56;
 const SIDE = 300;
 
 test(
-  "the plan's notice is the bar over the list's foot, above the row of places and no wider than the list; where the page holds one thing at a time it is beside the row, and above it while a chat is open, short of it, its link and close whole",
+  "the plan's notice stays above the desktop places or in its own single-pane row, with both actions reachable",
   withGateway(async (gateway) => {
-    for (const width of [1440, 1024, 820]) {
+    for (const width of [1440, 1024, 896, 895, 820]) {
       // A page with the floating chat on it: Team.
       const page = await open(gateway, "#/team", width);
       const notice = bar(page);
@@ -59,31 +59,32 @@ test(
         assert.equal(box.y + box.height, 900 - FOOT - 6, `${width}, ${when}: over the places`);
         assert.ok(box.x + box.width <= SIDE - 12, `${width}, ${when}: no wider than the list`);
       };
+      const row = { x: 12, y: 8, width: width - 24, height: 40 };
       if (width >= 896) await above("beside the details");
-      else {
-        const box = await boxOf(notice);
-        assert.equal(box.x, SIDE + 12, `${width}: beside the row of places`);
-        assert.equal(box.y + box.height, 900 - 10, `${width}: level with the row's places`);
-      }
-      assert.equal(
-        await notice.getByRole("link", { name: "Manage usage" }).getAttribute("href"),
-        "https://chatgpt.com/settings/usage",
-      );
-      // With a chat open, the bar is above the places at every width, a gap or more short of the
-      // panel, and nothing of it is under it.
+      else assert.deepEqual(await boxOf(notice), row);
+      const usage = notice.getByRole("link", { name: "Manage usage" });
+      assert.equal(await usage.getAttribute("href"), "https://chatgpt.com/settings/usage");
+      assert.equal(await usage.getAttribute("target"), "_blank");
+      assert.equal(await usage.getAttribute("rel"), "noopener noreferrer");
       await page.getByRole("button", { name: /^Chats/ }).click();
       const panel = await boxOf(page.getByRole("complementary", { name: "Chats" }));
-      await above("with a chat open");
-      const beside = await boxOf(notice);
-      assert.ok(
-        beside.x + beside.width <= panel.x - 12 + 0.5,
-        `${width}: ends at ${beside.x + beside.width}, the panel starts at ${panel.x}`,
-      );
+      if (width >= 896) {
+        await above("with a chat open");
+        const beside = await boxOf(notice);
+        assert.ok(
+          beside.x + beside.width <= panel.x - 12 + 0.5,
+          `${width}: ends at ${beside.x + beside.width}, the panel starts at ${panel.x}`,
+        );
+      } else {
+        assert.deepEqual(panel, { x: 0, y: 0, width, height: 900 });
+        await page.getByRole("button", { name: "Close chats" }).click();
+        assert.deepEqual(await boxOf(notice), row);
+      }
       for (const part of [
         notice.getByRole("link", { name: "Manage usage" }),
         notice.getByRole("button", { name: "Dismiss" }),
       ])
-        assert.ok(await pressable(part), `${width}: ${await part.innerText()} can be pressed`);
+        assert.ok(await pressable(part), `${width}: ${await part.textContent()} can be pressed`);
       await notice.getByRole("button", { name: "Dismiss" }).click();
       await notice.waitFor({ state: "detached" });
       await page.close();

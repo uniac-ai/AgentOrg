@@ -1173,7 +1173,7 @@ export function createControl(parts: ControlParts) {
       needs: own,
       changes: true,
       run: async (caller, _, { agent, instance }) =>
-        parts.person("agents", "removeUnit", { agent: ownChild(caller, agent), instance }),
+        parts.person("agents", "removeUnit", { agent: ownChild(caller, agent), instance }, caller),
     }),
     verb({
       name: "template_list",

@@ -34,6 +34,8 @@ import {
 } from "@agentorg/interfaces";
 import { type Interface, type Log, NotConnected, Refused, type Slot } from "@agentorg/sdk";
 import type { z } from "zod";
+import type { ComputerAccess } from "./computers.js";
+import { workFolder } from "./folders.js";
 import {
   type AgentRecord,
   CONTROL_ROOT,
@@ -83,6 +85,7 @@ export interface MountParts {
   exposed<T>(iface: Interface): { actor: string; call: T }[];
   /** The hub end's calls it makes. */
   hub: {
+    computers?: ComputerAccess;
     /** `hub.actors@1`'s `get`, made once, as given. */
     actorOf(input: { actorId: string }): Promise<{ connected: boolean }>;
     /** `hub.actors@1`'s `close`, made once, as given. */
@@ -205,7 +208,8 @@ export function createMounts(parts: MountParts) {
     give,
   } = parts;
   const unitProviders = () => exposed<Units>(unitProvider);
-  const capabilityProviders = () => exposed<Provider>(capabilityProvider);
+  const capabilityProviders = () =>
+    exposed<Provider>(capabilityProvider).filter(({ actor }) => !hub.computers?.family(actor));
   /** Whether a root of the agent's tree came with a unit: its control, or a plugin of one. */
   const fromUnit = (record: TheAgent, mounted: string) =>
     mounted === CONTROL_ROOT
@@ -228,6 +232,7 @@ export function createMounts(parts: MountParts) {
 
   /** Mount a capability through its provider, in the agent's queue: as a template's, with `parent`. */
   const mountOne = async (input: Input, by: string, parent?: string): Promise<Mounting> => {
+    hub.computers?.exclude(input.provider);
     const { agent, capability } = input;
     const record = recordOf(agent);
     if (OWN_ROOTS.includes(capability)) throw ownRoot(capability);
@@ -507,13 +512,23 @@ export function createMounts(parts: MountParts) {
       });
   };
   /** Every unit the unit providers offer now; one that doesn't answer offers none. */
-  const unitsOffered = () =>
-    fromEach(unitProviders(), async ({ actor, call }) => {
-      const name = await parts.nameOf(actor);
-      return (await call.units({})).units.map(
-        (unit): Offer => ({ unit, provider: actor, providerName: name, call }),
-      );
-    });
+  const unitsOffered = (setup = false) =>
+    fromEach(
+      unitProviders().filter(({ actor }) => setup || !hub.computers?.family(actor)),
+      async ({ actor, call }) => {
+        const name = await parts.nameOf(actor);
+        const { units } = await call.units({});
+        if (
+          hub.computers?.family(actor) &&
+          (!hub.computers.available(actor) ||
+            units.length !== 1 ||
+            !units[0] ||
+            !workFolder(units[0]))
+        )
+          return [];
+        return units.map((unit): Offer => ({ unit, provider: actor, providerName: name, call }));
+      },
+    );
   const statusOf = async (unit: Pick<TheUnitRecord, "provider" | "providerInstance">) =>
     unit.provider === self
       ? { state: "connected" as const, detail: undefined, connections: [] }
@@ -579,13 +594,22 @@ export function createMounts(parts: MountParts) {
     offersRead: () => readingOffers,
     unitsOffered,
     /** `unit.provider`'s `live` of one of `unitProviders`, made once, as given. */
-    live: (provider: { call: Units }, input: Parameters<Units["live"]>[0]) =>
-      provider.call.live(input),
+    live: (provider: { actor: string; call: Units }, input: Parameters<Units["live"]>[0]) => {
+      hub.computers?.exclude(provider.actor);
+      return provider.call.live(input);
+    },
     /** `unit.provider`'s `units` of one of `unitProviders`, made once, as given. */
-    kinds: (provider: { call: Units }) => provider.call.units({}),
+    kinds: async (provider: { actor: string; call: Units }) =>
+      hub.computers?.family(provider.actor) ? { units: [] } : provider.call.units({}),
     /** `unit.provider`'s `apply` of one of `unitProviders`, made once, as given. */
-    makeConnection: (provider: { call: Units }, input: Parameters<Units["apply"]>[0]) =>
-      provider.call.apply(input),
+    makeConnection: async (
+      provider: { actor: string; call: Units },
+      input: Parameters<Units["apply"]>[0],
+    ) => {
+      if (hub.computers?.family(provider.actor))
+        throw new Refused("forbidden", "A computer connection needs a managed agent.");
+      return provider.call.apply(input);
+    },
     /** `unit.provider`'s `remove` of one of `unitProviders`, made once, as given. */
     removeInstance: (provider: { call: Units }, input: Parameters<Units["remove"]>[0]) =>
       provider.call.remove(input),

@@ -19,6 +19,7 @@ import { Face, MARK } from "./face.tsx";
 import { needsOf, useLogin } from "./login.tsx";
 import { Overview } from "./overview.tsx";
 import { Section } from "./parts.tsx";
+import { AgentPlan } from "./plan.tsx";
 import { Setup } from "./setup.tsx";
 import { replaceUnit, UnitWindow } from "./unit-window.tsx";
 import { facedOf, useAgents } from "./watch.tsx";
@@ -112,7 +113,7 @@ export function AgentPage({
   return (
     <div className="no-bar h-full overflow-y-auto">
       <div className="mx-auto max-w-[1080px] px-6 pb-28 tight:px-4">
-        <header className="flex items-center gap-5 pt-8 tight:flex-wrap tight:gap-x-4 tight:gap-y-5 phone:pt-2">
+        <header className="flex items-center gap-5 pt-8 away:pl-[var(--corner)] tight:flex-wrap tight:gap-x-4 tight:gap-y-5 phone:pt-2">
           <Face agent={facedOf(watched)} size={88} plain live />
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-[30px] leading-9 font-semibold tracking-tight">
@@ -164,6 +165,7 @@ export function AgentPage({
             </Button>
           )}
         </div>
+        {!off && <AgentPlan agent={id} name={entry.name} />}
         {/* One thing to show needs no tabs. */}
         {tabs.length > 1 ? (
           <div role="tablist" aria-label={entry.name} className="mt-4 flex gap-6 border-b">

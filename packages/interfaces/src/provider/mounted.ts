@@ -1,6 +1,6 @@
 /**
  * What is mounted on an agent, as the program that runs it is given it: by management, in
- * `agent.provider@2`'s `mounted`.
+ * `agent.control@1`'s `mounted`.
  */
 import { z } from "zod";
 import { Id } from "../base/names.js";

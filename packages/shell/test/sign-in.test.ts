@@ -119,7 +119,7 @@ test(
 );
 
 test(
-  "while ChatGPT is starting the way in waits; an account that isn't eligible is told so, with another to use",
+  "while ChatGPT is starting the way in waits; an account that isn't eligible is told so, with a retry",
   withGateway(async (gateway) => {
     gateway.setAccount("signed_out", false);
     const page = await open(gateway);
@@ -132,7 +132,7 @@ test(
     await place.getByRole("button", { name: "Continue with ChatGPT" }).waitFor();
     gateway.setAccount("ineligible");
     await place.getByRole("heading", { name: "This ChatGPT account can't be used" }).waitFor();
-    await place.getByRole("button", { name: "Use another account" }).waitFor();
+    await place.getByRole("button", { name: "Continue with ChatGPT" }).waitFor();
     assert.deepEqual(await place.boundingBox(), before, "nothing moves from one state to the next");
     await page.goto(`${gateway.url}/#/a/a-reviewer`);
     await page
@@ -144,15 +144,23 @@ test(
   }),
 );
 
+async function signedOut(page: Page) {
+  const main = page.getByRole("main", { name: "Signed out" });
+  await main.getByRole("heading", { name: "AgentOrg" }).waitFor();
+  assert.equal(
+    await main.locator("p").innerText(),
+    "This tab is no longer signed in. Open the dashboard again from AgentOrg.",
+  );
+  const cli = main.getByRole("group", { name: "For command-line users" });
+  await cli.getByText("For command-line users", { exact: true }).waitFor();
+  return main;
+}
+
 test(
   "a tab that is no longer signed in to AgentOrg says so, with the command for a new link",
   withGateway(async (gateway) => {
     const page = await open(gateway, "#/", null);
-    const main = page.getByRole("main", { name: "Signed out" });
-    await main.getByRole("heading", { name: "AgentOrg" }).waitFor();
-    await main
-      .getByText("This tab is no longer signed in. Run this for a new sign-in link.")
-      .waitFor();
+    const main = await signedOut(page);
     assert.equal(await main.locator("code").innerText(), "agentorg open");
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     await main.getByRole("button", { name: "Copy the command" }).click();
@@ -184,7 +192,7 @@ test(
     await place.getByRole("button", { name: "Continue with ChatGPT" }).click();
     await place.getByRole("button", { name: "Waiting for ChatGPT…" }).waitFor();
     gateway.setAccount("ineligible");
-    await place.getByRole("button", { name: "Use another account" }).waitFor();
+    await place.getByRole("button", { name: "Continue with ChatGPT" }).waitFor();
     // The waits are over: the late answers take the tab nowhere.
     starting();
     await page.waitForTimeout(300);
@@ -229,7 +237,8 @@ test(
     const page = await open(gateway, "#/a/a-reviewer");
     await page.getByRole("main").getByRole("heading", { name: "Reviewer", level: 1 }).waitFor();
     gateway.endSessions();
-    await page.getByRole("main", { name: "Signed out" }).getByText("agentorg open").waitFor();
+    const main = await signedOut(page);
+    await main.getByText("agentorg open").waitFor();
     assert.equal(await page.getByRole("navigation").count(), 0);
     assert.equal(await page.getByText("Reviewer").count(), 0);
     await page.close();

@@ -1,0 +1,22 @@
+{
+  "source": {
+    "commit": "c63253c1383c0215897a11f11b7d6432bccda3eb",
+    "tree": "a4645978331e0eff2bae82afaba9148bc2064033",
+    "sha256": "67cd6e086553d7827be7313a473e619d158faa56a30b4d928eb1622824a46767",
+    "lock": "9f7e18053c1c71b854f685266f40b8152bcb0ef1c0879ad5aca2c3af085085c9",
+    "node": "24.22.3",
+    "npm": "11.19.1"
+  },
+  "revision": "0.0.42-desktop.1",
+  "openapi": "0.0.42",
+  "archives": {
+    "@agentorg/computer": "7ace167cd43d1ecdec38789a62804dc3e4ba9fadf64ad2703c2d2e9c86d2c947",
+    "@agentorg/computer-sdk": "e9be8423fb75e609f235abbe0fa28eab87ef3a2f9765ccda025d4bf65a500143"
+  },
+  "packages": {
+    "@agentorg/computer": "17230a1fefc5db2145bca07ea82703767655af7373799b0e40e7a2b9f673951c",
+    "@agentorg/computer-sdk": "8a7a02d16bbd4336eeff1781fb99180f3cd401b944c9a190c6b56c79feb5a8fe",
+    "playwright-core": "daac9f257dcd5ffda46f4b9e1512e523daf11c6daec6ff421f079f504a968756"
+  },
+  "inventory": "5eb391097ff740ed3a2231cc8ccc4f2902be533682a6b6cb781f6f7af3057dff"
+}

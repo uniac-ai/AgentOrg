@@ -133,6 +133,7 @@ export function exposedName(providerName: string, exportName: string): string {
 }
 const now = () => new Date().toISOString();
 const digest = (secret: string) => createHash("sha256").update(secret).digest();
+type Exposures = { provider: string; to: string; exports: readonly string[] };
 
 /** Each entry moves the home's database up one version; `user_version` records where it is. */
 const MIGRATIONS = [
@@ -241,8 +242,12 @@ export class HubState {
   readonly home: string;
   readonly #db: DatabaseSync;
   readonly #events: StateEvents;
+  readonly #closedListeners = new Set<(id: string) => void>();
+  readonly #addedListeners = new Set<(binding: BindingRecord) => void>();
+  readonly #removedListeners = new Set<(bindings: readonly BindingRecord[]) => void>();
   /** Events waiting for the transaction they belong to; sent after it commits. */
   #outbox?: (() => void)[];
+  #staging?: string;
 
   private constructor(home: string, events: StateEvents) {
     this.home = home;
@@ -349,6 +354,12 @@ export class HubState {
             .run(described.id, PERSON, name);
       }
     });
+  }
+
+  // Nested transactions share the outbox. A callback could catch an inner failure and commit it.
+  #outerTransaction<T>(work: () => T): T {
+    if (this.#outbox) throw new Error("Cannot nest Hub transaction callbacks.");
+    return this.#transaction(work);
   }
 
   #transaction<T>(work: () => T): T {
@@ -507,6 +518,103 @@ export class HubState {
     return { actorId, credential };
   }
 
+  /** Stage an unbound Actor before issuance. Only a fresh Actor can be armed for initial grants. */
+  createStagedActor(
+    caller: string,
+    input: { name: string; initialize: boolean },
+    stage: (identity: ReturnType<HubState["createActor"]>) => undefined,
+  ): ReturnType<HubState["createActor"]> {
+    return this.#outerTransaction(() => {
+      const identity = this.createActor(caller, { name: input.name });
+      if (input.initialize) {
+        // Even an older Hub inserting a binding spends the right of either pending endpoint.
+        this.#db.exec(`CREATE TABLE IF NOT EXISTS pending_exposures (
+            provider TEXT PRIMARY KEY NOT NULL REFERENCES actors(id)) WITHOUT ROWID;
+          CREATE TRIGGER IF NOT EXISTS spend_pending_exposures AFTER INSERT ON bindings BEGIN
+            DELETE FROM pending_exposures WHERE provider IN (NEW.provider, NEW.consumer);
+          END;`);
+        this.#db
+          .prepare("INSERT INTO pending_exposures (provider) VALUES (?)")
+          .run(identity.actorId);
+      }
+      this.#staging = identity.actorId;
+      try {
+        stage(identity);
+      } finally {
+        this.#staging = undefined;
+      }
+      return identity;
+    });
+  }
+
+  /** Reserve only the actor being issued. Closing a family never frees its reservation. */
+  reserveActorRoot(caller: string, root: string, key?: string): void {
+    this.#require(caller, "actors");
+    if (
+      this.#staging !== root ||
+      this.actor(root).state !== "created" ||
+      this.bindings(root).length ||
+      key === ""
+    )
+      throw new Refused("forbidden", "Only a fresh unbound actor can become a root.");
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS actor_families (
+      actor TEXT PRIMARY KEY NOT NULL REFERENCES actors(id),
+      root TEXT NOT NULL REFERENCES actors(id),
+      reservation TEXT UNIQUE CHECK (reservation IS NULL OR actor = root)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS actor_families_by_root ON actor_families(root);`);
+    this.#db
+      .prepare("INSERT INTO actor_families (actor, root, reservation) VALUES (?, ?, ?)")
+      .run(root, root, key ?? null);
+  }
+
+  #hasFamilies() {
+    return this.#db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'actor_families'")
+      .get();
+  }
+
+  reservedActor(key: string): string | undefined {
+    if (!this.#hasFamilies()) return;
+    return this.#db.prepare("SELECT root FROM actor_families WHERE reservation = ?").get(key)
+      ?.root as string | undefined;
+  }
+
+  /** Historical membership includes closed actors. It grants no access. */
+  actorRoot(actor: string): string | undefined {
+    if (!this.#hasFamilies()) return;
+    return this.#db.prepare("SELECT root FROM actor_families WHERE actor = ?").get(actor)?.root as
+      | string
+      | undefined;
+  }
+
+  isChildActor(parent: string, actor: string): boolean {
+    return (
+      parent !== actor &&
+      this.actorRoot(actor) === parent &&
+      this.actor(parent).state !== "closed" &&
+      this.actor(actor).state !== "closed"
+    );
+  }
+
+  /** Creation and attribution commit together. Children start unbound and cannot nest. */
+  createChildActor(caller: string, parent: string, input: { name: string }) {
+    this.#require(caller, "actors");
+    if (
+      "bindings" in input ||
+      this.actorRoot(parent) !== parent ||
+      this.actor(parent).state === "closed"
+    )
+      throw new Refused("forbidden", "An unbound child requires a live root.");
+    return this.#outerTransaction(() => {
+      const identity = this.createActor(caller, { name: input.name });
+      this.#db
+        .prepare("INSERT INTO actor_families (actor, root) VALUES (?, ?)")
+        .run(identity.actorId, parent);
+      return identity;
+    });
+  }
+
   /** Whether an external Actor's credential is right, compared in constant time. */
   authenticate(actorId: string, credential: string): boolean {
     const row = this.#db
@@ -517,22 +625,53 @@ export class HubState {
     return timingSafeEqual(Buffer.from(row.credential), digest(credential));
   }
 
+  /** Local owners of actor data can retire it as soon as closure commits. */
+  onActorClosed(listener: (id: string) => void): () => void {
+    this.#closedListeners.add(listener);
+    return () => void this.#closedListeners.delete(listener);
+  }
+
   /** Close an Actor for good: its bindings both ways and its declarations go. */
   closeActor(caller: string, actorId: string): void {
     this.#require(caller, "actors");
-    const actor = this.actor(actorId);
     if (actorId === HUB || actorId === PERSON)
       throw new Refused("forbidden", `${this.named(actorId)} is built in and can't be closed.`);
-    if (actor.state === "closed") return;
+    if (this.actorRoot(actorId) === actorId) this.closeActorFamily(caller, actorId);
+    else this.#transaction(() => this.#closeActor(caller, actorId));
+  }
+
+  closeActorFamily(caller: string, parent: string): void {
+    this.#closeFamily(caller, parent, true);
+  }
+
+  closeActorChildren(caller: string, parent: string): void {
+    this.#closeFamily(caller, parent, false);
+  }
+
+  #closeFamily(caller: string, parent: string, includeRoot: boolean): void {
+    this.#require(caller, "actors");
+    if (this.actorRoot(parent) !== parent)
+      throw new Refused("forbidden", "Only a reserved root can retire a family.");
     this.#transaction(() => {
-      this.#db.prepare("UPDATE actors SET state = 'closed' WHERE id = ?").run(actorId);
-      this.#removeBindings("consumer = ? OR provider = ?", actorId, actorId);
-      this.#db.prepare("DELETE FROM declarations WHERE actor = ?").run(actorId);
-      this.#audit(caller, "actor.close", { actorId });
-      this.#emit(() => this.#events.exportsChanged?.(actorId));
-      this.#emit(() => this.#events.actorChanged?.(actorId));
-      this.#emit(() => this.#events.closed?.(actorId));
+      const members = this.#db
+        .prepare("SELECT actor FROM actor_families WHERE root = ?")
+        .all(parent);
+      for (const row of members) {
+        if (includeRoot || row.actor !== parent) this.#closeActor(caller, String(row.actor));
+      }
     });
+  }
+
+  #closeActor(caller: string, actorId: string) {
+    if (this.actor(actorId).state === "closed") return;
+    this.#db.prepare("UPDATE actors SET state = 'closed' WHERE id = ?").run(actorId);
+    this.#removeBindings("consumer = ? OR provider = ?", actorId, actorId);
+    this.#db.prepare("DELETE FROM declarations WHERE actor = ?").run(actorId);
+    this.#audit(caller, "actor.close", { actorId });
+    this.#emit(() => this.#events.exportsChanged?.(actorId));
+    this.#emit(() => this.#events.actorChanged?.(actorId));
+    this.#emit(() => this.#events.closed?.(actorId));
+    for (const listener of this.#closedListeners) this.#emit(() => listener(actorId));
   }
 
   /**
@@ -665,12 +804,15 @@ export class HubState {
           if (!NAME.test(name))
             throw new Refused("invalid", `${JSON.stringify(name)} isn't a valid name.`);
           this.#checked(iface);
-          if (side === "slot") {
-            // The Actor's own slots are its to name: an exposure under the same name yields,
-            // with its binding.
-            if (this.declaration(actorId, side, name)?.dynamic) this.#drop(actorId, side, name);
+          const previous = this.declaration(actorId, side, name);
+          if (side === "slot" && previous?.dynamic) {
+            // A program can reclaim one of its own names. The person's grants must be
+            // removed explicitly, even if the new declaration has the same interface.
+            if (actorId === PERSON)
+              throw new Refused("conflict", "The person's slot is already exposed.");
+            this.#drop(actorId, side, name);
           }
-          const known = this.declaration(actorId, side, name);
+          const known = previous?.dynamic ? undefined : previous;
           if (known && compareInterfaces(known.iface, iface) !== "same")
             this.#keepBindingsOf(actorId, side, name, iface);
           this.#declare(actorId, side, name, iface, false);
@@ -693,13 +835,13 @@ export class HubState {
     });
   }
 
-  /** A declaration gone, and the bindings through it. */
+  /** The exposed and mismatched flags need both declarations until the bindings are read. */
   #drop(actor: string, side: "slot" | "export", name: string) {
+    const where = side === "slot" ? "consumer = ? AND slot = ?" : "provider = ? AND export = ?";
+    this.#removeBindings(where, actor, name);
     this.#db
       .prepare("DELETE FROM declarations WHERE actor = ? AND side = ? AND name = ?")
       .run(actor, side, name);
-    const where = side === "slot" ? "consumer = ? AND slot = ?" : "provider = ? AND export = ?";
-    this.#removeBindings(where, actor, name);
   }
 
   exports(actor?: string): {
@@ -727,6 +869,18 @@ export class HubState {
   }
 
   // ── Bindings: a binding is the grant ────────────────────────────────────────
+
+  /** Observe a new route only after its transaction commits. */
+  onBindingAdded(listener: (binding: BindingRecord) => void): () => void {
+    this.#addedListeners.add(listener);
+    return () => void this.#addedListeners.delete(listener);
+  }
+
+  /** Observe the bindings removed by each committed change, including redeclaration and closure. */
+  onBindingsRemoved(listener: (bindings: readonly BindingRecord[]) => void): () => void {
+    this.#removedListeners.add(listener);
+    return () => void this.#removedListeners.delete(listener);
+  }
 
   binding(consumer: string, slot: string): BindingRecord | undefined {
     const row = this.#db
@@ -811,6 +965,8 @@ export class HubState {
   }
 
   #insertBinding(wiring: Wiring, madeBy: string) {
+    if (wiring.provider === HUB && this.actorRoot(wiring.consumer))
+      throw new Refused("forbidden", "Scoped actors cannot hold Hub management bindings.");
     const iface = this.#ends(wiring);
     if (this.binding(wiring.consumer, wiring.slot))
       throw new Refused(
@@ -826,6 +982,7 @@ export class HubState {
     this.#audit(madeBy, "bind", { ...wiring, interface: iface });
     const record = { ...wiring, interface: iface, madeBy, at };
     this.#emit(() => this.#events.bound?.(record));
+    for (const listener of this.#addedListeners) this.#emit(() => listener(record));
   }
 
   #removeBindings(where: string, ...params: string[]) {
@@ -846,6 +1003,7 @@ export class HubState {
     for (const binding of removed)
       if (binding.exposed) dropExposed.run(binding.consumer, binding.slot);
     this.#emit(() => this.#events.unbound?.(removed));
+    for (const listener of this.#removedListeners) this.#emit(() => listener(removed));
   }
 
   /** Bind a slot to an export: the caller must hold both ends. */
@@ -934,6 +1092,74 @@ export class HubState {
       this.#audit(caller, "expose", { ...wiring });
     });
     return { exposed: true, slot };
+  }
+
+  /** Apply both exposures with the caller's authority, publishing neither until both succeed. */
+  exposePair(
+    caller: string,
+    input: { provider: string; to: string; exports: readonly [string, string] },
+  ): void {
+    this.withExposures(caller, input, () => undefined);
+  }
+
+  #exposureSlots(caller: string, { provider, to, exports }: Exposures) {
+    return exports.map((name) => this.expose(caller, { provider, to, export: name }).slot);
+  }
+
+  /** Apply the slots in request order, including reused ones, before any new grant is published. */
+  withExposures(
+    caller: string,
+    input: Exposures,
+    apply: (slots: readonly string[]) => undefined,
+  ): void {
+    this.#outerTransaction(() => apply(this.#exposureSlots(caller, input)));
+  }
+
+  /** Spend two distinct live rights with the grants. False never creates or restores a route. */
+  initializeExposures(
+    caller: string,
+    input: Exposures & { peer: string },
+    apply: (slots: readonly string[]) => undefined,
+  ): boolean {
+    return this.#outerTransaction(() => {
+      const { provider, peer } = input;
+      if (!provider || !peer || provider === peer || !input.exports.length) return false;
+      if (this.actorRoot(provider) || this.actorRoot(peer) || !this.#consumeInitial(provider, peer))
+        return false;
+      apply(this.#exposureSlots(caller, input));
+      return true;
+    });
+  }
+
+  /** A reserved root can initialize its own grants once, in the same transaction. */
+  initializeActorExposures(
+    caller: string,
+    input: Exposures,
+    apply: (slots: readonly string[]) => undefined,
+  ): boolean {
+    return this.#outerTransaction(() => {
+      const { provider } = input;
+      if (!provider || !input.exports.length || this.actorRoot(provider) !== provider) return false;
+      if (!this.#consumeInitial(provider)) return false;
+      apply(this.#exposureSlots(caller, input));
+      return true;
+    });
+  }
+
+  #consumeInitial(provider: string, peer = provider): boolean {
+    const table = this.#db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pending_exposures'")
+      .get();
+    if (!table) return false;
+    const pending = this.#db
+      .prepare(
+        `SELECT provider FROM pending_exposures JOIN actors ON id = provider
+         WHERE provider IN (?, ?) AND state != 'closed'`,
+      )
+      .all(provider, peer);
+    if (pending.length !== (provider === peer ? 1 : 2)) return false;
+    this.#db.prepare("DELETE FROM pending_exposures WHERE provider IN (?, ?)").run(provider, peer);
+    return true;
   }
 
   /** A name free on `to`: `base`, else `base_2`, `base_3`…, each within the longest name. */
